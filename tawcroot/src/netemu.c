@@ -51,7 +51,11 @@
 #define NE_MSG_DONTWAIT 0x40
 #define NE_SOL_SOCKET 1
 #define NE_SOL_NETLINK 270
+#define NE_SO_SNDBUF 7
+#define NE_SO_RCVBUF 8
 #define NE_SO_BINDTODEVICE 25
+#define NE_SO_SNDBUFFORCE 32
+#define NE_SO_RCVBUFFORCE 33
 #define NE_SO_MARK 36
 #define NE_SO_DOMAIN 39
 #define NE_SO_BINDTOIFINDEX 62
@@ -923,6 +927,19 @@ long tawcroot_netemu_setsockopt(const tawcroot_syscall_args *a, ucontext_t *uc)
 	if (enabled() && level == NE_SOL_SOCKET) {
 		/* netd marks every socket with its network; there is one. */
 		if (opt == NE_SO_MARK) return 0;
+		/* Privileged buffer overrides (SO_RCVBUFFORCE / SO_SNDBUFFORCE)
+		 * fail with EPERM for unrooted apps whenever host rmem_max /
+		 * wmem_max is below the guest's request (e.g. ueventd asking
+		 * for 16 MiB on a 256 KiB host). Fall back to the non-forced
+		 * option so daemons keep running instead of aborting init. */
+		if (opt == NE_SO_RCVBUFFORCE || opt == NE_SO_SNDBUFFORCE) {
+			long r = TAWC_RAW(TAWC_SYS_setsockopt, a->a, a->b, a->c, a->d, a->e, 0);
+			if (r == TAWC_EPERM) {
+				long fb = (opt == NE_SO_RCVBUFFORCE) ? NE_SO_RCVBUF : NE_SO_SNDBUF;
+				return TAWC_RAW(TAWC_SYS_setsockopt, a->a, a->b, fb, a->d, a->e, 0);
+			}
+			return r;
+		}
 		if (opt == NE_SO_BINDTODEVICE || opt == NE_SO_BINDTOIFINDEX) {
 			char dev[16];
 			memset(dev, 0, sizeof dev);

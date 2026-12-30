@@ -285,6 +285,14 @@ static long handle_openat(const tawcroot_syscall_args *args, ucontext_t *uc)
 	long pf = tawcroot_namespace_proc_open(path, flags);
 	if (pf != TAWC_ENOSYS) return pf;
 	if (tawcroot_namespace.init_pid) {
+		/* Android 16's untrusted_app SELinux policy allows opening host
+		 * trace_marker for write while denying getattr (fstat -> EACCES).
+		 * Guest zygote opens it via libcutils atrace_init and then aborts
+		 * in FileDescriptorInfo::CreateFromFd on fstat(). Refusing the
+		 * open keeps guest atrace cleanly disabled. */
+		if (tawc_streq(path, "/sys/kernel/tracing/trace_marker") ||
+		    tawc_streq(path, "/sys/kernel/debug/tracing/trace_marker"))
+			return TAWC_EACCES;
 		pf = tawcroot_mounts_proc_open(path, flags);
 		if (pf != TAWC_ENOSYS) return pf;
 		pf = tawcroot_uts_proc_open(path, flags);
