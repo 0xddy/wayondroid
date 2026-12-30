@@ -12,11 +12,11 @@ namespace vine {
 
 struct RootlessOptions {
     std::string base_dir;   // every instance path the app sends must be inside this directory
-    std::string lib_dir;    // the app's native library dir: tawcroot, binderd, vine_wl, ...
+    std::string lib_dir;    // the app's native library dir: wayondroid runtime, binderd, vine_wl, ...
 };
 
 // The rootless engine behind the helper protocol, run as the app's own
-// uid (no su): Waydroid images under tawcroot (docs/rootless.md). Same
+// uid (no su): Waydroid images under the Wayondroid runtime (docs/rootless.md). Same
 // commands as HelperServer; snapshots and icons are not supported yet.
 class RootlessServer : public LineServer {
 public:

@@ -12,7 +12,7 @@ namespace vine::rootless {
 struct InstanceConfig {
     std::string id;
     std::string path;            // the instance dir
-    std::string lib_dir;         // libtawcroot.so, libbinderd.so, libvine_wl.so, ...
+    std::string lib_dir;         // libwayondroid_runtime.so, libwayondroid_binderd.so, libvine_wl.so, ...
     int width = 720;
     int height = 1440;
     int dpi = 320;
@@ -30,10 +30,10 @@ struct ExecResult {
     std::string error;           // why it could not start
 };
 
-// One rootless guest: rootfs preparation in a child process, then binderd,
-// vine_wl and vine_pulse, then tawcroot --init under a keeper process
-// that is the subreaper of every guest process (zygotes outlive init), so
-// stopping the instance kills exactly its own processes.
+// One rootless guest: rootfs preparation in a child process, then vine_wl and
+// vine_pulse, then the Wayondroid runtime as the keeper of every guest process
+// (zygotes outlive init), so stopping the instance kills exactly its own
+// processes.
 class Instance {
 public:
     enum class State { Stopped, Booting, Running, Error, Paused };
@@ -67,7 +67,7 @@ public:
     std::string diagnostics() const;
 
 private:
-    enum class Phase { Idle, Preparing, WaitBinderd, Booting, Up };
+    enum class Phase { Idle, Preparing, Booting, Up };
 
     void fail(const std::string& why);
     void teardown();
@@ -75,6 +75,7 @@ private:
     bool launch_init(std::string* error);
     std::vector<std::string> exec_argv(const std::vector<std::string>& argv) const;
     std::vector<std::string> guest_env() const;
+    std::vector<std::string> runtime_env() const;
 
     InstanceConfig cfg_;
     Layout layout_;
@@ -83,7 +84,7 @@ private:
     std::string error_;
     bool booted_ = false;
     int64_t phase_since_ms_ = 0;
-    pid_t prep_pid_ = -1, binderd_pid_ = -1, wl_pid_ = -1, pulse_pid_ = -1, kumquat_pid_ = -1, keeper_pid_ = -1, init_pid_ = -1;
+    pid_t prep_pid_ = -1, wl_pid_ = -1, pulse_pid_ = -1, kumquat_pid_ = -1, keeper_pid_ = -1, init_pid_ = -1;
     std::vector<pid_t> detached_;
     int input_fd_ = -1;
 };

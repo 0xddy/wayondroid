@@ -24,5 +24,4 @@ val ossLibraries = listOf(
     OssLibrary("Dagger / Hilt", LicenseType.APACHE_2_0, "https://github.com/google/dagger"),
     OssLibrary("OkHttp", LicenseType.APACHE_2_0, "https://github.com/square/okhttp"),
     OssLibrary("Coil", LicenseType.APACHE_2_0, "https://github.com/coil-kt/coil"),
-    OssLibrary("QEMU (qemu-arm, user-mode)", LicenseType.GPL_2_0, "https://www.qemu.org/"),
 )

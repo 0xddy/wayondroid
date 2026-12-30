@@ -14,8 +14,6 @@ sealed interface HelperMessage {
 
 data class GuestApp(val packageName: String, val label: String)
 
-data class SnapshotInfo(val name: String, val sizeBytes: Long, val usedBytes: Long, val createdAtSec: Long)
-
 data class GuestStatus(val state: String, val initPid: Int, val bootSeen: Boolean, val canPause: Boolean, val error: String)
 
 // One tab-separated line per message, see helper/helper_server.h in the native sources
@@ -106,16 +104,6 @@ object HelperProtocol {
         }
         .distinctBy { it.packageName }
         .sortedWith(compareBy({ it.label.lowercase() }, { it.packageName }))
-        .toList()
-
-    // Lines of "name TAB size TAB used TAB mtime"
-    fun parseSnapshots(payload: String): List<SnapshotInfo> = payload.lineSequence()
-        .mapNotNull { line ->
-            val p = line.split('\t')
-            if (p.size < 4 || p[0].isEmpty()) return@mapNotNull null
-            SnapshotInfo(p[0], p[1].toLongOrNull() ?: 0L, p[2].toLongOrNull() ?: 0L, p[3].toLongOrNull() ?: 0L)
-        }
-        .sortedByDescending { it.createdAtSec }
         .toList()
 
     // The agent answers `icon <package>` with one base64 line holding a PNG. Returns null when it is not one.

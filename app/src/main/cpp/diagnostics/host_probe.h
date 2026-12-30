@@ -22,7 +22,6 @@ struct HostCapabilities {
     bool resize2fs = false;
     bool ip_tool = false;
     bool iptables = false;
-    bool aarch32 = false;
     std::string selinux;           // "enforcing", "permissive", "disabled" or "unknown"
     std::string kernel;
 };

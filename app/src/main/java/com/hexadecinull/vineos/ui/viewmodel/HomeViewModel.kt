@@ -33,8 +33,6 @@ class HomeViewModel @Inject constructor(private val instanceRepo: InstanceReposi
             initialValue = HomeUiState(),
         )
 
-    val hostSupports32bit: Boolean get() = vmManager.hostSupports32bit
-
     fun launchInstance(instance: VMInstance) {
         viewModelScope.launch {
             instanceRepo.updateStatus(instance.id, VMStatus.BOOTING)

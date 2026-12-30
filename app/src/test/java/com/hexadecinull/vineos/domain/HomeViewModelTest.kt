@@ -34,7 +34,6 @@ class HomeViewModelTest {
         instanceRepo = mockk(relaxed = true)
         vmManager = mockk(relaxed = true)
         every { instanceRepo.observeAll() } returns flowOf(emptyList())
-        every { vmManager.hostSupports32bit } returns true
         viewModel = HomeViewModel(instanceRepo, vmManager)
     }
 
@@ -92,13 +91,6 @@ class HomeViewModelTest {
         viewModel.deleteInstance(instance)
         coVerify { vmManager.killInstance("del-run-id") }
         coVerify { instanceRepo.delete(instance) }
-    }
-
-    @Test
-    fun `hostSupports32bit delegates to vmManager`() {
-        every { vmManager.hostSupports32bit } returns false
-        val vm = HomeViewModel(instanceRepo, vmManager)
-        assertThat(vm.hostSupports32bit).isFalse()
     }
 
     @Test

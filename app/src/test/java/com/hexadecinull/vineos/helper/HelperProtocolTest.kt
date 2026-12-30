@@ -85,13 +85,6 @@ class HelperProtocolTest {
     }
 
     @Test
-    fun `snapshots are parsed newest first`() {
-        val list = HelperProtocol.parseSnapshots("old\t1000\t500\t100\nnew\t2000\t900\t200\nbroken\n")
-        assertThat(list.map { it.name }).containsExactly("new", "old").inOrder()
-        assertThat(list[0].usedBytes).isEqualTo(900L)
-    }
-
-    @Test
     fun `png icon payload is decoded`() {
         val png = byteArrayOf(0x89.toByte(), 0x50, 0x4E, 0x47, 0x0D, 0x0A, 0x1A, 0x0A, 1, 2, 3)
         val payload = Base64.getEncoder().encodeToString(png) + "\n"

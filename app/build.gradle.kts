@@ -31,8 +31,8 @@ android {
         testInstrumentationRunner = "androidx.test.runner.AndroidJUnitRunner"
 
         ndk {
-            // Matches the host ABIs AbiCompat knows how to run natively or via QEMU; armeabi is excluded since no 32-bit-only ARM devices ship with Android 8+ (minSdk 26) in practice
-            abiFilters += listOf("arm64-v8a", "armeabi-v7a", "x86_64", "x86")
+            // The rootless runtime and Waydroid's arm64-only images target 64-bit ARM.
+            abiFilters += listOf("arm64-v8a")
         }
 
         externalNativeBuild {
@@ -86,7 +86,6 @@ android {
     buildFeatures {
         compose = true
         buildConfig = true
-        aidl = true
     }
 
     externalNativeBuild {
@@ -164,8 +163,6 @@ dependencies {
     implementation(libs.kotlinx.serialization)
     implementation(libs.okhttp)
     implementation(libs.coil.compose)
-    implementation(libs.shizuku.api)
-    implementation(libs.shizuku.provider)
 
     testImplementation(libs.junit)
     testImplementation(libs.mockk)
@@ -184,20 +181,30 @@ dependencies {
     debugImplementation(libs.compose.ui.test.manifest)
 }
 
-// tawcroot and binderd, the rootless engine's runtime (docs/rootless.md), staged as libtawcroot.so and libbinderd.so like libvine_helper.so.
-// It only exists for the 64-bit ABIs, so the rootless engine is unavailable on armeabi-v7a and x86.
+// The rootless runtime and its userspace binder daemon, built from the runtime
+// submodule for the phone's arm64 ABI. They are staged as lib*.so next to
+// libvine_helper.so so Android extracts them to the native library directory.
 val ndkDirectory = androidComponents.sdkComponents.ndkDirectory
-for ((abi, scriptAbi) in listOf("arm64-v8a" to "aarch64", "x86_64" to "x86_64")) {
-    val buildTawcroot = tasks.register<Exec>("buildTawcroot${scriptAbi.replaceFirstChar { it.uppercase() }}") {
-        workingDir = rootProject.projectDir
-        doFirst { environment("ANDROID_NDK_HOME", ndkDirectory.get().asFile.path) }
-        commandLine("tawcroot/build.sh", "--abi=$scriptAbi")
-        inputs.file(rootProject.file("tawcroot/build.sh"))
-        inputs.dir(rootProject.file("tawcroot/src"))
-        inputs.dir(rootProject.file("tawcroot/include"))
-        inputs.dir(rootProject.file("tawcroot/binderd"))
-        outputs.file("$projectDir/src/main/jniLibs/$abi/libtawcroot.so")
-        outputs.file("$projectDir/src/main/jniLibs/$abi/libbinderd.so")
+val buildWrRuntime = tasks.register<Exec>("buildWrRuntimeArm64") {
+    workingDir = rootProject.projectDir
+    doFirst {
+        val ndk = ndkDirectory.get().asFile.path
+        environment("ANDROID_NDK_HOME", ndk)
+        commandLine(
+            "runtime/build-android.sh",
+            "--abi",
+            "arm64-v8a",
+            "--ndk",
+            ndk,
+            "--out",
+            "$projectDir/src/main/jniLibs/arm64-v8a",
+        )
     }
-    tasks.named("preBuild") { dependsOn(buildTawcroot) }
+    inputs.file(rootProject.file("runtime/build-android.sh"))
+    inputs.file(rootProject.file("runtime/Makefile"))
+    inputs.dir(rootProject.file("runtime/src"))
+    inputs.dir(rootProject.file("runtime/include"))
+    outputs.file("$projectDir/src/main/jniLibs/arm64-v8a/libwayondroid_runtime.so")
+    outputs.file("$projectDir/src/main/jniLibs/arm64-v8a/libwayondroid_binderd.so")
 }
+tasks.named("preBuild") { dependsOn(buildWrRuntime) }

@@ -51,10 +51,6 @@ class CreateInstanceViewModel @Inject constructor(
     val selectedStorageMb = MutableStateFlow(AppPreferences.DEFAULT_STORAGE_MB)
     val selectedCpuCores = MutableStateFlow(AppPreferences.DEFAULT_CPU_CORES)
     val selectedEmoji = MutableStateFlow("\uD83D\uDFE2")
-    val selectedRoot = MutableStateFlow(false)
-
-    val allowRootInstances: StateFlow<Boolean> = prefs.allowRootInstances
-        .stateIn(viewModelScope, SharingStarted.Eagerly, false)
 
     val isFormValid: StateFlow<Boolean> = instanceName
         .map { it.isNotBlank() }
@@ -106,7 +102,6 @@ class CreateInstanceViewModel @Inject constructor(
                     cpuCores = selectedCpuCores.value,
                     storageMb = storage,
                     androidVersionDisplay = selectedRom.displayName,
-                    isRooted = allowRootInstances.value && selectedRoot.value,
                     iconEmoji = selectedEmoji.value,
                 )
                 instanceRepo.save(instance)

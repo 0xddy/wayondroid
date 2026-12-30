@@ -8,9 +8,7 @@
 #include <unordered_map>
 
 #include "diagnostics/host_probe.h"
-#include "diagnostics/namespace_probe.h"
 #include "display/display_bridge.h"
-#include "qemu_bridge/qemu_launcher.h"
 #include "utils/vine_log.h"
 #include "utils/vine_utils.h"
 
@@ -49,19 +47,9 @@ Java_com_hexadecinull_vineos_native_VineRuntime_getRuntimeVersion(JNIEnv* env, j
     return s2j(env, "VineRuntime/0.2.0 (C++17)");
 }
 
-JNIEXPORT jboolean JNICALL
-Java_com_hexadecinull_vineos_native_VineRuntime_hostSupportsAArch32(JNIEnv*, jobject) {
-    return vine::host_supports_aarch32() ? JNI_TRUE : JNI_FALSE;
-}
-
 JNIEXPORT jstring JNICALL
 Java_com_hexadecinull_vineos_native_VineRuntime_probeHost(JNIEnv* env, jobject) {
     return s2j(env, vine::diagnostics::capabilities_to_text(vine::diagnostics::probe_host()));
-}
-
-JNIEXPORT jboolean JNICALL
-Java_com_hexadecinull_vineos_native_VineRuntime_verifyQemu(JNIEnv* env, jobject, jstring j_path) {
-    return vine::qemu::verify_qemu_binary(j2s(env, j_path)) ? JNI_TRUE : JNI_FALSE;
 }
 
 JNIEXPORT jlong JNICALL
@@ -135,15 +123,6 @@ Java_com_hexadecinull_vineos_native_VineRuntime_displayInfo(JNIEnv* env, jobject
     jlongArray arr = env->NewLongArray(6);
     env->SetLongArrayRegion(arr, 0, 6, out);
     return arr;
-}
-
-JNIEXPORT jstring JNICALL
-Java_com_hexadecinull_vineos_shizuku_VineShizukuService_nativeProbeNamespaces(JNIEnv* env, jobject) {
-    const auto r = vine::diagnostics::probe_namespace_support();
-    char buf[256];
-    snprintf(buf, sizeof(buf), "unshare_ok=%d;unshare_errno=%d;mount_ok=%d;mount_errno=%d;uid=%d", r.unshare_ok ? 1 : 0,
-             r.unshare_errno, r.mount_ok ? 1 : 0, r.mount_errno, r.caller_uid);
-    return env->NewStringUTF(buf);
 }
 
 } // extern "C"

@@ -13,11 +13,7 @@ object VineRuntime {
 
     external fun getRuntimeVersion(): String
 
-    external fun hostSupportsAArch32(): Boolean
-
     external fun probeHost(): String
-
-    external fun verifyQemu(path: String): Boolean
 
     // Opens <instance>/shared/vinefb, returns 0 while the guest has not created it yet
     external fun openDisplay(vinefbPath: String): Long

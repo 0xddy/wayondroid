@@ -1,15 +1,18 @@
-# Rootless engine: Waydroid images on tawcroot
+# Rootless engine: Waydroid images on wayondroid-runtime
+
+> The runtime is now the `wayondroid-runtime` submodule at `runtime/`; the
+> earlier tawcroot engine and the root engine have been removed. The rootfs
+> preparation, helper protocol, and ROM layout below still apply.
 
 Wayondroid today needs root: `libvine_helper.so` runs under `su` because
 `unshare`, `mount` and loop devices need `CAP_SYS_ADMIN`. This document is
 the structure for the no-root path (roadmap Phase 4), which replaces the
 planned `proot` fallback.
 
-The idea: boot an Android image with **tawcroot** (`tawcroot/`, the
-seccomp/SIGSYS rootless runtime imported from TAWC and developed here), emulate
-binder in userspace, and draw the guest through a small Wayland compositor
-inside the Wayondroid app. The guest ROM is a **Waydroid** LineageOS image, which
-is already built for containers.
+The idea: boot an Android image with **wayondroid-runtime** (`runtime/`, the
+seccomp/SIGSYS rootless runtime), emulate binder in userspace, and draw the
+guest through a small Wayland compositor inside the Wayondroid app. The guest
+ROM is a **Waydroid** LineageOS image, which is already built for containers.
 
 Rule of thumb: kernel interfaces are emulated in tawcroot (works for any
 container image, redroid included). Android policy problems are patched in

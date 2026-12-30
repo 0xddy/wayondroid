@@ -1,6 +1,6 @@
 #!/usr/bin/env python3
-"""Drives vine_helper --rootless like the app does, against a fake Waydroid
-image (mke2fs -d) and stand-ins for tawcroot, binderd, vine_wl and
+"""Drives vine_helper like the app does, against a fake Waydroid
+image (mke2fs -d) and stand-ins for the Wayondroid runtime, vine_wl and
 vine_pulse. The base dir is deep enough that socket paths under it do not
 fit in sun_path, like an app data dir.
 
@@ -45,37 +45,43 @@ def unesc(s):
     return "".join(out)
 
 
-# tawcroot: --init runs the fake init, anything else runs the command on the host
-FAKE_TAWCROOT = r"""#!/bin/sh
+# wayondroid-runtime: /system/bin/init is the fake init, anything else runs the command on the host
+FAKE_RUNTIME = r"""#!/bin/sh
 here=${0%/*}
-init=0; run=
+run=
 while [ $# -gt 0 ]; do
   case $1 in
-    --) shift; break ;;
-    --init) init=1 ;;
-    -r) shift ;;
-    -b) shift; case $1 in *:/run/user/1000) run=${1%:/run/user/1000} ;; esac ;;
+    --bind) shift; case $1 in *:/run/user/1000) run=${1%:/run/user/1000} ;; esac ;;
+    --*) ;;
+    *) break ;;
   esac
   shift
 done
+rootfs=$1; shift
+guest=$1; shift
 guest_path=$PATH
 PATH=$PATH:/usr/bin:/bin
-if [ $init = 1 ]; then
+if [ "$guest" = /system/bin/init ]; then
   echo "init PATH=$guest_path" >> "$run/../init-env.txt"
   # A daemon that outlives its parent, like the zygotes
-  (sh -c 'echo $$ > "$1/../orphan.pid"; exec sleep 1000' sh "$run" &)
+  sh -c 'echo $$ > "$1/../orphan.pid"; exec sleep 1000' sh "$run" &
+  orphan=$!
+  trap 'kill "$orphan" 2>/dev/null' EXIT
+  trap 'exit 0' TERM INT
   if [ -e "$run/../init-crash" ]; then sleep 0.3; exit 3; fi
   sleep 0.5
   echo 1 > "$run/boot_completed"
-  exec sleep 1000
+  while :; do sleep 1; done
 fi
-[ "$1" = /system/bin/sh ] && shift && set -- sh "$@"
+if [ "$guest" = /system/bin/sh ]; then
+  set -- sh "$@"
+else
+  set -- "$guest" "$@"
+fi
 PATH=$here/fakebin:$PATH exec "$@"
 """
 
-FAKE_BINDERD = """#!/bin/sh
-mkdir -p "$1" && : > "$1/ready" && exec sleep 1000
-"""
+FAKE_BINDERD = "#!/bin/sh\nexec sleep 1000\n"
 
 FAKE_PULSE = """#!/bin/sh
 exec sleep 1000
@@ -180,8 +186,8 @@ def build_images(top, inst, audio_hal_class=1):
 
 def build_libs(lib):
     os.makedirs(os.path.join(lib, "fakebin"))
-    write_exec(os.path.join(lib, "libtawcroot.so"), FAKE_TAWCROOT)
-    write_exec(os.path.join(lib, "libbinderd.so"), FAKE_BINDERD)
+    write_exec(os.path.join(lib, "libwayondroid_runtime.so"), FAKE_RUNTIME)
+    write_exec(os.path.join(lib, "libwayondroid_binderd.so"), FAKE_BINDERD)
     write_exec(os.path.join(lib, "libvine_pulse.so"), FAKE_PULSE)
     write_exec(os.path.join(lib, "libvine_wl.so"), FAKE_WL)
     write_exec(os.path.join(lib, "libvine_lmkd.so"), "#!/bin/sh\n# lmkd\n")

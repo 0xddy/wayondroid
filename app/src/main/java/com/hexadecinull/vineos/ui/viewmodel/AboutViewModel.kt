@@ -6,7 +6,6 @@ import android.content.res.Resources
 import android.os.Build
 import androidx.lifecycle.ViewModel
 import com.hexadecinull.vineos.BuildConfig
-import com.hexadecinull.vineos.domain.VineVMManager
 import dagger.hilt.android.lifecycle.HiltViewModel
 import dagger.hilt.android.qualifiers.ApplicationContext
 import javax.inject.Inject
@@ -15,8 +14,7 @@ data class AboutInfoItem(val label: String, val value: String)
 data class AboutInfoSection(val title: String, val items: List<AboutInfoItem>)
 
 @HiltViewModel
-class AboutViewModel @Inject constructor(@ApplicationContext private val context: Context, private val vmManager: VineVMManager) :
-    ViewModel() {
+class AboutViewModel @Inject constructor(@ApplicationContext private val context: Context) : ViewModel() {
 
     val sections: List<AboutInfoSection> = listOf(appSection(), hostOsSection(), deviceSection())
 
@@ -64,7 +62,6 @@ class AboutViewModel @Inject constructor(@ApplicationContext private val context
                 AboutInfoItem("Supported ABIs", Build.SUPPORTED_ABIS.joinToString(", ")),
                 AboutInfoItem("64-bit ABIs", Build.SUPPORTED_64_BIT_ABIS.joinToString(", ").ifBlank { "None" }),
                 AboutInfoItem("32-bit ABIs", Build.SUPPORTED_32_BIT_ABIS.joinToString(", ").ifBlank { "None" }),
-                AboutInfoItem("AArch32 execution", if (vmManager.hostSupports32bit) "Native" else "QEMU only"),
             ),
         )
     }

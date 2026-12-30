@@ -102,7 +102,6 @@ fun InstanceCard(
                     verticalAlignment = Alignment.CenterVertically
                 ) {
                     StatusChip(status = instance.status, color = statusColor)
-                    if (instance.isRooted) SuChip()
                 }
             }
 
@@ -194,19 +193,6 @@ private fun StatusChip(status: VMStatus, color: Color) {
     }
 }
 
-@Composable
-private fun SuChip() {
-    Surface(color = MaterialTheme.colorScheme.tertiaryContainer, shape = RoundedCornerShape(6.dp)) {
-        Text(
-            text = "SU",
-            modifier = Modifier.padding(horizontal = 6.dp, vertical = 2.dp),
-            style = MaterialTheme.typography.labelSmall,
-            color = MaterialTheme.colorScheme.onTertiaryContainer,
-            fontWeight = FontWeight.Bold,
-            fontFamily = FontFamily.Monospace,
-        )
-    }
-}
 
 fun VMStatus.toColor(): Color = when (this) {
     VMStatus.RUNNING -> VineStatusRunning

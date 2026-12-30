@@ -1,10 +1,8 @@
 package com.hexadecinull.vineos
 
-import android.content.Intent
 import android.os.Bundle
 import android.view.KeyEvent
 import android.view.WindowManager
-import android.widget.Toast
 import androidx.activity.ComponentActivity
 import androidx.activity.compose.setContent
 import androidx.activity.enableEdgeToEdge
@@ -25,12 +23,9 @@ import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
-import androidx.compose.runtime.mutableStateOf
-import androidx.compose.runtime.setValue
 import androidx.compose.ui.Modifier
 import androidx.hilt.lifecycle.viewmodel.compose.hiltViewModel
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
-import androidx.lifecycle.lifecycleScope
 import androidx.navigation.NavController
 import androidx.navigation.NavDestination.Companion.hierarchy
 import androidx.navigation.NavGraph.Companion.findStartDestination
@@ -38,14 +33,11 @@ import androidx.navigation.compose.NavHost
 import androidx.navigation.compose.composable
 import androidx.navigation.compose.currentBackStackEntryAsState
 import androidx.navigation.compose.rememberNavController
-import com.hexadecinull.vineos.domain.shortcuts.ShortcutLauncher
-import com.hexadecinull.vineos.domain.shortcuts.ShortcutTarget
 import com.hexadecinull.vineos.ui.GuestKeys
 import com.hexadecinull.vineos.ui.navigation.Screen
 import com.hexadecinull.vineos.ui.navigation.bottomNavItems
 import com.hexadecinull.vineos.ui.screens.AboutScreen
 import com.hexadecinull.vineos.ui.screens.AppSettings
-import com.hexadecinull.vineos.ui.screens.AppShortcutsScreen
 import com.hexadecinull.vineos.ui.screens.CreateInstanceScreen
 import com.hexadecinull.vineos.ui.screens.HomeScreen
 import com.hexadecinull.vineos.ui.screens.InstanceDetailScreen
@@ -60,24 +52,16 @@ import com.hexadecinull.vineos.ui.viewmodel.AboutViewModel
 import com.hexadecinull.vineos.ui.viewmodel.HomeViewModel
 import com.hexadecinull.vineos.ui.viewmodel.ROMsViewModel
 import com.hexadecinull.vineos.ui.viewmodel.SettingsViewModel
-import com.hexadecinull.vineos.ui.viewmodel.ShizukuViewModel
 import dagger.hilt.android.AndroidEntryPoint
-import javax.inject.Inject
-import kotlinx.coroutines.launch
 
 @AndroidEntryPoint
 class MainActivity : ComponentActivity() {
-    @Inject lateinit var shortcutLauncher: ShortcutLauncher
-
-    private var pendingRoute by mutableStateOf<String?>(null)
-
     override fun dispatchKeyEvent(event: KeyEvent): Boolean =
         GuestKeys.handler?.invoke(event) == true || super.dispatchKeyEvent(event)
 
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
         enableEdgeToEdge()
-        if (savedInstanceState == null) handleShortcutIntent(intent)
         setContent {
             val settingsVm: SettingsViewModel = hiltViewModel()
             val settings by settingsVm.settings.collectAsStateWithLifecycle()
@@ -94,49 +78,18 @@ class MainActivity : ComponentActivity() {
                 WayondroidApp(
                     settings = settings,
                     onSettingsChange = { settingsVm.update(it) },
-                    pendingRoute = pendingRoute,
-                    onRouteHandled = { pendingRoute = null },
                 )
-            }
-        }
-    }
-
-    override fun onNewIntent(intent: Intent) {
-        super.onNewIntent(intent)
-        setIntent(intent)
-        handleShortcutIntent(intent)
-    }
-
-    // A tap on a home-screen shortcut: start the instance, open the app in it, and show the guest screen
-    private fun handleShortcutIntent(intent: Intent?) {
-        if (intent?.action != ShortcutTarget.ACTION_LAUNCH_APP) return
-        val target = ShortcutTarget.fromExtras(
-            intent.getStringExtra(ShortcutTarget.EXTRA_INSTANCE_ID),
-            intent.getStringExtra(ShortcutTarget.EXTRA_PACKAGE),
-        ) ?: return
-        lifecycleScope.launch {
-            val route = shortcutLauncher.prepare(target)
-            if (route != null) {
-                pendingRoute = route
-            } else {
-                Toast.makeText(this@MainActivity, "That instance no longer exists", Toast.LENGTH_LONG).show()
             }
         }
     }
 }
 
 @Composable
-fun WayondroidApp(settings: AppSettings, onSettingsChange: (AppSettings) -> Unit, pendingRoute: String?, onRouteHandled: () -> Unit) {
+fun WayondroidApp(settings: AppSettings, onSettingsChange: (AppSettings) -> Unit) {
     val navController = rememberNavController()
     val backStackEntry by navController.currentBackStackEntryAsState()
     // The guest screen draws edge to edge, so the Scaffold must not reserve space for the system bars there
     val immersive = backStackEntry?.destination?.route == Screen.VMDisplay.route
-
-    LaunchedEffect(pendingRoute) {
-        val route = pendingRoute ?: return@LaunchedEffect
-        navController.navigate(route) { launchSingleTop = true }
-        onRouteHandled()
-    }
 
     Scaffold(
         modifier = Modifier.fillMaxSize(),
@@ -191,25 +144,10 @@ fun WayondroidApp(settings: AppSettings, onSettingsChange: (AppSettings) -> Unit
             }
 
             composable(Screen.Settings.route) {
-                val shizukuVm: ShizukuViewModel = hiltViewModel()
-                val shizukuStatus by shizukuVm.status.collectAsStateWithLifecycle()
-                val probeState by shizukuVm.probeState.collectAsStateWithLifecycle()
                 SettingsScreen(
                     settings = settings,
                     onSettingsChange = onSettingsChange,
                     onAboutClick = { navController.navigate(Screen.About.route) },
-                    onOpenShortcuts = { navController.navigate(Screen.AppShortcuts.route) },
-                    shizukuStatus = shizukuStatus,
-                    onRequestShizukuPermission = shizukuVm::requestPermission,
-                    probeState = probeState,
-                    onRunProbe = shizukuVm::runProbe,
-                    modifier = Modifier.fillMaxSize(),
-                )
-            }
-
-            composable(Screen.AppShortcuts.route) {
-                AppShortcutsScreen(
-                    onBack = { navController.popBackStack() },
                     modifier = Modifier.fillMaxSize(),
                 )
             }

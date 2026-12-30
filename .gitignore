@@ -137,3 +137,12 @@ deps/cleat/
 deps/mesa/
 deps/gfxstream/
 deps/rutabaga_gfx/
+
+# Local build/tooling caches
+.android/
+.gh-config/
+.gh-state/
+.host-lib/
+
+# Local runtime checkout used to develop the submodule
+wr-runtime/

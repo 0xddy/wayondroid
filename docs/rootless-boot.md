@@ -1,5 +1,10 @@
 # Rootless boot status (Waydroid LineageOS 20, on device)
 
+> The rootless engine now uses the `wayondroid-runtime` submodule at
+> `runtime/` instead of tawcroot. This document describes the rootfs
+> preparation, display/audio path, and guest boot requirements, which still
+> apply to the runtime.
+
 Galaxy S24 (Android 17, kernel 6.1, 4K pages, arm64 only, SELinux
 enforcing), app uid via `run-as`, `scripts/rootless/boot-init.sh`.
 

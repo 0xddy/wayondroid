@@ -24,7 +24,6 @@ namespace vine::rootless {
 namespace {
 
 const char* const kStateNames[] = {"stopped", "booting", "running", "error", "paused"};
-const int64_t kBinderdStartMs = 10000;
 
 // Android's default PATH (init sets it, init.environ.rc does not)
 const char* const kGuestPath =
@@ -84,6 +83,27 @@ pid_t spawn(const std::vector<std::string>& argv, const std::string& cwd, const 
     _exit(127);
 }
 
+// The Wayondroid runtime owns its binderd and guest process group, so it is
+// the keeper itself. It needs the guest environment plus its own controls.
+pid_t spawn_runtime(const std::vector<std::string>& argv, const std::vector<std::string>& env,
+                    const std::string& cwd, const std::string& log_path) {
+    const int log = open_log(log_path, true);
+    const pid_t pid = fork();
+    if (pid != 0) {
+        if (log >= 0) close(log);
+        return pid;
+    }
+    prctl(PR_SET_PDEATHSIG, SIGKILL);
+    redirect_stdio(log);
+    close_other_fds();
+    if (chdir(cwd.c_str()) != 0) _exit(126);
+    auto args = cstrings(argv);
+    auto envp = cstrings(env);
+    execve(args[0], args.data(), envp.data());
+    fprintf(stderr, "exec %s: %s\n", args[0], strerror(errno));
+    _exit(127);
+}
+
 pid_t parent_of(pid_t pid) {
     const auto stat = read_file_prefix("/proc/" + std::to_string(pid) + "/stat", 1024);
     if (!stat) return -1;
@@ -106,13 +126,6 @@ std::vector<pid_t> all_pids() {
     return pids;
 }
 
-std::vector<pid_t> children_of(pid_t parent) {
-    std::vector<pid_t> out;
-    for (pid_t p : all_pids())
-        if (parent_of(p) == parent) out.push_back(p);
-    return out;
-}
-
 // Every process below `root` right now
 std::vector<pid_t> descendants_of(pid_t root) {
     std::vector<std::pair<pid_t, pid_t>> links;
@@ -129,68 +142,6 @@ std::vector<pid_t> descendants_of(pid_t root) {
         }
     }
     return out;
-}
-
-// As a subreaper: kill every child until none is left (orphaned
-// grandchildren become children as their parents die)
-void kill_own_tree() {
-    const int64_t deadline = monotonic_ms() + 5000;
-    while (monotonic_ms() < deadline) {
-        while (waitpid(-1, nullptr, WNOHANG) > 0) {
-        }
-        const auto kids = children_of(getpid());
-        if (kids.empty()) {
-            if (waitpid(-1, nullptr, WNOHANG) < 0 && errno == ECHILD) return;
-        }
-        for (pid_t k : kids) kill(k, SIGKILL);
-        usleep(10000);
-    }
-}
-
-// The keeper: subreaper for init and everything it starts. Exits with
-// init's status (128 + signal when killed) after killing the rest, or
-// with 0 after a SIGTERM.
-[[noreturn]] void keeper_main(const std::vector<std::string>& argv, const std::vector<std::string>& env,
-                              const std::string& cwd, int log, int report_fd) {
-    prctl(PR_SET_PDEATHSIG, SIGTERM);
-    prctl(PR_SET_CHILD_SUBREAPER, 1);
-    redirect_stdio(log);
-    close_other_fds(report_fd);
-    sigset_t set;
-    sigemptyset(&set);
-    for (int s : {SIGCHLD, SIGTERM, SIGINT, SIGHUP}) sigaddset(&set, s);
-    sigprocmask(SIG_BLOCK, &set, nullptr);
-
-    const pid_t init = fork();
-    if (init == 0) {
-        sigprocmask(SIG_UNBLOCK, &set, nullptr);
-        close(report_fd);
-        if (chdir(cwd.c_str()) != 0) _exit(126);
-        auto args = cstrings(argv);
-        auto envp = cstrings(env);
-        execve(args[0], args.data(), envp.data());
-        fprintf(stderr, "exec %s: %s\n", args[0], strerror(errno));
-        _exit(127);
-    }
-    (void)!write(report_fd, &init, sizeof init);
-    close(report_fd);
-    if (init < 0) _exit(125);
-    for (;;) {
-        siginfo_t info{};
-        if (sigwaitinfo(&set, &info) < 0) continue;
-        if (info.si_signo != SIGCHLD) {
-            kill_own_tree();
-            _exit(0);
-        }
-        int st = 0;
-        for (pid_t w; (w = waitpid(-1, &st, WNOHANG)) > 0;) {
-            if (w != init) continue;
-            const int code = WIFEXITED(st) ? WEXITSTATUS(st) : 128 + WTERMSIG(st);
-            fprintf(stderr, "--- init exited: %d\n", code);
-            kill_own_tree();
-            _exit(code);
-        }
-    }
 }
 
 // Waits up to timeout_ms for pid, SIGKILLs it after that
@@ -254,7 +205,7 @@ bool Instance::start(std::string* error) {
         if (error) *error = "instance is already running";
         return false;
     }
-    for (const char* tool : {"libtawcroot.so", "libbinderd.so", "libvine_wl.so", "libvine_pulse.so", "libvine_lmkd.so"}) {
+    for (const char* tool : {"libwayondroid_runtime.so", "libwayondroid_binderd.so", "libvine_wl.so", "libvine_pulse.so", "libvine_lmkd.so"}) {
         if (!is_regular_file(cfg_.lib_dir + "/" + tool)) {
             if (error) *error = std::string("this build has no ") + tool;
             return false;
@@ -305,7 +256,6 @@ bool Instance::launch_services(std::string* error) {
     const std::string lib = cfg_.lib_dir + "/";
     const std::string& W = layout_.work;
     // Paths relative to W: the app data dir leaves no room in sun_path
-    binderd_pid_ = spawn({lib + "libbinderd.so", "binderfs"}, W, layout_.logs + "/binderd.log");
     wl_pid_ = spawn({lib + "libvine_wl.so", "--socket", "run/wayland-0", "--vinefb", layout_.vinefb, "--create",
                      std::to_string(cfg_.width) + "x" + std::to_string(cfg_.height), "--input", "input",
                      "--refresh", std::to_string(std::clamp(cfg_.refresh_hz, 1, 240))},
@@ -317,23 +267,11 @@ bool Instance::launch_services(std::string* error) {
                               vine::display::gpu_ahb_socket(layout_.vinefb)}, layout_.run,
                              layout_.logs + "/vine_kumquat.log");
     }
-    if (binderd_pid_ < 0 || wl_pid_ < 0 || pulse_pid_ < 0 || (cfg_.gpu && kumquat_pid_ < 0)) {
+    if (wl_pid_ < 0 || pulse_pid_ < 0 || (cfg_.gpu && kumquat_pid_ < 0)) {
         if (error) *error = std::string("fork: ") + strerror(errno);
         return false;
     }
     return true;
-}
-
-static std::vector<std::string> binds(const Layout& l) {
-    std::vector<std::string> out;
-    for (const auto& b : std::vector<std::string>{
-             l.binderfs + ":/dev/binderfs", l.data + ":/data", "/proc:/proc", "/sys:/sys", "/dev/null:/dev/null",
-             "/dev/zero:/dev/zero", "/dev/random:/dev/random", "/dev/urandom:/dev/urandom", "/dev/ptmx:/dev/ptmx",
-             "/dev/pts:/dev/pts", l.run + ":/run/user/1000"}) {
-        out.push_back("-b");
-        out.push_back(b);
-    }
-    return out;
 }
 
 std::vector<std::string> Instance::guest_env() const {
@@ -347,34 +285,31 @@ std::vector<std::string> Instance::guest_env() const {
     return env;
 }
 
-bool Instance::launch_init(std::string* error) {
-    std::vector<std::string> argv = {cfg_.lib_dir + "/libtawcroot.so", "-r", layout_.rootfs, "--init", "--all-caps", "--fake-net", "--cgroup", "--owners"};
-    for (const auto& b : binds(layout_)) argv.push_back(b);
-    for (const char* a : {"--", "/system/bin/init", "second_stage"}) argv.push_back(a);
-    const auto env = guest_env();
+std::vector<std::string> Instance::runtime_env() const {
+    auto env = guest_env();
+    env.push_back("WR_BINDERD=" + cfg_.lib_dir + "/libwayondroid_binderd.so");
+    env.push_back("WR_NO_CLEAN=1");
+    return env;
+}
 
-    int report[2];
-    if (pipe2(report, O_CLOEXEC) != 0) {
-        if (error) *error = std::string("pipe: ") + strerror(errno);
-        return false;
+bool Instance::launch_init(std::string* error) {
+    std::vector<std::string> argv = {cfg_.lib_dir + "/libwayondroid_runtime.so"};
+    argv.push_back("--bind");
+    argv.push_back(layout_.data + ":/data");
+    argv.push_back("--bind");
+    argv.push_back(layout_.run + ":/run/user/1000");
+    if (path_exists(layout_.binderfs)) {
+        argv.push_back("--bind");
+        argv.push_back(layout_.binderfs + ":/dev/binderfs");
     }
-    const int log = open_log(layout_.logs + "/init.log", true);
-    keeper_pid_ = fork();
-    if (keeper_pid_ == 0) {
-        close(report[0]);
-        keeper_main(argv, env, layout_.rootfs, log, report[1]); // init (and every service it forks) starts at the guest's /
-    }
-    close(report[1]);
-    if (log >= 0) close(log);
+    argv.push_back(layout_.rootfs);
+    argv.push_back("/system/bin/init");
+    keeper_pid_ = spawn_runtime(argv, runtime_env(), layout_.rootfs, layout_.logs + "/init.log");
+    init_pid_ = -1;
     if (keeper_pid_ < 0) {
-        close(report[0]);
         if (error) *error = std::string("fork: ") + strerror(errno);
         return false;
     }
-    pid_t init = -1;
-    const bool got = read(report[0], &init, sizeof init) == (ssize_t)sizeof init;
-    close(report[0]);
-    init_pid_ = got ? init : -1;
     return true;
 }
 
@@ -395,18 +330,6 @@ void Instance::poll() {
             return fail("Preparing the rootfs failed: " + (msg.empty() ? "exit " + std::to_string(code) : msg.substr(0, msg.size() - 1)));
         }
         if (!launch_services(&why)) return fail(why);
-        phase_ = Phase::WaitBinderd;
-        phase_since_ms_ = monotonic_ms();
-        return;
-    case Phase::WaitBinderd:
-        if (exited(binderd_pid_, &code)) {
-            binderd_pid_ = -1;
-            return fail("binderd exited (" + std::to_string(code) + ")");
-        }
-        if (!path_exists(layout_.binderfs + "/ready")) {
-            if (monotonic_ms() - phase_since_ms_ > kBinderdStartMs) fail("binderd did not start");
-            return;
-        }
         if (!launch_init(&why)) return fail(why);
         phase_ = Phase::Booting;
         phase_since_ms_ = monotonic_ms();
@@ -420,10 +343,6 @@ void Instance::poll() {
     if (exited(keeper_pid_, &code)) {
         keeper_pid_ = -1;
         return fail("Android stopped (init exited with " + std::to_string(code) + ")");
-    }
-    if (exited(binderd_pid_, &code)) {
-        binderd_pid_ = -1;
-        return fail("binderd exited (" + std::to_string(code) + ")");
     }
     if (exited(wl_pid_, &code)) {
         wl_pid_ = -1;
@@ -455,7 +374,6 @@ void Instance::teardown() {
     if (state_ == State::Paused) resume();
     reap(prep_pid_, SIGKILL, 1000);
     reap(keeper_pid_, SIGTERM, 8000);
-    reap(binderd_pid_, SIGTERM, 2000);
     reap(kumquat_pid_, SIGTERM, 2000);
     reap(wl_pid_, SIGTERM, 2000);
     reap(pulse_pid_, SIGTERM, 2000);
@@ -491,9 +409,17 @@ bool Instance::resume() {
 }
 
 std::vector<std::string> Instance::exec_argv(const std::vector<std::string>& argv) const {
-    std::vector<std::string> out = {cfg_.lib_dir + "/libtawcroot.so", "-r", layout_.rootfs, "--owners"};
-    for (const auto& b : binds(layout_)) out.push_back(b);
-    for (const char* a : {"--", "/system/bin/sh", "-c", "exec \"$@\"", "sh"}) out.push_back(a);
+    std::vector<std::string> out = {cfg_.lib_dir + "/libwayondroid_runtime.so"};
+    out.push_back("--bind");
+    out.push_back(layout_.data + ":/data");
+    out.push_back("--bind");
+    out.push_back(layout_.run + ":/run/user/1000");
+    if (path_exists(layout_.binderfs)) {
+        out.push_back("--bind");
+        out.push_back(layout_.binderfs + ":/dev/binderfs");
+    }
+    out.push_back(layout_.rootfs);
+    for (const char* a : {"/system/bin/sh", "-c", "exec \"$@\"", "sh"}) out.push_back(a);
     out.insert(out.end(), argv.begin(), argv.end());
     return out;
 }
@@ -505,7 +431,7 @@ ExecResult Instance::exec(const std::vector<std::string>& argv, int timeout_ms) 
         return r;
     }
     const auto args = exec_argv(argv);
-    const auto env = guest_env();
+    const auto env = runtime_env();
     int out[2];
     if (pipe2(out, O_CLOEXEC) != 0) {
         r.error = std::string("pipe: ") + strerror(errno);
@@ -607,7 +533,7 @@ bool Instance::send_input(const std::string& line) {
 }
 
 std::string Instance::diagnostics() const {
-    std::string out = std::string("Engine: rootless (tawcroot)\nState: ") + state_name(state_) + (booted_ ? ", booted" : "") + "\n";
+    std::string out = std::string("Engine: rootless (Wayondroid runtime)\nState: ") + state_name(state_) + (booted_ ? ", booted" : "") + "\n";
     if (!error_.empty()) out += "Error: " + error_ + "\n";
     out += "Instance: " + layout_.work + "\n";
     const std::pair<const char*, size_t> logs[] = {

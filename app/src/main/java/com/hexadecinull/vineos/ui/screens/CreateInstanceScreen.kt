@@ -50,8 +50,6 @@ fun CreateInstanceScreen(
     val storage by vm.selectedStorageMb.collectAsStateWithLifecycle()
     val cpuCores by vm.selectedCpuCores.collectAsStateWithLifecycle()
     val emoji by vm.selectedEmoji.collectAsStateWithLifecycle()
-    val root by vm.selectedRoot.collectAsStateWithLifecycle()
-    val allowRoot by vm.allowRootInstances.collectAsStateWithLifecycle()
     val isFormValid by vm.isFormValid.collectAsStateWithLifecycle()
     val state by vm.state.collectAsStateWithLifecycle()
 
@@ -151,24 +149,6 @@ fun CreateInstanceScreen(
                 step = 1,
                 onChange = { vm.selectedCpuCores.value = it },
             )
-
-            if (allowRoot) {
-                Row(
-                    Modifier.fillMaxWidth(),
-                    horizontalArrangement = Arrangement.SpaceBetween,
-                    verticalAlignment = Alignment.CenterVertically,
-                ) {
-                    Column {
-                        Text("Enable root", style = MaterialTheme.typography.labelLarge)
-                        Text(
-                            "Grants Magisk/root inside this instance",
-                            style = MaterialTheme.typography.bodySmall,
-                            color = MaterialTheme.colorScheme.onSurfaceVariant,
-                        )
-                    }
-                    Switch(checked = root, onCheckedChange = { vm.selectedRoot.value = it })
-                }
-            }
 
             if (state is CreateInstanceState.Error) {
                 Text(

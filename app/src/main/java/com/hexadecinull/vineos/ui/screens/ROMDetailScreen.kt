@@ -89,7 +89,6 @@ fun ROMDetailScreen(
                             fontWeight = FontWeight.SemiBold,
                             color = when (runMode) {
                                 AbiCompat.RunMode.NATIVE -> MaterialTheme.colorScheme.primary
-                                AbiCompat.RunMode.QEMU -> MaterialTheme.colorScheme.tertiary
                                 AbiCompat.RunMode.UNAVAILABLE -> MaterialTheme.colorScheme.error
                             },
                         )

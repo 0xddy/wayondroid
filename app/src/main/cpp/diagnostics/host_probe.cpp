@@ -38,8 +38,6 @@ HostCapabilities probe_host() {
     c.resize2fs = !find_executable("resize2fs").empty();
     c.ip_tool = !find_executable("ip").empty();
     c.iptables = !find_executable("iptables").empty();
-    c.aarch32 = host_supports_aarch32();
-
     const std::string enforce = read_file("/sys/fs/selinux/enforce").value_or("");
     c.selinux = enforce.empty() ? (path_exists("/sys/fs/selinux") ? "unknown" : "disabled")
                                 : (enforce[0] == '1' ? "enforcing" : "permissive");
@@ -66,7 +64,6 @@ std::string capabilities_to_text(const HostCapabilities& c) {
     b("resize2fs", c.resize2fs);
     b("ip", c.ip_tool);
     b("iptables", c.iptables);
-    b("aarch32", c.aarch32);
     out += "selinux=" + c.selinux + "\n";
     out += "kernel=" + c.kernel + "\n";
     return out;

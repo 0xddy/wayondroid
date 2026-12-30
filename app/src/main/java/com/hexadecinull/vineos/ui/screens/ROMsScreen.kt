@@ -175,7 +175,6 @@ private fun ROMCard(
                         ROMSizeChip(bytes = rom.sizeBytes)
                         if (rom.isLocal) ROMLocalChip()
                         when (runMode) {
-                            AbiCompat.RunMode.QEMU        -> ROMQemuChip()
                             AbiCompat.RunMode.UNAVAILABLE -> ROMUnavailableChip()
                             else                          -> {}
                         }
@@ -274,21 +273,6 @@ private fun ROMLocalChip() {
     ) {
         Text(
             text = "Local",
-            modifier = Modifier.padding(horizontal = 7.dp, vertical = 2.dp),
-            style = MaterialTheme.typography.labelSmall,
-            color = MaterialTheme.colorScheme.onTertiaryContainer,
-        )
-    }
-}
-
-@Composable
-private fun ROMQemuChip() {
-    Surface(
-        color = MaterialTheme.colorScheme.tertiaryContainer,
-        shape = RoundedCornerShape(6.dp)
-    ) {
-        Text(
-            text = "QEMU",
             modifier = Modifier.padding(horizontal = 7.dp, vertical = 2.dp),
             style = MaterialTheme.typography.labelSmall,
             color = MaterialTheme.colorScheme.onTertiaryContainer,

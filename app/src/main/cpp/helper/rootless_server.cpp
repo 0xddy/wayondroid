@@ -178,7 +178,8 @@ void RootlessServer::cmd_start(const std::string& id, const std::vector<std::str
     cfg.id = name;
     cfg.path = path;
     cfg.lib_dir = options_.lib_dir;
-    cfg.host_has_32bit = host_supports_aarch32();
+    // The Wayondroid runtime is a 64-bit aarch64 stub; the guest is zygote64-only.
+    cfg.host_has_32bit = false;
     for (size_t i = 2; i < args.size(); ++i) {
         const size_t eq = args[i].find('=');
         if (eq == std::string::npos) continue;

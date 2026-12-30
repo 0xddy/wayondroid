@@ -41,29 +41,18 @@ find_library(z-lib z)
 # Engine, helper protocol and display reader, the host tests build the same sources (tests/native/run_tests.sh)
 add_library(vine_core STATIC
     utils/vine_utils.cpp
-    container/boot_props.cpp
-    container/guest_exec.cpp
-    container/loop_mount.cpp
-    container/namespace_manager.cpp
-    container/net_setup.cpp
-    container/ramdisk.cpp
-    container/sparse_image.cpp
     diagnostics/host_probe.cpp
     diagnostics/namespace_probe.cpp
     display/pixel_convert.cpp
     display/vinefb_reader.cpp
     display/wayland/input_lines.cpp
-    helper/agent_link.cpp
-    helper/helper_server.cpp
     helper/line_server.cpp
     helper/rootless_server.cpp
-    qemu_bridge/qemu_launcher.cpp
     rootless/ext4_extract.c
     rootless/rootless_instance.cpp
     rootless/rootless_prep.cpp
 )
 target_include_directories(vine_core PUBLIC ${CMAKE_CURRENT_SOURCE_DIR})
-target_include_directories(vine_core PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/../../../../tawcroot/include)
 target_link_libraries(vine_core PUBLIC ${log-lib} ${z-lib})
 
 # Loaded into the app process: device probing and putting guest frames on a Surface
