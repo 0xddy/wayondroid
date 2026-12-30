@@ -11,6 +11,8 @@ import io.mockk.mockk
 import java.io.ByteArrayOutputStream
 import java.io.File
 import java.security.MessageDigest
+import java.util.concurrent.CountDownLatch
+import java.util.concurrent.TimeUnit
 import java.util.zip.ZipEntry
 import java.util.zip.ZipOutputStream
 import kotlinx.coroutines.flow.flowOf
@@ -54,14 +56,17 @@ class ROMRepositoryOtaTest {
         systemJson: String,
         vendorJson: String,
         files: Map<String, ByteArray> = emptyMap(),
+        zipGate: (() -> Unit)? = null,
     ): OkHttpClient =
         OkHttpClient.Builder().addInterceptor { chain ->
             val request = chain.request()
-            val body = when (val path = request.url.encodedPath) {
+            val path = request.url.encodedPath
+            val body = when (path) {
                 "/system.json" -> systemJson.toByteArray()
                 "/vendor.json" -> vendorJson.toByteArray()
                 else -> files[path] ?: error("unexpected URL: ${request.url}")
             }
+            if (path in files) zipGate?.invoke()
             Response.Builder()
                 .request(request)
                 .protocol(Protocol.HTTP_1_1)
@@ -211,5 +216,36 @@ class ROMRepositoryOtaTest {
         assertThat(result.exceptionOrNull()?.message).contains("SHA-256 verification failed")
         assertThat(repo.downloadedFiles(WaydroidOta.ROM_ID)).isNull()
         assertThat(repo.getRom(WaydroidOta.ROM_ID)?.isDownloaded).isFalse()
+    }
+
+    @Test
+    fun `download runs the system and vendor transfers in parallel`() = runTest {
+        val systemZip = zipBytes("system.img", "system-data")
+        val vendorZip = zipBytes("vendor.img", "vendor-data")
+        val bothStarted = CountDownLatch(2)
+        val repo = ROMRepository(
+            context = context(),
+            httpClient = client(
+                systemJson = json("system-new.zip", sha256(systemZip), systemZip.size.toLong(), "20.0", "VANILLA"),
+                vendorJson = json("vendor-new.zip", sha256(vendorZip), vendorZip.size.toLong(), "20.0", "MAINLINE"),
+                files = mapOf(
+                    "/system-new.zip" to systemZip,
+                    "/vendor-new.zip" to vendorZip,
+                ),
+                zipGate = {
+                    bothStarted.countDown()
+                    if (!bothStarted.await(5, TimeUnit.SECONDS)) {
+                        error("system and vendor downloads did not run in parallel")
+                    }
+                },
+            ),
+            prefs = prefs(),
+        )
+        val rom = repo.refresh().getOrThrow()
+
+        val result = repo.download(rom) {}
+
+        assertThat(result.isSuccess).isTrue()
+        assertThat(bothStarted.count).isEqualTo(0L)
     }
 }

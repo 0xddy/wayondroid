@@ -52,10 +52,10 @@ Wayondroid reads Waydroid's OTA channels directly. On the **ROMs** tab, set:
   `https://ota.waydro.id/vendor/waydroid_arm64_only/MAINLINE.json`
 
 Tap **Fetch latest**: the app reads the newest release from each JSON, shows the
-resolved LineageOS/Android version, and downloads both image zips, verifying the
-SHA-256 in each JSON. Then open the ROM and create an instance. The URLs are
-saved, so custom OTA mirrors and other `waydroid_arm64_only` channels can be
-used too.
+resolved LineageOS/Android version, and downloads both image zips in parallel,
+verifying the SHA-256 in each JSON. Then open the ROM and create an instance.
+The URLs are saved, so custom OTA mirrors and other `waydroid_arm64_only`
+channels can be used too.
 
 The first boot extracts the images and compiles every app, so it takes a few
 minutes; later boots are much faster.

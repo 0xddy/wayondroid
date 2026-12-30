@@ -12,11 +12,15 @@ import dagger.hilt.android.qualifiers.ApplicationContext
 import java.io.File
 import java.io.IOException
 import java.security.MessageDigest
+import java.util.concurrent.atomic.AtomicLong
 import javax.inject.Inject
 import javax.inject.Singleton
+import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.async
 import kotlinx.coroutines.coroutineScope
+import kotlinx.coroutines.currentCoroutineContext
+import kotlinx.coroutines.ensureActive
 import kotlinx.coroutines.flow.Flow
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.asStateFlow
@@ -100,11 +104,35 @@ class ROMRepository @Inject constructor(
                 }
 
                 updateProgress(rom.id, 0L, total, ROMDownloadState.DOWNLOADING)
-                var done = 0L
-                done += downloadOne(rom.system, systemDest, done, total, rom.id, onProgress)
-                reportProgress(rom.id, done, total, ROMDownloadState.DOWNLOADING, onProgress)
-                done += downloadOne(rom.vendor, vendorDest, done, total, rom.id, onProgress)
-                reportProgress(rom.id, done, total, ROMDownloadState.DOWNLOADING, onProgress)
+                val systemBytes = AtomicLong(0)
+                val vendorBytes = AtomicLong(0)
+                val progressLock = Any()
+                fun report() {
+                    synchronized(progressLock) {
+                        val downloaded = (systemBytes.get() + vendorBytes.get()).coerceIn(0L, total)
+                        val progress = DownloadProgress(rom.id, downloaded, total, ROMDownloadState.DOWNLOADING)
+                        updateProgress(rom.id, downloaded, total, ROMDownloadState.DOWNLOADING)
+                        onProgress(progress)
+                    }
+                }
+
+                coroutineScope {
+                    val systemDeferred = async {
+                        downloadOne(rom.system, systemDest) { bytes ->
+                            systemBytes.set(bytes)
+                            report()
+                        }
+                    }
+                    val vendorDeferred = async {
+                        downloadOne(rom.vendor, vendorDest) { bytes ->
+                            vendorBytes.set(bytes)
+                            report()
+                        }
+                    }
+                    systemDeferred.await()
+                    vendorDeferred.await()
+                }
+                report()
 
                 updateProgress(rom.id, total, total, ROMDownloadState.VERIFYING)
                 markerFile.writeText("${rom.system.sha256}\n${rom.vendor.sha256}\n")
@@ -120,6 +148,7 @@ class ROMRepository @Inject constructor(
                     updateProgress(rom.id, 0L, total, ROMDownloadState.NOT_DOWNLOADED)
                 }
                 _rom.value = _rom.value?.withDownloadState()
+                if (it is CancellationException) throw it
             }
         }
     }
@@ -171,13 +200,10 @@ class ROMRepository @Inject constructor(
         }
     }
 
-    private fun downloadOne(
+    private suspend fun downloadOne(
         image: OtaImage,
         dest: File,
-        offset: Long,
-        total: Long,
-        romId: String,
-        onProgress: (DownloadProgress) -> Unit,
+        onBytes: (Long) -> Unit,
     ): Long {
         val part = File(dest.parentFile, "${dest.name}.part")
         part.delete()
@@ -193,6 +219,7 @@ class ROMRepository @Inject constructor(
                     body.byteStream().buffered(BUFFER_SIZE).use { input ->
                         val buf = ByteArray(BUFFER_SIZE)
                         while (true) {
+                            currentCoroutineContext().ensureActive()
                             val n = input.read(buf)
                             if (n < 0) break
                             out.write(buf, 0, n)
@@ -201,11 +228,12 @@ class ROMRepository @Inject constructor(
                             val now = System.currentTimeMillis()
                             if (now - lastReportMs >= PROGRESS_INTERVAL_MS) {
                                 lastReportMs = now
-                                reportProgress(romId, offset + downloaded, total, ROMDownloadState.DOWNLOADING, onProgress)
+                                onBytes(downloaded)
                             }
                         }
                     }
                 }
+                onBytes(downloaded)
                 if (downloaded != image.sizeBytes) {
                     error("${image.filename} was $downloaded bytes, expected ${image.sizeBytes}")
                 }
@@ -264,18 +292,6 @@ class ROMRepository @Inject constructor(
 
     private fun updateProgress(romId: String, downloaded: Long, total: Long, state: ROMDownloadState) {
         _downloadProgress.value = _downloadProgress.value + (romId to DownloadProgress(romId, downloaded, total, state))
-    }
-
-    private fun reportProgress(
-        romId: String,
-        downloaded: Long,
-        total: Long,
-        state: ROMDownloadState,
-        onProgress: (DownloadProgress) -> Unit,
-    ) {
-        val progress = DownloadProgress(romId, downloaded.coerceIn(0L, total), total, state)
-        updateProgress(romId, progress.bytesDownloaded, total, state)
-        onProgress(progress)
     }
 
     companion object {
