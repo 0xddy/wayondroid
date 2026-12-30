@@ -19,40 +19,57 @@ data class ROMDetailUiState(
     val rom: ROMImage? = null,
     val progress: DownloadProgress? = null,
     val runMode: AbiCompat.RunMode = AbiCompat.RunMode.UNAVAILABLE,
+    val error: String? = null,
 )
 
 @HiltViewModel
 class ROMDetailViewModel @Inject constructor(private val romRepo: ROMRepository) : ViewModel() {
     private val romIdFlow = MutableStateFlow("")
+    private val _error = MutableStateFlow<String?>(null)
 
     // No grace period on uiState: sources are already-cached hot flows, so a rebuild on resubscribe is cheap
     val uiState: StateFlow<ROMDetailUiState> = combine(
         romIdFlow,
         romRepo.roms,
         romRepo.downloadProgress,
-    ) { romId, roms, progress ->
+        _error,
+    ) { romId, roms, progress, error ->
         val rom = roms.find { it.id == romId }
         ROMDetailUiState(
             rom = rom,
             progress = progress[romId],
             runMode = rom?.let { AbiCompat.romRunMode(it) } ?: AbiCompat.RunMode.UNAVAILABLE,
+            error = error,
         )
     }.stateIn(viewModelScope, SharingStarted.WhileSubscribed(), ROMDetailUiState())
 
     fun load(id: String) {
         romIdFlow.value = id
+        _error.value = null
         if (romRepo.getRom(id) == null) {
-            viewModelScope.launch { romRepo.fetchManifest() }
+            viewModelScope.launch {
+                romRepo.refresh().onFailure { e ->
+                    _error.value = e.message ?: "Could not read the Waydroid OTA metadata"
+                }
+            }
         }
     }
 
+    fun retry() = load(romIdFlow.value)
+
     fun download() {
         val rom = romRepo.getRom(romIdFlow.value) ?: return
-        viewModelScope.launch { romRepo.download(rom, onProgress = {}) }
+        viewModelScope.launch {
+            _error.value = null
+            romRepo.download(rom, onProgress = {}).onFailure { e ->
+                _error.value = e.message ?: "Could not download the ROM"
+            }
+        }
     }
 
     fun delete() {
         val rom = romRepo.getRom(romIdFlow.value) ?: return
         viewModelScope.launch { romRepo.delete(rom) }
     }
+
 }

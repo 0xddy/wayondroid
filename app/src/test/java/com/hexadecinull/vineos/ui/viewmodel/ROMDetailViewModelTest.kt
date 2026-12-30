@@ -3,9 +3,11 @@ package com.hexadecinull.vineos.ui.viewmodel
 import com.google.common.truth.Truth.assertThat
 import com.hexadecinull.vineos.data.models.AbiCompat
 import com.hexadecinull.vineos.data.models.DownloadProgress
+import com.hexadecinull.vineos.data.models.OtaImage
 import com.hexadecinull.vineos.data.models.ROMDownloadState
 import com.hexadecinull.vineos.data.models.ROMImage
 import com.hexadecinull.vineos.data.repository.ROMRepository
+import io.mockk.coEvery
 import io.mockk.coVerify
 import io.mockk.every
 import io.mockk.mockk
@@ -41,6 +43,7 @@ class ROMDetailViewModelTest {
         every { romRepo.getRom("id-2") } returns rom2
         every { romRepo.getRom("missing") } returns null
         every { romRepo.getRom("") } returns null
+        coEvery { romRepo.refresh() } returns Result.success(rom1)
         viewModel = ROMDetailViewModel(romRepo)
     }
 
@@ -72,15 +75,15 @@ class ROMDetailViewModelTest {
     }
 
     @Test
-    fun `load fetches the manifest when the rom is not cached yet`() = runTest(testDispatcher) {
+    fun `load refreshes the OTA metadata when the rom is not cached yet`() = runTest(testDispatcher) {
         viewModel.load("missing")
-        coVerify { romRepo.fetchManifest() }
+        coVerify { romRepo.refresh() }
     }
 
     @Test
-    fun `load does not re-fetch the manifest when the rom is already cached`() = runTest(testDispatcher) {
+    fun `load does not refresh when the rom is already cached`() = runTest(testDispatcher) {
         viewModel.load("id-1")
-        coVerify(exactly = 0) { romRepo.fetchManifest() }
+        coVerify(exactly = 0) { romRepo.refresh() }
     }
 
     @Test
@@ -127,15 +130,25 @@ class ROMDetailViewModelTest {
         coVerify { romRepo.delete(rom2) }
     }
 
+    private fun image(sizeBytes: Long) = OtaImage(
+        filename = "test.img",
+        url = "https://example.com/test.img",
+        sha256 = "0".repeat(64),
+        sizeBytes = sizeBytes,
+        version = "20.0",
+        romType = "VANILLA",
+    )
+
     private fun buildRom(id: String) = ROMImage(
         id = id,
         displayName = "ROM $id",
         androidVersion = "7.1.2",
         apiLevel = 25,
         description = "",
-        downloadUrl = "https://example.com/$id.vrom",
-        sha256 = "0".repeat(64),
-        sizeBytes = 1_000_000L,
+        system = image(500_000L),
+        vendor = image(500_000L),
+        systemOtaUrl = "https://example.com/system.json",
+        vendorOtaUrl = "https://example.com/vendor.json",
         supportedAbis = listOf(AbiCompat.ARM64_V8A),
         has32BitSupport = true,
         releaseDate = "2026-01-01",

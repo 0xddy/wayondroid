@@ -2,6 +2,7 @@ package com.hexadecinull.vineos.data
 
 import com.google.common.truth.Truth.assertThat
 import com.hexadecinull.vineos.data.models.DownloadProgress
+import com.hexadecinull.vineos.data.models.OtaImage
 import com.hexadecinull.vineos.data.models.ROMDownloadState
 import com.hexadecinull.vineos.data.models.ROMImage
 import org.junit.Test
@@ -78,9 +79,10 @@ class ROMImageTest {
     }
 
     @Test
-    fun `ROMImage localPath is null by default`() {
+    fun `ROMImage size is the system and vendor images together`() {
         val rom = buildROM()
-        assertThat(rom.localPath).isNull()
+        assertThat(rom.sizeBytes).isEqualTo(512_000_000L)
+        assertThat(rom.sizeBytes).isEqualTo(rom.system.sizeBytes + rom.vendor.sizeBytes)
     }
 
     @Test
@@ -97,15 +99,25 @@ class ROMImageTest {
         assertThat(rom.supportedAbis).doesNotContain("armeabi-v7a")
     }
 
+    private fun image(sizeBytes: Long) = OtaImage(
+        filename = "test.img",
+        url = "https://example.com/test.img",
+        sha256 = "abc123",
+        sizeBytes = sizeBytes,
+        version = "20.0",
+        romType = "VANILLA",
+    )
+
     private fun buildROM(supportedAbis: List<String> = listOf("arm64-v8a", "armeabi-v7a"), has32Bit: Boolean = true) = ROMImage(
         id = "vine-rom-7",
         displayName = "Android 7.1.2 Nougat",
         androidVersion = "7.1.2",
         apiLevel = 25,
         description = "Test ROM",
-        downloadUrl = "https://example.com/vine-rom-7.vrom",
-        sha256 = "abc123",
-        sizeBytes = 512_000_000L,
+        system = image(256_000_000L),
+        vendor = image(256_000_000L),
+        systemOtaUrl = "https://example.com/system.json",
+        vendorOtaUrl = "https://example.com/vendor.json",
         supportedAbis = supportedAbis,
         has32BitSupport = has32Bit,
         releaseDate = "2025-01-01",

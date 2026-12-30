@@ -52,7 +52,22 @@ fun ROMDetailScreen(
         val rom = uiState.rom
         if (rom == null) {
             Box(Modifier.fillMaxSize().padding(padding), contentAlignment = Alignment.Center) {
-                CircularProgressIndicator()
+                if (uiState.error != null) {
+                    Column(
+                        horizontalAlignment = Alignment.CenterHorizontally,
+                        verticalArrangement = Arrangement.spacedBy(12.dp),
+                        modifier = Modifier.padding(24.dp),
+                    ) {
+                        Text(
+                            uiState.error ?: "",
+                            color = MaterialTheme.colorScheme.error,
+                            style = MaterialTheme.typography.bodyMedium,
+                        )
+                        Button(onClick = vm::retry) { Text("Retry") }
+                    }
+                } else {
+                    CircularProgressIndicator()
+                }
             }
             return@Scaffold
         }
@@ -67,9 +82,14 @@ fun ROMDetailScreen(
         ) {
             Text(rom.description, style = MaterialTheme.typography.bodyLarge)
 
+            DetailRow("LineageOS version", rom.system.version)
             DetailRow("Android version", rom.androidVersion)
-            DetailRow("API level", rom.apiLevel.toString())
-            DetailRow("Size", formatBytes(rom.sizeBytes))
+            DetailRow("API level", if (rom.apiLevel > 0) rom.apiLevel.toString() else "Unknown")
+            DetailRow("System image", formatBytes(rom.system.sizeBytes))
+            DetailRow("Vendor image", formatBytes(rom.vendor.sizeBytes))
+            DetailRow("Total download", formatBytes(rom.sizeBytes))
+            DetailRow("System type", rom.system.romType)
+            DetailRow("Vendor type", rom.vendor.romType)
             DetailRow("32-bit app support", if (rom.has32BitSupport) "Yes" else "No")
             DetailRow("Released", rom.releaseDate)
 
@@ -96,6 +116,14 @@ fun ROMDetailScreen(
                 }
             }
 
+            if (uiState.error != null) {
+                Text(
+                    uiState.error ?: "",
+                    color = MaterialTheme.colorScheme.error,
+                    style = MaterialTheme.typography.bodySmall,
+                )
+            }
+
             Spacer(Modifier.weight(1f))
 
             val unavailable = uiState.runMode == AbiCompat.RunMode.UNAVAILABLE
@@ -120,7 +148,7 @@ fun ROMDetailScreen(
                         progress = { (uiState.progress?.progressFraction ?: 0f) },
                         modifier = Modifier.fillMaxWidth(),
                     )
-                    Text("Downloading, $pct%", style = MaterialTheme.typography.labelSmall)
+                    Text("Downloading images, $pct%", style = MaterialTheme.typography.labelSmall)
                 }
                 else -> Button(onClick = vm::download, modifier = Modifier.fillMaxWidth()) {
                     Icon(Icons.Filled.Download, contentDescription = null, modifier = Modifier.size(18.dp))

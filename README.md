@@ -38,30 +38,24 @@ processes, on the **wayondroid-runtime** userspace container runtime (the
 - An arm64-v8a phone. The app and the runtime are built for arm64 only.
 - Android 8.0 and newer.
 - Plenty of free RAM: the guest is a whole Android, GAPPS more so.
-- Storage: about twice the ROM's size per instance (images plus the extracted
-  rootfs), plus what the guest writes.
+- Storage: the downloaded OTA zips, plus about twice the image size per
+  instance (images plus the extracted rootfs), plus what the guest writes.
 
 ## Getting a ROM
 
-Wayondroid boots `.vrom` files: a zip holding a `manifest.json`, `system.img`
-and `vendor.img`. Build one from Waydroid's official images:
+Wayondroid reads Waydroid's OTA channels directly. On the **ROMs** tab, set:
 
-1. Download a system image and the vendor image from Waydroid's OTA server.
-   Use the **`waydroid_arm64_only`** builds:
-   - system: `https://ota.waydro.id/system/lineage/waydroid_arm64_only/VANILLA.json`
-     or `.../GAPPS.json` for Google apps
-   - vendor: `https://ota.waydro.id/vendor/waydroid_arm64_only/MAINLINE.json`
-     (one vendor image serves both)
+- **System OTA URL**:
+  `https://ota.waydro.id/system/lineage/waydroid_arm64_only/VANILLA.json`
+  (or `.../GAPPS.json` for Google apps)
+- **Vendor OTA URL**:
+  `https://ota.waydro.id/vendor/waydroid_arm64_only/MAINLINE.json`
 
-   Each JSON lists the file's URL and sha256.
-2. Unzip both into one folder, so it holds `system.img` and `vendor.img`.
-3. Pack them:
-
-   ```sh
-   python3 rom/package_vrom.py --kind waydroid IMAGES_DIR waydroid-arm64.vrom \
-       --name "Waydroid arm64" --android-version 16 --api-level 36
-   ```
-4. In the app, import the `.vrom` on the **ROMs** tab, then create an instance from it.
+Tap **Fetch latest**: the app reads the newest release from each JSON, shows the
+resolved LineageOS/Android version, and downloads both image zips, verifying the
+SHA-256 in each JSON. Then open the ROM and create an instance. The URLs are
+saved, so custom OTA mirrors and other `waydroid_arm64_only` channels can be
+used too.
 
 The first boot extracts the images and compiles every app, so it takes a few
 minutes; later boots are much faster.
@@ -118,8 +112,8 @@ Wayondroid app (one app uid, no root)
 - Display and audio stay in the app: `vine_wl` and `vine_pulse`.
 - The old root engine (su/namespaces/loop mounts), QEMU 32-bit emulation,
   Shizuku, GPU acceleration (gfxstream), app shortcuts and snapshots have been
-  removed. The `rom/` directory keeps the `.vrom` packager and the HWC headers
-  used by `vine_wl`.
+  removed. The `rom/` directory keeps the HWC headers used by `vine_wl` (and
+  the old `.vrom` packager for reference).
 
 ## Known limitations
 

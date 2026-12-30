@@ -128,17 +128,21 @@ fun WayondroidApp(settings: AppSettings, onSettingsChange: (AppSettings) -> Unit
             composable(Screen.ROMs.route) {
                 val vm: ROMsViewModel = hiltViewModel()
                 val uiState by vm.uiState.collectAsStateWithLifecycle()
-                val importError by vm.importError.collectAsStateWithLifecycle()
+                val systemOtaUrl by vm.systemOtaUrl.collectAsStateWithLifecycle()
+                val vendorOtaUrl by vm.vendorOtaUrl.collectAsStateWithLifecycle()
                 ROMsScreen(
                     roms = uiState.roms,
                     downloadProgress = uiState.downloadProgress,
+                    systemOtaUrl = systemOtaUrl,
+                    vendorOtaUrl = vendorOtaUrl,
+                    onSystemOtaUrlChange = { vm.systemOtaUrl.value = it },
+                    onVendorOtaUrlChange = { vm.vendorOtaUrl.value = it },
+                    onFetch = vm::saveUrls,
+                    onUseDefaultUrls = vm::resetUrls,
                     onDownloadROM = vm::download,
-                    onDeleteROM = vm::delete,
                     onROMDetail = { navController.navigate(Screen.ROMDetail.createRoute(it.id)) },
-                    onImportRom = vm::importLocalRom,
-                    importError = importError,
-                    onImportErrorShown = vm::clearImportError,
                     isLoading = uiState.isLoading,
+                    error = uiState.error,
                     modifier = Modifier.fillMaxSize(),
                 )
             }

@@ -4,15 +4,25 @@ import com.google.common.truth.Truth.assertThat
 import org.junit.Test
 
 class AbiCompatTest {
+    private fun image(sizeBytes: Long = 500_000L) = OtaImage(
+        filename = "test.img",
+        url = "https://example.com/test.img",
+        sha256 = "0".repeat(64),
+        sizeBytes = sizeBytes,
+        version = "20.0",
+        romType = "VANILLA",
+    )
+
     private fun rom(vararg abis: String) = ROMImage(
         id = "test-rom",
         displayName = "Test ROM",
         androidVersion = "13",
         apiLevel = 33,
         description = "",
-        downloadUrl = "https://example.com/test.vrom",
-        sha256 = "0".repeat(64),
-        sizeBytes = 1_000_000L,
+        system = image(),
+        vendor = image(),
+        systemOtaUrl = "https://example.com/system.json",
+        vendorOtaUrl = "https://example.com/vendor.json",
         supportedAbis = abis.toList(),
         has32BitSupport = false,
         releaseDate = "2026-01-01",

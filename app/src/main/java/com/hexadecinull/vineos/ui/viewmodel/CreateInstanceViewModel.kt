@@ -11,7 +11,6 @@ import com.hexadecinull.vineos.data.repository.ROMRepository
 import com.hexadecinull.vineos.domain.InstanceProvisioner
 import com.hexadecinull.vineos.domain.StorageSizing
 import dagger.hilt.android.lifecycle.HiltViewModel
-import java.io.File
 import java.util.UUID
 import javax.inject.Inject
 import kotlinx.coroutines.flow.MutableStateFlow
@@ -74,8 +73,8 @@ class CreateInstanceViewModel @Inject constructor(
     fun createInstance() {
         val selectedRom = romFlow.value ?: return
         if (stateFlow.value is CreateInstanceState.Creating) return
-        val romFile = selectedRom.localPath?.let { File(it) }?.takeIf { it.isFile }
-        if (romFile == null) {
+        val files = romRepo.downloadedFiles(selectedRom.id)
+        if (files == null) {
             stateFlow.value = CreateInstanceState.Error("This ROM is not downloaded yet. Download it from the ROMs tab first.")
             return
         }
@@ -84,7 +83,7 @@ class CreateInstanceViewModel @Inject constructor(
         viewModelScope.launch {
             val instanceId = UUID.randomUUID().toString()
             val storage = StorageSizing.clamp(selectedStorageMb.value, StorageSizing.maxMb(provisioner.freeBytes()))
-            val result = provisioner.create(romFile, instanceId) { progress ->
+            val result = provisioner.create(files.first, files.second, instanceId) { progress ->
                 stateFlow.value = CreateInstanceState.Creating(progress.fraction, progress.step)
             }
             result.onFailure { error ->
@@ -95,7 +94,7 @@ class CreateInstanceViewModel @Inject constructor(
                     id = instanceId,
                     name = instanceName.value.trim(),
                     romId = selectedRom.id,
-                    romVersion = selectedRom.androidVersion,
+                    romVersion = selectedRom.system.version.ifBlank { selectedRom.androidVersion },
                     storagePath = dir.absolutePath,
                     status = VMStatus.STOPPED,
                     ramMb = selectedRamMb.value,

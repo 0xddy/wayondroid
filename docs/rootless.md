@@ -60,12 +60,10 @@ Wayondroid app process (app uid)
 ```
 
 The rootless engine (`helper/rootless_server.cpp`,
-`rootless/rootless_instance.cpp`) is a second implementation of the
-helper protocol. `VineVMManager` keeps one `HelperClient` per engine:
-instances whose ROM has no `ramdisk.img` (system-as-root Waydroid
-images, `package_vrom.py --kind waydroid`) go to
-`libvine_helper.so --rootless`, started directly as the app; the others
-to the root helper under `su`.
+`rootless/rootless_instance.cpp`) implements the helper protocol.
+Instances are prepared from the Waydroid OTA `system.img` and `vendor.img`
+and run through `libvine_helper.so --base <instances>`, started directly
+as the app.
 
 How the protocol maps:
 
@@ -96,14 +94,14 @@ next to the rootfs (about twice the ROM's size on disk).
 |---|---|
 | `tawcroot/` | the runtime (MIT, imported from TAWC). Host tests: `tawcroot/test.sh --host`. Design docs: `docs/tawcroot/` |
 | `tawcroot/src/binder.c`, `tawcroot/include/binder_wire.h`, `tawcroot/binderd/` | binder emulation (below) |
-| `app/src/main/cpp/rootless/` | rootless backend: instance preparation, process supervision, `waydroid.prop` and `/proc/cmdline` generation, read-only ext4 extractor (`.vrom` images → rootfs directory) |
+| `app/src/main/cpp/rootless/` | rootless backend: instance preparation, process supervision, `waydroid.prop` and `/proc/cmdline` generation, read-only ext4 extractor (Waydroid OTA images → rootfs directory) |
 | `app/src/main/cpp/helper/` | `helper_main` gains `--rootless`; `HelperServer` dispatches to the root `Container` or the rootless engine |
 | `app/src/main/rust/vine_compositor/` | minimal Smithay compositor (xdg-shell, `wl_shm`, `wl_seat` touch/keyboard, later `android_wlegl`), derived from TAWC's `compositor/` (MIT) without its launcher, Xwayland, ando and remote parts |
 | `app/src/main/java/.../helper/HelperLauncher.kt` | root or rootless spawn |
 | `app/src/main/java/.../domain/` | engine choice: rootless by default, root when available and asked for |
 | `rom/waydroid/` | guest overlay: prop template (`ro.zygote=zygote64`, `sys.use_memfd=true`, GPU props), init rc that starts the vine agent |
 | `rom/build/` (later) | `local_manifests` patches over Waydroid's tree, Hetzner build scripts |
-| `rom/package_vrom.py --kind waydroid` | Waydroid's system.img + vendor.img (unzipped from the OTA zips) → `.vrom`, no ramdisk |
+| `rom/package_vrom.py --kind waydroid` | old packager for Waydroid's system.img + vendor.img (kept for reference; the app now downloads the OTA zips directly) |
 
 tawcroot also gets the Android device and `/proc`/`/sys` emulation, a
 nested-seccomp no-op for zygote. The ownership store is done (`--owners`,
@@ -204,9 +202,10 @@ without it a guest that switches uids sees no ownership at all.
 
 ## ROMs
 
-One `.vrom` serves both engines: the root engine loop-mounts the images,
-the rootless engine extracts them once per ROM into a shared read-only
-rootfs directory, with a per-instance writable `data` dir.
+The downloaded OTA zips hold `system.img` and `vendor.img`. The rootless
+engine extracts them once per instance into a rootfs directory, with a
+per-instance writable `data` dir. The app's ROMs tab reads the user's
+System and Vendor OTA JSON URLs and downloads and verifies both zips.
 
 - `ROMImage` gains a `kind` (`vine`, `waydroid`).
 - The root engine needs system-as-root support (it currently requires
@@ -246,7 +245,7 @@ does it. Keep a snapshot only while iterating often.
    there: system_server, SystemUI and the launcher run and injected touch
    and keys work; binderd stability remains. No ROM patches so far, only
    rootfs preparation ([rootless-boot.md](rootless-boot.md)).
-5. Rootless engine behind the helper protocol, `.vrom` extraction, UI
+5. Rootless engine behind the helper protocol, OTA image extraction, UI
    switch. In progress: the engine and the app's engine choice are done
    and host tested (`tests/native/run_rootless_tests.sh`); icons, app
    labels and snapshots are not.

@@ -1,6 +1,7 @@
 package com.hexadecinull.vineos.data
 
 import com.google.common.truth.Truth.assertThat
+import com.hexadecinull.vineos.data.models.OtaImage
 import com.hexadecinull.vineos.data.models.ROMDownloadState
 import com.hexadecinull.vineos.data.models.ROMImage
 import java.io.File
@@ -53,30 +54,25 @@ class ROMRepositoryTest {
         val rom = buildROM()
         assertThat(rom.downloadState).isEqualTo(ROMDownloadState.NOT_DOWNLOADED)
         assertThat(rom.isDownloaded).isFalse()
-        assertThat(rom.localPath).isNull()
     }
 
     @Test
-    fun `READY state has local path and isDownloaded true`() {
+    fun `READY state is marked downloaded`() {
         val rom = buildROM().copy(
             isDownloaded = true,
-            localPath = "/data/roms/vine-rom-7.vrom",
             downloadState = ROMDownloadState.READY,
         )
         assertThat(rom.isDownloaded).isTrue()
-        assertThat(rom.localPath).isNotNull()
         assertThat(rom.downloadState).isEqualTo(ROMDownloadState.READY)
     }
 
     @Test
-    fun `CORRUPTED state has local path but isDownloaded false`() {
+    fun `CORRUPTED state is not marked downloaded`() {
         val rom = buildROM().copy(
             isDownloaded = false,
-            localPath = "/data/roms/vine-rom-7.vrom",
             downloadState = ROMDownloadState.CORRUPTED,
         )
         assertThat(rom.isDownloaded).isFalse()
-        assertThat(rom.localPath).isNotNull()
         assertThat(rom.downloadState).isEqualTo(ROMDownloadState.CORRUPTED)
     }
 
@@ -86,15 +82,25 @@ class ROMRepositoryTest {
         assertThat(states).hasSize(ROMDownloadState.entries.size)
     }
 
+    private fun image(sizeBytes: Long) = OtaImage(
+        filename = "test.img",
+        url = "https://example.com/test.img",
+        sha256 = "a".repeat(64),
+        sizeBytes = sizeBytes,
+        version = "20.0",
+        romType = "VANILLA",
+    )
+
     private fun buildROM() = ROMImage(
         id = "vine-rom-7",
         displayName = "Android 7.1.2 Nougat",
         androidVersion = "7.1.2",
         apiLevel = 25,
         description = "Test ROM",
-        downloadUrl = "https://example.com/vine-rom-7.vrom",
-        sha256 = "a".repeat(64),
-        sizeBytes = 512_000_000L,
+        system = image(256_000_000L),
+        vendor = image(256_000_000L),
+        systemOtaUrl = "https://example.com/system.json",
+        vendorOtaUrl = "https://example.com/vendor.json",
         supportedAbis = listOf("arm64-v8a", "armeabi-v7a"),
         has32BitSupport = true,
         releaseDate = "2025-01-01",

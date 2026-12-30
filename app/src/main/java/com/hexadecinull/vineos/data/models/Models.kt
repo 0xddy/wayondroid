@@ -36,24 +36,36 @@ enum class VMStatus {
 }
 
 @Serializable
+data class OtaImage(
+    val filename: String,
+    val url: String,
+    val sha256: String,
+    val sizeBytes: Long,
+    val version: String,
+    val romType: String,
+    val datetime: Long = 0,
+)
+
+@Serializable
 data class ROMImage(
     val id: String,
     val displayName: String,
     val androidVersion: String,
     val apiLevel: Int,
     val description: String,
-    val downloadUrl: String,
-    val sha256: String,
-    val sizeBytes: Long,
-    val minHostApiLevel: Int = 26,
-    val supportedAbis: List<String>,
-    val has32BitSupport: Boolean,
+    val system: OtaImage,
+    val vendor: OtaImage,
+    val systemOtaUrl: String,
+    val vendorOtaUrl: String,
     val releaseDate: String,
-    val isLocal: Boolean = false,
-    val localPath: String? = null,
+    val minHostApiLevel: Int = 26,
+    val supportedAbis: List<String> = listOf(AbiCompat.ARM64_V8A),
+    val has32BitSupport: Boolean = false,
     val isDownloaded: Boolean = false,
     val downloadState: ROMDownloadState = ROMDownloadState.NOT_DOWNLOADED,
-)
+) {
+    val sizeBytes: Long get() = system.sizeBytes + vendor.sizeBytes
+}
 
 enum class ROMDownloadState {
     NOT_DOWNLOADED,

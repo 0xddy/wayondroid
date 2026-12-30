@@ -1,260 +1,288 @@
 package com.hexadecinull.vineos.data.repository
 
 import android.content.Context
-import android.net.Uri
 import android.os.StatFs
 import com.hexadecinull.vineos.data.models.DownloadProgress
+import com.hexadecinull.vineos.data.models.OtaImage
 import com.hexadecinull.vineos.data.models.ROMDownloadState
 import com.hexadecinull.vineos.data.models.ROMImage
+import com.hexadecinull.vineos.data.models.WaydroidOta
+import com.hexadecinull.vineos.data.models.WaydroidOtaRelease
 import dagger.hilt.android.qualifiers.ApplicationContext
 import java.io.File
+import java.io.IOException
 import java.security.MessageDigest
-import java.util.UUID
-import java.util.concurrent.ConcurrentHashMap
-import java.util.zip.ZipFile
 import javax.inject.Inject
 import javax.inject.Singleton
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.async
+import kotlinx.coroutines.coroutineScope
 import kotlinx.coroutines.flow.Flow
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.asStateFlow
-import kotlinx.coroutines.flow.combine
+import kotlinx.coroutines.flow.first
+import kotlinx.coroutines.flow.map
+import kotlinx.coroutines.sync.Mutex
+import kotlinx.coroutines.sync.withLock
 import kotlinx.coroutines.withContext
-import kotlinx.serialization.Serializable
 import kotlinx.serialization.json.Json
 import okhttp3.OkHttpClient
 import okhttp3.Request
 
+/**
+ * Resolves the user's Waydroid System and Vendor OTA JSON URLs to the newest
+ * image zips, downloads and verifies both, and exposes the pair as one ROM.
+ */
 @Singleton
-class ROMRepository @Inject constructor(@ApplicationContext private val context: Context, private val httpClient: OkHttpClient) {
+class ROMRepository @Inject constructor(
+    @ApplicationContext private val context: Context,
+    private val httpClient: OkHttpClient,
+    private val prefs: AppPreferences,
+) {
     private val romsDir = File(context.filesDir, "roms").also { it.mkdirs() }
-    private val localRomsFile = File(romsDir, "local_roms.json")
+    private val romDir = File(romsDir, WaydroidOta.ROM_ID).also { it.mkdirs() }
+    private val metadataFile = File(romDir, METADATA_FILE)
+    private val markerFile = File(romDir, MARKER_FILE)
     private val json = Json { ignoreUnknownKeys = true }
-    private val verifyCache = ConcurrentHashMap<String, Boolean>()
+    private val operationMutex = Mutex()
 
-    private val _manifestRoms = MutableStateFlow<List<ROMImage>>(emptyList())
-    private val _localRoms = MutableStateFlow(loadLocalRoms())
-    val roms: Flow<List<ROMImage>> = combine(_manifestRoms, _localRoms) { manifest, local -> manifest + local }
+    private val _rom = MutableStateFlow(loadCachedRom())
+    val roms: Flow<List<ROMImage>> = _rom.map { listOfNotNull(it) }
 
     private val _downloadProgress = MutableStateFlow<Map<String, DownloadProgress>>(emptyMap())
     val downloadProgress: Flow<Map<String, DownloadProgress>> = _downloadProgress.asStateFlow()
 
-    suspend fun fetchManifest(): Result<List<ROMImage>> = withContext(Dispatchers.IO) {
-        runCatching {
-            val request = Request.Builder().url(MANIFEST_URL).build()
-            val body = httpClient.newCall(request).execute().use { response ->
-                if (!response.isSuccessful) error("HTTP ${response.code}")
-                response.body.string()
+    init {
+        _rom.value = _rom.value?.withDownloadState()
+    }
+
+    suspend fun refresh(): Result<ROMImage> = withContext(Dispatchers.IO) {
+        operationMutex.withLock {
+            runCatching {
+                val systemOtaUrl = prefs.waydroidSystemOtaUrl.first().trim()
+                val vendorOtaUrl = prefs.waydroidVendorOtaUrl.first().trim()
+                if (systemOtaUrl.isBlank()) error("Set a Waydroid system OTA URL first")
+                if (vendorOtaUrl.isBlank()) error("Set a Waydroid vendor OTA URL first")
+
+                val (system, vendor) = coroutineScope {
+                    val systemDeferred = async { fetchLatest(systemOtaUrl, "system") }
+                    val vendorDeferred = async { fetchLatest(vendorOtaUrl, "vendor") }
+                    systemDeferred.await() to vendorDeferred.await()
+                }
+                val rom = WaydroidOta.toRom(system, vendor, systemOtaUrl, vendorOtaUrl)
+                val stateful = rom.withDownloadState()
+                _rom.value = stateful
+                saveMetadata(stateful)
+                stateful
             }
-            val manifest = json.decodeFromString<ROMManifest>(body)
-            val enriched = manifest.roms.map { rom ->
-                val localFile = File(romsDir, "${rom.id}.vrom")
-                val present = localFile.exists()
-                val valid = present && verifyFile(localFile, rom.sha256)
-                rom.copy(
-                    localPath = if (present) localFile.absolutePath else null,
-                    isDownloaded = valid,
-                    downloadState = when {
-                        valid -> ROMDownloadState.READY
-                        present -> ROMDownloadState.CORRUPTED
-                        else -> ROMDownloadState.NOT_DOWNLOADED
-                    },
-                )
-            }
-            _manifestRoms.value = enriched
-            enriched
         }
     }
 
     suspend fun download(rom: ROMImage, onProgress: (DownloadProgress) -> Unit): Result<File> = withContext(Dispatchers.IO) {
-        val dest = File(romsDir, "${rom.id}.vrom")
-        val part = File(romsDir, "${rom.id}.vrom.part")
-        runCatching {
-            val free = StatFs(romsDir.path).availableBytes
-            if (rom.sizeBytes > 0 && free < rom.sizeBytes + MIN_FREE_BYTES) {
-                error("Not enough free storage. This ROM needs ${rom.sizeBytes / MB} MB and ${free / MB} MB are free.")
-            }
-            updateProgress(rom.id, 0L, rom.sizeBytes, ROMDownloadState.DOWNLOADING)
-
-            val digest = MessageDigest.getInstance("SHA-256")
-            val request = Request.Builder().url(rom.downloadUrl).build()
-            httpClient.newCall(request).execute().use { response ->
-                if (!response.isSuccessful) error("HTTP ${response.code}")
-                val body = response.body
-                val totalBytes = body.contentLength().takeIf { it > 0 } ?: rom.sizeBytes
-
-                part.outputStream().buffered(BUFFER_SIZE).use { out ->
-                    body.byteStream().buffered(BUFFER_SIZE).use { input ->
-                        var downloaded = 0L
-                        var lastReportMs = 0L
-                        val buf = ByteArray(BUFFER_SIZE)
-                        var read: Int
-                        while (input.read(buf).also { read = it } != -1) {
-                            out.write(buf, 0, read)
-                            digest.update(buf, 0, read)
-                            downloaded += read
-                            val now = System.currentTimeMillis()
-                            if (now - lastReportMs >= PROGRESS_INTERVAL_MS) {
-                                lastReportMs = now
-                                updateProgress(rom.id, downloaded, totalBytes, ROMDownloadState.DOWNLOADING)
-                                onProgress(DownloadProgress(rom.id, downloaded, totalBytes, ROMDownloadState.DOWNLOADING))
-                            }
-                        }
+        operationMutex.withLock {
+            val total = rom.sizeBytes
+            val systemDest = systemFile()
+            val vendorDest = vendorFile()
+            val systemPart = File(romDir, "$SYSTEM_FILE.part")
+            val vendorPart = File(romDir, "$VENDOR_FILE.part")
+            runCatching {
+                if (rom.id != WaydroidOta.ROM_ID) error("Unknown ROM")
+                val free = StatFs(romDir.path).availableBytes
+                if (free > 0 && free < total + MIN_FREE_BYTES) {
+                    val existing = listOf(systemDest, vendorDest).sumOf { if (it.isFile) it.length() else 0L }
+                    if (free + existing < total + MIN_FREE_BYTES) {
+                        error("Not enough free storage. This ROM needs ${total / MB} MB and ${free / MB} MB are free.")
                     }
+                    // Replacing old images: free their space before downloading.
+                    systemDest.delete()
+                    vendorDest.delete()
+                    markerFile.delete()
                 }
-            }
 
-            updateProgress(rom.id, rom.sizeBytes, rom.sizeBytes, ROMDownloadState.VERIFYING)
-            val actual = digest.digest().joinToString("") { "%02x".format(it) }
-            if (!actual.equals(rom.sha256, ignoreCase = true)) {
-                part.delete()
-                updateProgress(rom.id, 0L, rom.sizeBytes, ROMDownloadState.CORRUPTED)
-                error("SHA-256 verification failed for ${rom.id}")
-            }
-            dest.delete()
-            if (!part.renameTo(dest)) error("Could not save the downloaded ROM")
+                updateProgress(rom.id, 0L, total, ROMDownloadState.DOWNLOADING)
+                var done = 0L
+                done += downloadOne(rom.system, systemDest, done, total, rom.id, onProgress)
+                reportProgress(rom.id, done, total, ROMDownloadState.DOWNLOADING, onProgress)
+                done += downloadOne(rom.vendor, vendorDest, done, total, rom.id, onProgress)
+                reportProgress(rom.id, done, total, ROMDownloadState.DOWNLOADING, onProgress)
 
-            updateProgress(rom.id, rom.sizeBytes, rom.sizeBytes, ROMDownloadState.READY)
-            refreshROM(rom.id, dest)
-            dest
-        }.onFailure {
-            part.delete()
-            if (_downloadProgress.value[rom.id]?.state != ROMDownloadState.CORRUPTED) {
-                updateProgress(rom.id, 0L, rom.sizeBytes, ROMDownloadState.NOT_DOWNLOADED)
+                updateProgress(rom.id, total, total, ROMDownloadState.VERIFYING)
+                markerFile.writeText("${rom.system.sha256}\n${rom.vendor.sha256}\n")
+                val updated = rom.copy(isDownloaded = true, downloadState = ROMDownloadState.READY)
+                _rom.value = updated
+                saveMetadata(updated)
+                updateProgress(rom.id, total, total, ROMDownloadState.READY)
+                romDir
+            }.onFailure {
+                systemPart.delete()
+                vendorPart.delete()
+                if (_downloadProgress.value[rom.id]?.state != ROMDownloadState.CORRUPTED) {
+                    updateProgress(rom.id, 0L, total, ROMDownloadState.NOT_DOWNLOADED)
+                }
+                _rom.value = _rom.value?.withDownloadState()
             }
         }
     }
 
     suspend fun delete(rom: ROMImage) = withContext(Dispatchers.IO) {
-        if (rom.isLocal) {
-            rom.localPath?.let { File(it).delete() }
-            _localRoms.value = _localRoms.value.filterNot { it.id == rom.id }
-            saveLocalRoms()
-        } else {
-            File(romsDir, "${rom.id}.vrom").delete()
-            refreshROM(rom.id, null)
+        operationMutex.withLock {
+            if (rom.id == WaydroidOta.ROM_ID) {
+                systemFile().delete()
+                vendorFile().delete()
+                File(romDir, "$SYSTEM_FILE.part").delete()
+                File(romDir, "$VENDOR_FILE.part").delete()
+                markerFile.delete()
+                val updated = _rom.value?.copy(isDownloaded = false, downloadState = ROMDownloadState.NOT_DOWNLOADED)
+                if (updated != null) {
+                    _rom.value = updated
+                    saveMetadata(updated)
+                }
+                _downloadProgress.value = _downloadProgress.value - rom.id
+            }
         }
     }
 
-    // Copies a picked .vrom into app storage, reads its embedded manifest.json for metadata, and registers it alongside the manifest-fetched ROMs
-    suspend fun importLocalRom(sourceUri: Uri): Result<ROMImage> = withContext(Dispatchers.IO) {
-        runCatching {
-            val id = "local-${UUID.randomUUID()}"
-            val dest = File(romsDir, "$id.vrom")
+    fun getRom(romId: String): ROMImage? = _rom.value?.takeIf { it.id == romId }
 
+    /** The two downloaded OTA zips, ready for the instance provisioner. */
+    fun downloadedFiles(romId: String): Pair<File, File>? {
+        val rom = _rom.value?.takeIf { it.id == romId && it.isDownloaded } ?: return null
+        val system = systemFile()
+        val vendor = vendorFile()
+        if (!system.isFile || !vendor.isFile) return null
+        if (system.length() != rom.system.sizeBytes || vendor.length() != rom.vendor.sizeBytes) return null
+        return system to vendor
+    }
+
+    private fun fetchLatest(url: String, label: String): WaydroidOtaRelease {
+        val body = try {
+            val request = Request.Builder().url(url).build()
+            httpClient.newCall(request).execute().use { response ->
+                if (!response.isSuccessful) error("HTTP ${response.code}")
+                response.body.string()
+            }
+        } catch (e: Exception) {
+            throw IOException("Could not read the $label OTA: ${e.message ?: e.javaClass.simpleName}", e)
+        }
+        return try {
+            WaydroidOta.parseLatest(body)
+        } catch (e: Exception) {
+            throw IOException("Invalid $label OTA JSON: ${e.message ?: e.javaClass.simpleName}", e)
+        }
+    }
+
+    private fun downloadOne(
+        image: OtaImage,
+        dest: File,
+        offset: Long,
+        total: Long,
+        romId: String,
+        onProgress: (DownloadProgress) -> Unit,
+    ): Long {
+        val part = File(dest.parentFile, "${dest.name}.part")
+        part.delete()
+        try {
             val digest = MessageDigest.getInstance("SHA-256")
-            context.contentResolver.openInputStream(sourceUri)?.use { input ->
-                dest.outputStream().buffered(BUFFER_SIZE).use { output ->
-                    val buf = ByteArray(BUFFER_SIZE)
-                    var read: Int
-                    while (input.read(buf).also { read = it } != -1) {
-                        output.write(buf, 0, read)
-                        digest.update(buf, 0, read)
+            val request = Request.Builder().url(image.url).build()
+            httpClient.newCall(request).execute().use { response ->
+                if (!response.isSuccessful) error("HTTP ${response.code} for ${image.filename}")
+                val body = response.body
+                var downloaded = 0L
+                var lastReportMs = 0L
+                part.outputStream().buffered(BUFFER_SIZE).use { out ->
+                    body.byteStream().buffered(BUFFER_SIZE).use { input ->
+                        val buf = ByteArray(BUFFER_SIZE)
+                        while (true) {
+                            val n = input.read(buf)
+                            if (n < 0) break
+                            out.write(buf, 0, n)
+                            digest.update(buf, 0, n)
+                            downloaded += n
+                            val now = System.currentTimeMillis()
+                            if (now - lastReportMs >= PROGRESS_INTERVAL_MS) {
+                                lastReportMs = now
+                                reportProgress(romId, offset + downloaded, total, ROMDownloadState.DOWNLOADING, onProgress)
+                            }
+                        }
                     }
                 }
-            } ?: error("Could not open the selected file")
-
-            val entry = runCatching { readVromManifest(dest) }.getOrNull()
-                ?: run {
-                    dest.delete()
-                    error("Not a valid .vrom file (missing or unreadable manifest.json)")
+                if (downloaded != image.sizeBytes) {
+                    error("${image.filename} was $downloaded bytes, expected ${image.sizeBytes}")
                 }
-
-            val rom = ROMImage(
-                id = id,
-                displayName = entry.displayName,
-                androidVersion = entry.androidVersion,
-                apiLevel = entry.apiLevel,
-                description = "Imported from device storage",
-                downloadUrl = "",
-                sha256 = digest.digest().joinToString("") { "%02x".format(it) },
-                sizeBytes = dest.length(),
-                supportedAbis = entry.supportedAbis,
-                has32BitSupport = entry.has32BitSupport,
-                releaseDate = entry.releaseDate,
-                isLocal = true,
-                localPath = dest.absolutePath,
-                isDownloaded = true,
-                downloadState = ROMDownloadState.READY,
-            )
-
-            _localRoms.value = _localRoms.value + rom
-            saveLocalRoms()
-            rom
+            }
+            val actual = digest.digest().joinToString("") { "%02x".format(it) }
+            if (!actual.equals(image.sha256, ignoreCase = true)) {
+                error("SHA-256 verification failed for ${image.filename}")
+            }
+            dest.delete()
+            if (!part.renameTo(dest)) error("Could not save ${image.filename}")
+            return image.sizeBytes
+        } catch (e: Exception) {
+            part.delete()
+            throw e
         }
     }
 
-    private fun readVromManifest(vromFile: File): VromManifestEntry {
-        ZipFile(vromFile).use { zip ->
-            val entry = zip.getEntry("manifest.json") ?: error("manifest.json not found in archive")
-            val text = zip.getInputStream(entry).bufferedReader().use { it.readText() }
-            return json.decodeFromString(text)
+    private fun ROMImage.withDownloadState(): ROMImage {
+        val system = systemFile()
+        val vendor = vendorFile()
+        val filesPresent = system.isFile || vendor.isFile
+        val filesMatch = system.isFile && vendor.isFile &&
+            system.length() == this.system.sizeBytes &&
+            vendor.length() == this.vendor.sizeBytes
+        val marker = if (markerFile.isFile) {
+            runCatching { markerFile.readLines() }.getOrDefault(emptyList())
+        } else {
+            emptyList()
         }
+        val markerMatches = marker.size >= 2 &&
+            marker[0].equals(this.system.sha256, ignoreCase = true) &&
+            marker[1].equals(this.vendor.sha256, ignoreCase = true)
+        val ready = filesMatch && markerMatches
+        return copy(
+            isDownloaded = ready,
+            downloadState = when {
+                ready -> ROMDownloadState.READY
+                filesPresent -> ROMDownloadState.CORRUPTED
+                else -> ROMDownloadState.NOT_DOWNLOADED
+            },
+        )
     }
 
-    private fun loadLocalRoms(): List<ROMImage> {
-        if (!localRomsFile.exists()) return emptyList()
-        return runCatching { json.decodeFromString<List<ROMImage>>(localRomsFile.readText()) }.getOrDefault(emptyList())
+    private fun loadCachedRom(): ROMImage? {
+        if (!metadataFile.isFile) return null
+        return runCatching { json.decodeFromString<ROMImage>(metadataFile.readText()) }.getOrNull()
     }
 
-    private fun saveLocalRoms() {
-        runCatching { localRomsFile.writeText(json.encodeToString(_localRoms.value)) }
+    private fun saveMetadata(rom: ROMImage) {
+        runCatching { metadataFile.writeText(json.encodeToString(rom)) }
     }
 
-    fun getROMFile(romId: String): File? {
-        val f = File(romsDir, "$romId.vrom")
-        return if (f.exists()) f else null
-    }
+    private fun systemFile() = File(romDir, SYSTEM_FILE)
 
-    fun getRom(romId: String): ROMImage? = (_manifestRoms.value + _localRoms.value).find { it.id == romId }
-
-    private fun hashFile(file: File): String {
-        val digest = MessageDigest.getInstance("SHA-256")
-        file.inputStream().buffered(BUFFER_SIZE).use { stream ->
-            val buf = ByteArray(BUFFER_SIZE)
-            var read: Int
-            while (stream.read(buf).also { read = it } != -1) digest.update(buf, 0, read)
-        }
-        return digest.digest().joinToString("") { "%02x".format(it) }
-    }
-
-    // Hashing a multi-GB ROM takes seconds, so the answer is remembered until the file or the expected hash changes
-    private fun verifyFile(file: File, expectedSha256: String): Boolean {
-        if (!file.exists()) return false
-        val key = "${file.absolutePath}|${file.length()}|${file.lastModified()}|$expectedSha256"
-        return verifyCache.getOrPut(key) { hashFile(file).equals(expectedSha256, ignoreCase = true) }
-    }
+    private fun vendorFile() = File(romDir, VENDOR_FILE)
 
     private fun updateProgress(romId: String, downloaded: Long, total: Long, state: ROMDownloadState) {
         _downloadProgress.value = _downloadProgress.value + (romId to DownloadProgress(romId, downloaded, total, state))
     }
 
-    private fun refreshROM(romId: String, localFile: File?) {
-        _manifestRoms.value = _manifestRoms.value.map { rom ->
-            if (rom.id == romId) {
-                rom.copy(
-                    localPath = localFile?.absolutePath,
-                    isDownloaded = localFile != null,
-                    downloadState = if (localFile != null) ROMDownloadState.READY else ROMDownloadState.NOT_DOWNLOADED,
-                )
-            } else {
-                rom
-            }
-        }
+    private fun reportProgress(
+        romId: String,
+        downloaded: Long,
+        total: Long,
+        state: ROMDownloadState,
+        onProgress: (DownloadProgress) -> Unit,
+    ) {
+        val progress = DownloadProgress(romId, downloaded.coerceIn(0L, total), total, state)
+        updateProgress(romId, progress.bytesDownloaded, total, state)
+        onProgress(progress)
     }
 
-    @Serializable
-    private data class VromManifestEntry(
-        val displayName: String,
-        val androidVersion: String,
-        val apiLevel: Int,
-        val supportedAbis: List<String>,
-        val has32BitSupport: Boolean = false,
-        val releaseDate: String = "",
-    )
-
     companion object {
-        private const val MANIFEST_URL = "https://vineos.hexadecinull.dpdns.org/roms/manifest.json"
+        private const val SYSTEM_FILE = "system.zip"
+        private const val VENDOR_FILE = "vendor.zip"
+        private const val METADATA_FILE = "rom.json"
+        private const val MARKER_FILE = "downloaded.sha256"
         private const val BUFFER_SIZE = 64 * 1024
         private const val PROGRESS_INTERVAL_MS = 250L
         private const val MB = 1024L * 1024L

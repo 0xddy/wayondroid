@@ -38,12 +38,17 @@ class AppPreferences @Inject constructor(@ApplicationContext private val context
         val GUEST_RESOLUTION = stringPreferencesKey("guest_resolution")
         val AVOID_CUTOUT = booleanPreferencesKey("avoid_cutout")
         val GUEST_NETWORK = booleanPreferencesKey("guest_network")
+        val WAYDROID_SYSTEM_OTA_URL = stringPreferencesKey("waydroid_system_ota_url")
+        val WAYDROID_VENDOR_OTA_URL = stringPreferencesKey("waydroid_vendor_ota_url")
     }
 
     companion object {
         const val DEFAULT_RAM_MB = 1024
         const val DEFAULT_STORAGE_MB = 4096
         const val DEFAULT_CPU_CORES = 0
+        const val DEFAULT_SYSTEM_OTA_URL = "https://ota.waydro.id/system/lineage/waydroid_arm64_only/VANILLA.json"
+        const val GAPPS_SYSTEM_OTA_URL = "https://ota.waydro.id/system/lineage/waydroid_arm64_only/GAPPS.json"
+        const val DEFAULT_VENDOR_OTA_URL = "https://ota.waydro.id/vendor/waydroid_arm64_only/MAINLINE.json"
     }
 
     val dynamicColor: Flow<Boolean> = store.data
@@ -90,6 +95,14 @@ class AppPreferences @Inject constructor(@ApplicationContext private val context
         .catchIO()
         .map { it[Keys.GUEST_NETWORK] ?: true }
 
+    val waydroidSystemOtaUrl: Flow<String> = store.data
+        .catchIO()
+        .map { it[Keys.WAYDROID_SYSTEM_OTA_URL] ?: DEFAULT_SYSTEM_OTA_URL }
+
+    val waydroidVendorOtaUrl: Flow<String> = store.data
+        .catchIO()
+        .map { it[Keys.WAYDROID_VENDOR_OTA_URL] ?: DEFAULT_VENDOR_OTA_URL }
+
     suspend fun setDynamicColor(value: Boolean) = store.edit { it[Keys.DYNAMIC_COLOR] = value }
 
     suspend fun setKeepScreenOn(value: Boolean) = store.edit { it[Keys.KEEP_SCREEN_ON] = value }
@@ -111,6 +124,10 @@ class AppPreferences @Inject constructor(@ApplicationContext private val context
     suspend fun setAvoidCutout(value: Boolean) = store.edit { it[Keys.AVOID_CUTOUT] = value }
 
     suspend fun setGuestNetwork(value: Boolean) = store.edit { it[Keys.GUEST_NETWORK] = value }
+
+    suspend fun setWaydroidSystemOtaUrl(value: String) = store.edit { it[Keys.WAYDROID_SYSTEM_OTA_URL] = value }
+
+    suspend fun setWaydroidVendorOtaUrl(value: String) = store.edit { it[Keys.WAYDROID_VENDOR_OTA_URL] = value }
 
     private fun Flow<Preferences>.catchIO() = catch { e -> if (e is IOException) emit(emptyPreferences()) else throw e }
 }

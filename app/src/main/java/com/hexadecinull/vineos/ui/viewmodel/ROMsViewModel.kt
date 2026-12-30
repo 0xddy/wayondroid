@@ -1,18 +1,18 @@
 package com.hexadecinull.vineos.ui.viewmodel
 
-import android.net.Uri
 import androidx.lifecycle.ViewModel
 import androidx.lifecycle.viewModelScope
 import com.hexadecinull.vineos.data.models.DownloadProgress
 import com.hexadecinull.vineos.data.models.ROMImage
+import com.hexadecinull.vineos.data.repository.AppPreferences
 import com.hexadecinull.vineos.data.repository.ROMRepository
 import dagger.hilt.android.lifecycle.HiltViewModel
 import javax.inject.Inject
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.SharingStarted
 import kotlinx.coroutines.flow.StateFlow
-import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.flow.combine
+import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.flow.stateIn
 import kotlinx.coroutines.launch
 
@@ -24,16 +24,25 @@ data class ROMsUiState(
 )
 
 @HiltViewModel
-class ROMsViewModel @Inject constructor(private val romRepo: ROMRepository) : ViewModel() {
-    private val _importError = MutableStateFlow<String?>(null)
-    val importError: StateFlow<String?> = _importError.asStateFlow()
+class ROMsViewModel @Inject constructor(
+    private val romRepo: ROMRepository,
+    private val prefs: AppPreferences,
+) : ViewModel() {
+    val systemOtaUrl = MutableStateFlow(AppPreferences.DEFAULT_SYSTEM_OTA_URL)
+    val vendorOtaUrl = MutableStateFlow(AppPreferences.DEFAULT_VENDOR_OTA_URL)
+
+    private val _loading = MutableStateFlow(true)
+    private val _error = MutableStateFlow<String?>(null)
+    private var refreshGeneration = 0
 
     // No grace period on uiState: sources are already-cached hot flows, so a rebuild on resubscribe is cheap
     val uiState: StateFlow<ROMsUiState> = combine(
         romRepo.roms,
         romRepo.downloadProgress,
-    ) { roms, progress ->
-        ROMsUiState(roms = roms, downloadProgress = progress, isLoading = false)
+        _loading,
+        _error,
+    ) { roms, progress, loading, error ->
+        ROMsUiState(roms = roms, downloadProgress = progress, isLoading = loading, error = error)
     }.stateIn(
         scope = viewModelScope,
         started = SharingStarted.WhileSubscribed(),
@@ -41,36 +50,52 @@ class ROMsViewModel @Inject constructor(private val romRepo: ROMRepository) : Vi
     )
 
     init {
-        fetchManifest()
-    }
-
-    fun fetchManifest() {
         viewModelScope.launch {
-            romRepo.fetchManifest()
+            systemOtaUrl.value = prefs.waydroidSystemOtaUrl.first()
+            vendorOtaUrl.value = prefs.waydroidVendorOtaUrl.first()
+            refresh()
         }
     }
 
-    fun download(rom: ROMImage) {
+    fun refresh() {
+        val generation = ++refreshGeneration
         viewModelScope.launch {
-            romRepo.download(rom, onProgress = {})
-        }
-    }
-
-    fun delete(rom: ROMImage) {
-        viewModelScope.launch {
-            romRepo.delete(rom)
-        }
-    }
-
-    fun importLocalRom(uri: Uri) {
-        viewModelScope.launch {
-            romRepo.importLocalRom(uri).onFailure { e ->
-                _importError.value = e.message ?: "Could not import that file"
+            _loading.value = true
+            _error.value = null
+            val result = romRepo.refresh()
+            if (generation == refreshGeneration) {
+                result.onFailure { e ->
+                    _error.value = e.message ?: "Could not read the Waydroid OTA metadata"
+                }
+                _loading.value = false
             }
         }
     }
 
-    fun clearImportError() {
-        _importError.value = null
+    fun saveUrls() {
+        viewModelScope.launch {
+            val system = systemOtaUrl.value.trim()
+            val vendor = vendorOtaUrl.value.trim()
+            systemOtaUrl.value = system
+            vendorOtaUrl.value = vendor
+            prefs.setWaydroidSystemOtaUrl(system)
+            prefs.setWaydroidVendorOtaUrl(vendor)
+            refresh()
+        }
     }
+
+    fun resetUrls() {
+        systemOtaUrl.value = AppPreferences.DEFAULT_SYSTEM_OTA_URL
+        vendorOtaUrl.value = AppPreferences.DEFAULT_VENDOR_OTA_URL
+    }
+
+    fun download(rom: ROMImage) {
+        viewModelScope.launch {
+            _error.value = null
+            romRepo.download(rom, onProgress = {}).onFailure { e ->
+                _error.value = e.message ?: "Could not download the ROM"
+            }
+        }
+    }
+
 }
