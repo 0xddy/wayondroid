@@ -131,6 +131,11 @@ target_compile_options(vine_gralloc PRIVATE -fvisibility=hidden)
 target_link_libraries(vine_gralloc PRIVATE dl)
 target_link_options(vine_gralloc PRIVATE -Wl,-z,max-page-size=16384)
 
+# Read host policy metadata for the guest VINTF check.
+add_library(vine_kernel_info SHARED rootless/kernel_info.c)
+target_link_libraries(vine_kernel_info PRIVATE dl)
+target_link_options(vine_kernel_info PRIVATE -Wl,-z,max-page-size=16384)
+
 # Waydroid's composer and its HIDL entry point share one thread pool.
 add_library(vine_hwc_pool SHARED rootless/hwc_pool.c)
 target_link_libraries(vine_hwc_pool PRIVATE dl)

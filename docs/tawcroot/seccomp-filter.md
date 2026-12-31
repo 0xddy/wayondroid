@@ -15,8 +15,8 @@ if arch != AUDIT_ARCH_<our-arch>: KILL_PROCESS  // can't happen, defense in dept
 load syscall_nr from seccomp_data (offset 0)
 binary search over the sorted trap set (+ rt_sigreturn):
   not in set              → ALLOW
-  close, args[0] < 1000   → ALLOW   // closefrom fast path
-  fcntl, args[0] < 1000, args[1] not F_ADD_SEALS/F_GET_SEALS
+  close, args[0] < 896   → ALLOW   // closefrom fast path
+  fcntl, args[0] < 896, args[1] not F_ADD_SEALS/F_GET_SEALS
                           → ALLOW   // only reserved fds and shm seals need us
   clone with CLONE_VM     → ALLOW   // threads, vfork
   otherwise               → JA ipcheck
@@ -39,7 +39,7 @@ cacheable shape.
 **Implementation note:** seccomp cBPF operates on 32-bit words.
 `seccomp_data.instruction_pointer` is a `__u64` at offset 8 (after
 `int nr` at 0 and `__u32 arch` at 4); you must `BPF_LD_ABS_W` both
-halves (offsets 8 and 12) and compare each. On aarch64 with base 0x2000000000 the high 32 bits
+halves (offsets 8 and 12) and compare each. On aarch64 with base 0x800000000 the high 32 bits
 are non-zero — a filter that only checks the low half would
 mis-ALLOW guest code at a coincidentally matching low address.
 

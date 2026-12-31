@@ -319,7 +319,7 @@ Consequences:
   region. Use `-Wl,--image-base=<addr>` (NDK lld does **not**
   support `-Ttext-segment` — it errors out and explicitly
   recommends `--image-base`). Bases:
-  **0x2000000000** for aarch64 (matches proot's `LOADER_ADDRESS`),
+  **0x800000000** for aarch64 (below the 16 KiB Android ASan shadow),
   **0x40000000** for x86_64. The aarch64 number can be high
   because `R_AARCH64_CALL26` and friends are PC-relative and the
   binary is internally self-consistent. The x86_64 number is

@@ -23,6 +23,7 @@
 #include <string.h>
 #include <sys/ioctl.h>
 #include <sys/socket.h>
+#include <sys/select.h>
 #include <sys/time.h>
 #include <sys/wait.h>
 #include <unistd.h>
@@ -191,6 +192,13 @@ static int local_net_prefixes(void)
 
 int main(void)
 {
+	/* wpa_supplicant uses FD_SET after init has reserved dozens of fds. */
+	int sockets[40];
+	for (int i = 0; i < 40; ++i) {
+		sockets[i] = nl_socket(0);
+		if (sockets[i] < 0 || sockets[i] >= FD_SETSIZE) return 25;
+	}
+	for (int i = 0; i < 40; ++i) close(sockets[i]);
 	if (!local_net_prefixes()) return 24;
 	DIR *d = opendir("/sys/class/net");
 	int lo = 0, eth = 0;

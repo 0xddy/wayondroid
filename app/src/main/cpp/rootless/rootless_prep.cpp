@@ -10,6 +10,7 @@
 #include <dirent.h>
 #include <fcntl.h>
 #include <sys/stat.h>
+#include <sys/utsname.h>
 #include <unistd.h>
 
 namespace vine::rootless {
@@ -80,6 +81,38 @@ std::string with_service_option(const std::string& rc, const std::string& servic
     while (end != std::string::npos && end > 0 && rc[end - 1] == '\\') end = rc.find('\n', end + 1);
     if (end == std::string::npos) return rc + "\n    " + option + "\n";
     return rc.substr(0, end + 1) + "    " + option + "\n" + rc.substr(end + 1);
+}
+
+// Waydroid's .sim service has no physical HCI controller. Let SystemConfig
+// suppress the unsupported framework features without stopping the HAL.
+bool prepare_waydroid_services(const Layout& l, const PrepOptions& o, std::string* error) {
+    const auto& R = l.rootfs;
+    const auto sim = read_file(R + "/vendor/etc/init/android.hardware.bluetooth@1.1-service.sim.rc");
+    const auto features = R + "/vendor/etc/permissions/vine-sim-radio.xml";
+    if (sim && sim->find("service vendor.bluetooth-1-1 /vendor/bin/hw/android.hardware.bluetooth@1.1-service.sim\n") != sim->npos) {
+        if (!write_mode(features, "<permissions>\n"
+                "    <unavailable-feature name=\"android.hardware.bluetooth\"/>\n"
+                "    <unavailable-feature name=\"android.hardware.bluetooth_le\"/>\n"
+                "</permissions>\n", 0644, error)) return false;
+    } else if (unlink(features.c_str()) && errno != ENOENT) {
+        return fail_errno(error, "remove " + features);
+    }
+
+    // libselinux may not discover a selinuxfs mount in this namespace.
+    // Never overwrite an image's own preload or keep ours after an OTA.
+    const auto rc = R + "/system/etc/init/hw/init.zygote64.rc";
+    auto text = read_file(rc);
+    if (!text) return true;
+    const std::string lib = "/system/lib64/libvine_kernel_info.so";
+    const std::string option = "setenv LD_PRELOAD " + lib;
+    const std::string line = "    " + option + "\n";
+    const auto at = text->find(line);
+    if (kernel_info_dir(l).empty()) {
+        return at == text->npos || write_mode(rc, text->erase(at, line.size()), 0644, error);
+    }
+    if (at == text->npos && text->find("setenv LD_PRELOAD") != text->npos) return true;
+    if (!copy_mode(o.lib_dir + "/libvine_kernel_info.so", R + lib, 0644, error)) return false;
+    return at != text->npos || write_mode(rc, with_service_option(*text, "zygote", option), 0644, error);
 }
 
 // The rc that adapts init's services to an app sandbox
@@ -356,6 +389,19 @@ std::string zygote64_rc(const std::string& zygote64_32) {
 
 } // namespace
 
+std::string kernel_info_dir(const Layout& l) {
+    const std::string parent = "/instances/";
+    const auto pos = l.instance.rfind(parent);
+    if (pos == std::string::npos || l.instance.find('/', pos + parent.size()) != std::string::npos) return {};
+    const auto dir = l.instance.substr(0, pos) + "/kernel-info/";
+    struct utsname kernel{};
+    if (uname(&kernel)) return {};
+    const std::string stamp = std::string(kernel.release) + "\n" + kernel.version + "\n";
+    if (read_file_prefix(dir + "kernel", stamp.size() + 1) != stamp ||
+        !is_regular_file(dir + "policyvers") || !is_regular_file(dir + "config.gz")) return {};
+    return dir;
+}
+
 Layout layout_for(const std::string& instance_path) {
     Layout l;
     l.instance = instance_path;
@@ -553,6 +599,8 @@ bool prepare_rootfs(const Layout& l, const PrepOptions& o, std::string* error) {
         if (own_audio_hal && !copy_mode(hal_service, R + "/vendor/bin/hw/vine_hal_service", 0755, error)) return false;
         if (!drop_32bit_services(R, own_audio_hal ? "android.hardware.audio.service" : "", error)) return false;
     }
+    if (has_packaged_apex(R) && is_regular_file(R + "/system/etc/init/init.waydroid.rc") &&
+        !prepare_waydroid_services(l, o, error)) return false;
     // waydroid_arm64_only declares the omx HAL but has no service for it:
     // mediaserver then waits for IOmx forever, and with it everything that
     // lists codecs (MediaProvider never comes up, ringtones hang Settings)
@@ -583,7 +631,11 @@ bool prepare_rootfs(const Layout& l, const PrepOptions& o, std::string* error) {
     // $R/product is an absolute symlink, its files are in system/product
     const std::string product_init = R + "/system/product/etc/init";
     if (!mkdirs_or_fail(product_init, error) || !write_mode(product_init + "/vine-rootless.rc", rootless_rc(own_audio_hal, o.gpu, o.ram_mb), 0644, error)) return false;
-    if (!write_mode(R + "/vendor/waydroid.prop", waydroid_prop(o.dpi, o.gpu), 0644, error)) return false;
+    auto props = waydroid_prop(o.dpi, o.gpu);
+    // With lavapipe, compiling 134 shaders at boot can block the first
+    // display query past system_server's pre-watchdog. Compile on demand.
+    if (!o.gpu && has_packaged_apex(R)) props += "service.sf.prime_shader_cache=false\n";
+    if (!write_mode(R + "/vendor/waydroid.prop", props, 0644, error)) return false;
     if (o.gpu && (!copy_mode(o.lib_dir + "/libvine_vk_gfxstream.so", hw + "/vulkan.gfxstream.so", 0644, error) ||
                   !copy_mode(o.lib_dir + "/libvine_gralloc.so", hw + "/gralloc.vine.so", 0644, error)))
         return false;

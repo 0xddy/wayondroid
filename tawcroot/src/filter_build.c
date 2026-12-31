@@ -261,7 +261,7 @@ long tawcroot_build_filter(struct sock_filter *prog, size_t prog_cap,
 	 * negative fd's low word is >= floor → traps → kernel EBADF).
 	 *
 	 * cBPF is 32-bit, so the 64-bit stub address is compared in two
-	 * halves; on aarch64 with base 0x2000000000 the high half is
+	 * halves; on aarch64 with base 0x800000000 the high half is
 	 * non-zero and a low-only compare would mis-ALLOW guest code. */
 #define EMIT_OR_FAIL(_ins) do {                                            \
 		if (!emit(&c, (struct sock_filter)_ins)) return TAWC_E2BIG;  \

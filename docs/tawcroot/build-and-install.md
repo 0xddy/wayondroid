@@ -19,7 +19,7 @@ A `tawcroot/build.sh` script alongside `scripts/build-proot.sh`:
   (we don't use these). Expect ~30 KB binary today; ~1–2 MB once
   the manual ELF loader and full handler land.
 - **Fixed base addresses** per arch via `-Wl,--image-base=`:
-  0x2000000000 (aarch64), 0x40000000 (x86_64). NDK lld rejects
+  0x800000000 (aarch64), 0x40000000 (x86_64). NDK lld rejects
   `-Ttext-segment` outright; use `--image-base`. The x86_64 base
   is constrained by static-bionic PLT32 weak-undef relocations —
   see §"Why non-PIE" for the full story. The aarch64 base mirrors

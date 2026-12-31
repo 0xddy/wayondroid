@@ -55,7 +55,7 @@ not a to-do list** — live work lives in `issues/` and `plans/`.
    - Run on the aarch64 device under the real `untrusted_app` zygote
      filter (depends on phase 4 APK plumbing).
    - Verify `MAP_FIXED_NOREPLACE` placement against tawcroot's high
-     non-PIE base (`0x2000000000` aarch64 / `0x40000000` x86_64) on a
+     non-PIE base (`0x800000000` aarch64 / `0x40000000` x86_64) on a
      real device — host glibc tests don't stress the address-space
      discipline the same way.
 

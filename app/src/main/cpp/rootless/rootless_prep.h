@@ -32,6 +32,9 @@ struct PrepOptions {
     int ram_mb = 0;         // vine_lmkd's budget for the guest's apps, 0: none
 };
 
+// Optional read-only files from the same host kernel, provisioned by adb.
+std::string kernel_info_dir(const Layout& l);
+
 // Extracts system.img (and vendor.img into /vendor) unless the rootfs
 // already holds these images. A fresh extraction also starts /data and
 // the ownership table over: the old table's inode keys mean nothing for

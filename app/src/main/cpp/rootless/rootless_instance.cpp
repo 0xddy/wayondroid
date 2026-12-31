@@ -14,7 +14,6 @@
 #include <sys/prctl.h>
 #include <sys/socket.h>
 #include <sys/stat.h>
-#include <sys/stat.h>
 #include <sys/un.h>
 #include <sys/wait.h>
 #include <unistd.h>
@@ -338,6 +337,17 @@ static std::vector<std::string> binds(const Layout& l, bool launching_init = fal
     // Android 16 puts tmpfs over /apex before starting apexd. Keep a
     // separate read-only path to the prepared modules in both namespaces.
     if (has_packaged_apex(l.rootfs)) {
+        // A debug host can supply read-only snapshots when app SELinux
+        // prevents libvintf from querying these two kernel files directly.
+        if (const auto info = kernel_info_dir(l); !info.empty()) {
+            for (const std::string path : {"/sys/fs/selinux/policyvers", "/proc/config.gz"}) {
+                const auto src = info + path.substr(path.rfind('/') + 1);
+                if (is_regular_file(src) && access(path.c_str(), R_OK) != 0) {
+                    out.push_back("-b");
+                    out.push_back(src + ":" + path + ":ro");
+                }
+            }
+        }
         // Extracted system APKs belong to the host app uid. Publish the
         // actual partitions read-only so ART can enforce immutable code.
         for (const std::string part : {"/system", "/vendor"}) {

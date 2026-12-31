@@ -41,7 +41,9 @@
 
 #include <stddef.h>
 
-#define TAWCROOT_RESERVED_FD_BASE 1000
+/* Allow room for init's inherited descriptors before select(2)'s
+ * FD_SETSIZE limit. Android wpa_supplicant selects on guest netlink. */
+#define TAWCROOT_RESERVED_FD_BASE 896
 
 /* Cap on simultaneously reserved fds: rootfs, binds, linkstore, socket
  * parents, shm, and one socket per binder-using thread (binder.c). A

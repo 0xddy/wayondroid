@@ -2936,7 +2936,7 @@ static int test_ioctl_pty_translation(void)
 }
 
 /* Internal-fd protection (Phase 0.5). tawcroot's own fds are placed at
- * or above TAWCROOT_RESERVED_FD_BASE (1000); rootfs_fd is reserved at
+ * or above TAWCROOT_RESERVED_FD_BASE; rootfs_fd is reserved at
  * init. From the guest's POV those specific fds do not exist:
  * close/dup/fcntl on them return -EBADF, and close_range skips them.
  * Fds the guest itself holds above the base are NOT ours and must

@@ -49,23 +49,38 @@ def main():
         out = Path(tmp)
         compile_runner(args.ndk, out)
         with ZipFile(args.apk) as apk:
-            for name in ["libvine_lmkd.so", "libvine_apexd_shim.so", "libvine_apex_service.so"]:
+            for name in ["libvine_lmkd.so", "libvine_apexd_shim.so", "libvine_apex_service.so",
+                         "libvine_kernel_info.so"]:
                 (out / name).write_bytes(apk.read("lib/arm64-v8a/" + name))
         work = shell("mktemp -d /data/local/tmp/vine-apex.XXXXXX")
         if not re.fullmatch(r"/data/local/tmp/vine-apex\.[A-Za-z0-9]{6}", work):
             raise RuntimeError("unexpected temporary path")
         try:
-            subprocess.run([*adb, "push", out / "runner", *out.glob("*.so"), work + "/"], check=True)
-            root = work + "/rootless/rootfs"
-            shell(f"set -e; mkdir -p {work}/rootless/tawcroot {root}; cd {root}; "
-                  "mkdir -p apex dev system/bin system/etc/init vendor; "
+            instance = work + "/instances/avd"
+            info = work + "/kernel-info"
+            shell(f"set -e; mkdir -p {instance} {info}; cd {info}; "
+                  "uname -r >kernel; uname -v >>kernel; cat /sys/fs/selinux/policyvers >policyvers; "
+                  "cat /proc/config.gz >config.gz")
+            subprocess.run([*adb, "push", out / "runner", *out.glob("*.so"), instance + "/"], check=True)
+            root = instance + "/rootless/rootfs"
+            zygote = root + "/system/etc/init/hw/init.zygote64.rc"
+            shell(f"set -e; mkdir -p {instance}/rootless/tawcroot {root}; cd {root}; "
+                  "mkdir -p apex dev system/bin system/lib64 system/etc/init/hw vendor; "
+                  "touch system/etc/init/init.waydroid.rc; "
+                  f"echo 'service zygote /system/bin/app_process64' >{zygote}; "
                   "cp -r /system/apex system/; cp -r /vendor/apex vendor/; "
                   "cp /system/etc/init/apexd.rc system/etc/init/")
             for phase in ["extract", "reuse"]:
-                shell(f"{work}/runner {work}")
+                shell(f"{instance}/runner {instance}")
+                if shell(f"grep -c 'libvine_kernel_info.so' {zygote}") != "1":
+                    raise RuntimeError(f"{phase}: missing or duplicated kernel reader")
+                shell(f"grep -qx service.sf.prime_shader_cache=false {root}/vendor/waydroid.prop")
                 if shell(f"grep -c '/system/bin/vine_apexd' {root}/system/etc/init/apexd.rc") != "3":
                     raise RuntimeError(f"{phase}: wrong apexd services")
-                shell(f"cmp {work}/libvine_apexd_shim.so {root}/system/bin/vine_apexd")
+                shell(f"cmp {instance}/libvine_apexd_shim.so {root}/system/bin/vine_apexd")
+            shell(f"echo old-build >>{info}/kernel && {instance}/runner {instance}")
+            if "libvine_kernel_info.so" in shell(f"cat {zygote}"):
+                raise RuntimeError("used kernel information from a different build")
             expected = modules(shell("cat /apex/apex-info-list.xml"))
             actual = modules(shell(f"cat {root}/apex/apex-info-list.xml"))
             if not actual or actual != expected:

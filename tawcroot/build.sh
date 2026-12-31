@@ -110,7 +110,7 @@ find_ndk() {
 
 # ---------------------------------------------------------------------------
 # Per-ABI base address. See docs/tawcroot/sigsys-handler.md "Why non-PIE" for the full
-# story. The aarch64 base is high (matches proot's LOADER_ADDRESS); the
+# story. The arm64 base stays below the 16 KiB guest ASan shadow. The
 # x86_64 base is constrained to ~1 GB by static-bionic libc.a's PLT32
 # weak-undef relocations — but right now we link `-nostdlib` so the
 # constraint is moot. Pinning anyway so the constant is uniform across
@@ -121,7 +121,7 @@ find_ndk() {
 # 64-bit value (the kernel reports post-syscall PC for SIGSYS, see
 # docs/tawcroot/sigsys-handler.md §"Issuing host syscalls from the handler"). ASLR
 # on tawcroot itself would break that.
-ARCH_BASE_aarch64="0x2000000000"
+ARCH_BASE_aarch64="0x800000000"
 ARCH_BASE_x86_64="0x40000000"
 # (Host build's image base is set in tawcroot/Makefile as HOST_BASE.)
 

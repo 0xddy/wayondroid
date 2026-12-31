@@ -13,8 +13,7 @@ extern "C" int vine_apexd_run(int, char**, const char*, int (*)(const char*, con
 
 static std::vector<std::string> states;
 static int set_property(const char* key, const char* value) {
-    assert(std::string(key) == "apexd.status");
-    states.emplace_back(value);
+    states.emplace_back(std::string(key) + "=" + value);
     return 0;
 }
 
@@ -45,12 +44,19 @@ static void test_init(const std::string& list) {
     std::ofstream(list) << "<apex-info-list/>";
     assert(vine_apexd_run(2, args, list.c_str(), set_property) == 0 && states.empty());
     assert(vine_apexd_run(1, args, list.c_str(), set_property) == 0);
-    assert(states.size() == 1 && states[0] == "activated");
+    assert(states.size() == 1 && states[0] == "apexd.status=activated");
     args[1] = snapshot;
     assert(vine_apexd_run(2, args, list.c_str(), set_property) == 0);
-    assert(states.size() == 2 && states[1] == "ready");
+    assert(states.size() == 3 && states[1] == "apexd.status=ready" && states[2] == "apex.all.ready=true");
+    assert(vine_apexd_run(2, args, list.c_str(), [](const char* key, const char*) {
+        assert(std::string(key) == "apexd.status");
+        return -1;
+    }) != 0);
+    assert(vine_apexd_run(2, args, list.c_str(), [](const char* key, const char*) {
+        return std::string(key) == "apex.all.ready" ? -1 : 0;
+    }) != 0);
     args[1] = other;
-    assert(vine_apexd_run(2, args, list.c_str(), set_property) != 0 && states.size() == 2);
+    assert(vine_apexd_run(2, args, list.c_str(), set_property) != 0 && states.size() == 3);
     assert(vine_apexd_run(1, args, list.c_str(), [](const char*, const char*) { return -1; }) != 0);
 }
 

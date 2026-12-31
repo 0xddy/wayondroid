@@ -21,8 +21,12 @@ int vine_apexd_run(int argc, char **argv, const char *list,
     // init waits for 'activated' before perform_apex_config. Publishing
     // 'ready' in the same invocation could race that wait indefinitely.
     if (argc == 1) return set_property("apexd.status", "activated") != 0;
-    if (argc == 2 && !strcmp(argv[1], "--snapshotde"))
-        return set_property("apexd.status", "ready") != 0;
+    if (argc == 2 && !strcmp(argv[1], "--snapshotde")) {
+        // Match apexd OnAllPackagesReady. Vendor VINTF stays on the
+        // bootstrap manifest until the second property is published.
+        if (set_property("apexd.status", "ready")) return 1;
+        return set_property("apex.all.ready", "true") != 0;
+    }
     fprintf(stderr, "apexd: unsupported command\n");
     return 2;
 }
