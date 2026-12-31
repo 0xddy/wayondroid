@@ -188,8 +188,17 @@ int vine_gpu_alloc(int w, int h, int format, int usage, const void** handle, int
         width = (uint32_t)size;
         height = 1;
     } else if (!fi.bpp) {
+        /* The Android bridge cannot export planar ColorBuffers as AHB
+         * images. Codec2's byte-buffer path only maps the shared copy.
+         * Keep the plane layout in the guest and allocate linear storage. */
+        if (usage & USAGE_GPU_ANY) return -EINVAL;
         s = (w + 15u) & ~15u;
         size = (uint64_t)s * h + 2ull * ((s / 2 + 15) & ~15u) * ((h + 1u) / 2);
+        target = PIPE_BUFFER;
+        bind = BIND_LINEAR;
+        fi.virgl = VIRGL_R8;
+        width = (uint32_t)size;
+        height = 1;
     } else {
         /* gfxstream transfers ColorBuffers tightly packed, whatever
          * stride the request names */
@@ -262,6 +271,7 @@ int vine_gpu_unregister(const void* handle) {
 }
 
 static int transfer(cb_handle* cb, int to_host) {
+    if (cb->format == FMT_YV12 || cb->format == FMT_YCBCR_420_888) return 0;
     if (cb->format == FMT_BLOB) {
         /* CPU-only blobs (Codec2's linear buffers) are plain shared
          * memory: a reader may lock while the writer still holds its
