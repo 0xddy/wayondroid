@@ -30,7 +30,10 @@ struct PrepOptions {
     bool host_has_32bit = false;
     bool gpu = false;       // render through vine_kumquat (gfxstream)
     int ram_mb = 0;         // vine_lmkd's budget for the guest's apps, 0: none
+    bool dma_heap = false;   // host supports allocation and mapping
 };
+
+bool is_packaged_waydroid(const std::string& rootfs);
 
 // Optional read-only files from the same host kernel, provisioned by adb.
 std::string kernel_info_dir(const Layout& l);

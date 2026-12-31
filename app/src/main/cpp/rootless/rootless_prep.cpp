@@ -145,6 +145,15 @@ bool prepare_waydroid_services(const Layout& l, const PrepOptions& o, std::strin
         return fail_errno(error, "remove " + features);
     }
 
+    // The FFmpeg store is already running, but Codec2 only discovers its
+    // decoders through media_codecs_c2.xml. Respect an existing vendor list.
+    const auto etc = R + "/vendor/etc/";
+    const auto list = etc + "media_codecs_c2.xml";
+    if (is_regular_file(etc + "init/android.hardware.media.c2-ffmpeg-service.rc") &&
+        is_regular_file(etc + "media_codecs_ffmpeg_c2.xml") &&
+        symlink("media_codecs_ffmpeg_c2.xml", list.c_str()) && errno != EEXIST)
+        return fail_errno(error, "publish FFmpeg Codec2 list");
+
     return prepare_kernel_reader(l, o, error);
 }
 
@@ -232,14 +241,13 @@ std::string rootless_rc(bool own_audio_hal, bool gpu, int ram_mb) {
 // android_wlegl, so frames stay on the GPU. zygote must not preload the
 // driver, or its kumquat socket leaks into every fork and zygote's fd
 // check aborts.
-std::string waydroid_prop(int dpi, bool gpu) {
+std::string waydroid_prop(int dpi, bool gpu, bool dma_heap) {
     return std::string(gpu ? "ro.hardware.gralloc=vine\n" : "ro.hardware.gralloc=default\n") +
            "ro.hardware.egl=angle\n" +
            (gpu ? "ro.hardware.vulkan=gfxstream\nro.vendor.vine.gpu=1\nro.zygote.disable_gl_preload=true\n" : "ro.hardware.vulkan=lvp\n") +
-           "sys.use_memfd=true\n"
-           // Codec2 takes linear buffers from DMA-BUF heaps, which apps
-           // can't open: gralloc blobs instead (ION | BUFFERQUEUE | BLOB)
-           "debug.stagefright.c2-poolmask=851968\n"
+           "sys.use_memfd=true\n" +
+           // Leave Codec2 defaults intact when the host allocator works.
+           (dma_heap ? "" : "debug.stagefright.c2-poolmask=851968\n") +
            // The phone's own volume sets the loudness; a guest volume
            // below max only attenuates twice
            "ro.config.media_vol_default=15\n"
@@ -516,6 +524,10 @@ bool extract_rootfs(const Layout& l, std::string* error) {
     return prepare_apex(l.rootfs, l.store, error);
 }
 
+bool is_packaged_waydroid(const std::string& rootfs) {
+    return is_regular_file(rootfs + "/system/etc/init/init.waydroid.rc") && has_packaged_apex(rootfs);
+}
+
 bool prepare_rootfs(const Layout& l, const PrepOptions& o, std::string* error) {
     const std::string& R = l.rootfs;
 
@@ -632,8 +644,8 @@ bool prepare_rootfs(const Layout& l, const PrepOptions& o, std::string* error) {
         if (own_audio_hal && !copy_mode(hal_service, R + "/vendor/bin/hw/vine_hal_service", 0755, error)) return false;
         if (!drop_32bit_services(R, own_audio_hal ? "android.hardware.audio.service" : "", error)) return false;
     }
-    if (has_packaged_apex(R) && is_regular_file(R + "/system/etc/init/init.waydroid.rc") &&
-        !prepare_waydroid_services(l, o, error)) return false;
+    const bool packaged_waydroid = is_packaged_waydroid(R);
+    if (packaged_waydroid && !prepare_waydroid_services(l, o, error)) return false;
     // waydroid_arm64_only declares the omx HAL but has no service for it:
     // mediaserver then waits for IOmx forever, and with it everything that
     // lists codecs (MediaProvider never comes up, ringtones hang Settings)
@@ -658,13 +670,19 @@ bool prepare_rootfs(const Layout& l, const PrepOptions& o, std::string* error) {
     if (is_regular_file(hw + "/gralloc.default.so") && !is_regular_file(hw + "/gralloc.default_real.so") &&
         rename((hw + "/gralloc.default.so").c_str(), (hw + "/gralloc.default_real.so").c_str()) != 0)
         return fail_errno(error, "rename gralloc.default.so");
+    // The software extension keeps RGB padding and supplies the YV12 and
+    // YCbCr planes that the base gralloc allocator rejects.
+    const auto sw = hw + "/gralloc.sw_ext.so";
+    const bool use_sw = !o.gpu && packaged_waydroid && is_regular_file(sw);
     if (is_regular_file(hw + "/gralloc.default_real.so") &&
-        !copy_mode(o.lib_dir + "/libvine_gralloc.so", hw + "/gralloc.default.so", 0644, error))
+        !copy_mode(use_sw ? sw : o.lib_dir + "/libvine_gralloc.so", hw + "/gralloc.default.so", 0644, error))
         return false;
     // $R/product is an absolute symlink, its files are in system/product
     const std::string product_init = R + "/system/product/etc/init";
     if (!mkdirs_or_fail(product_init, error) || !write_mode(product_init + "/vine-rootless.rc", rootless_rc(own_audio_hal, o.gpu, o.ram_mb), 0644, error)) return false;
-    auto props = waydroid_prop(o.dpi, o.gpu);
+    const bool dma_heap = packaged_waydroid && o.dma_heap;
+    auto props = waydroid_prop(o.dpi, o.gpu, dma_heap);
+    if (dma_heap && !mkdirs_or_fail(R + "/dev/dma_heap", error)) return false;
     // With lavapipe, compiling 134 shaders at boot can block the first
     // display query past system_server's pre-watchdog. Compile on demand.
     if (!o.gpu && has_packaged_apex(R)) props += "service.sf.prime_shader_cache=false\n";

@@ -79,6 +79,7 @@ private:
     InstanceConfig cfg_;
     Layout layout_;
     State state_ = State::Stopped;
+    bool dma_heap_ = false;
     Phase phase_ = Phase::Idle;
     std::string error_;
     bool booted_ = false;

@@ -103,6 +103,26 @@ def main():
             shell(f"echo old-build >>{info}/kernel")
             check_rc([combined], [bridge])
             check_rc([reader], [])
+            etc = root + "/vendor/etc"
+            hw = root + "/vendor/lib64/hw"
+            codecs = etc + "/media_codecs_c2.xml"
+            pool = "debug.stagefright.c2-poolmask=851968"
+            props = root + "/vendor/waydroid.prop"
+            shell(f"grep -qx {pool} {props}")
+            shell(f"set -e; mkdir -p {etc}/init {hw}; "
+                  f"touch {etc}/init/android.hardware.media.c2-ffmpeg-service.rc; "
+                  f"echo ffmpeg >{etc}/media_codecs_ffmpeg_c2.xml; "
+                  f"echo rgb >{hw}/gralloc.default.so; echo extended >{hw}/gralloc.sw_ext.so; "
+                  f"echo padded >{instance}/libvine_gralloc.so")
+            for _ in range(2):
+                shell(f"{instance}/runner {instance} dma")
+                shell(f"test -d {root}/dev/dma_heap && test -L {codecs} && grep -qx ffmpeg {codecs}")
+                shell(f"grep -qx rgb {hw}/gralloc.default_real.so && grep -qx extended {hw}/gralloc.default.so")
+                if "c2-poolmask" in shell(f"cat {props}"):
+                    raise RuntimeError("Codec2 defaults overridden despite working DMA heap")
+            shell(f"rm {codecs} {hw}/gralloc.sw_ext.so && echo vendor >{codecs}")
+            shell(f"{instance}/runner {instance}")
+            shell(f"grep -qx {pool} {props} && grep -qx vendor {codecs} && grep -qx padded {hw}/gralloc.default.so")
             expected = modules(shell("cat /apex/apex-info-list.xml"))
             actual = modules(shell(f"cat {root}/apex/apex-info-list.xml"))
             if not actual or actual != expected:
@@ -110,7 +130,7 @@ def main():
             for path in ["com.android.runtime/bin/linker64", "com.android.art/bin/dex2oat64",
                          "com.android.runtime/lib64/bionic/libc.so"]:
                 shell(f"cmp /apex/{path} {root}/apex/{path}")
-            print(f"PASS: {shell('getconf PAGE_SIZE')} byte pages, {len(actual)} modules, 3 runtime files, 3 services")
+            print(f"PASS: {shell('getconf PAGE_SIZE')} byte pages, {len(actual)} modules, 3 runtime files, 3 services, media fallback")
         finally:
             shell(f"find {work} -depth -delete")
 

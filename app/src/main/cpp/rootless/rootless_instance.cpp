@@ -11,6 +11,11 @@
 #include <dirent.h>
 #include <fcntl.h>
 #include <poll.h>
+#ifdef __ANDROID__
+#include <linux/dma-heap.h>
+#include <sys/ioctl.h>
+#include <sys/mman.h>
+#endif
 #include <sys/prctl.h>
 #include <sys/socket.h>
 #include <sys/stat.h>
@@ -26,6 +31,29 @@ namespace {
 
 const char* const kStateNames[] = {"stopped", "booting", "running", "error", "paused"};
 const int64_t kBinderdStartMs = 10000;
+constexpr char kSystemHeap[] = "/dev/dma_heap/system";
+
+// App SELinux policies vary. An existing device node is insufficient: try
+// one real, page-sized allocation and CPU mapping before sharing the heap.
+bool can_allocate_dma_buf() {
+#ifdef __ANDROID__
+    const int heap = open(kSystemHeap, O_RDONLY | O_CLOEXEC | O_NOFOLLOW);
+    if (heap < 0) return false;
+    dma_heap_allocation_data request{};
+    request.len = getpagesize();
+    request.fd_flags = O_RDWR | O_CLOEXEC;
+    const int result = ioctl(heap, DMA_HEAP_IOCTL_ALLOC, &request);
+    close(heap);
+    if (result != 0) return false;
+    void* data = mmap(nullptr, request.len, PROT_READ | PROT_WRITE, MAP_SHARED, request.fd, 0);
+    close(request.fd);
+    if (data == MAP_FAILED) return false;
+    munmap(data, request.len);
+    return true;
+#else
+    return false;
+#endif
+}
 
 // Android's default PATH (init sets it, init.environ.rc does not)
 const char* const kGuestPath =
@@ -275,6 +303,7 @@ bool Instance::start(std::string* error) {
     booted_ = false;
     const std::string log_path = layout_.logs + "/prepare.log";
     const int log = open_log(log_path, true);
+    dma_heap_ = can_allocate_dma_buf();
     prep_pid_ = fork();
     if (prep_pid_ == 0) {
         prctl(PR_SET_PDEATHSIG, SIGKILL);
@@ -285,6 +314,8 @@ bool Instance::start(std::string* error) {
         o.dpi = cfg_.dpi;
         o.host_has_32bit = cfg_.host_has_32bit;
         o.gpu = cfg_.gpu;
+        o.dma_heap = dma_heap_;
+        fprintf(stderr, "Host DMA-BUF system heap: %s\n", dma_heap_ ? "allocation and mmap passed" : "unavailable");
         o.ram_mb = cfg_.ram_mb;
         std::string why;
         const bool ok = extract_rootfs(layout_, &why) && prepare_rootfs(layout_, o, &why);
@@ -325,7 +356,7 @@ bool Instance::launch_services(std::string* error) {
     return true;
 }
 
-static std::vector<std::string> binds(const Layout& l, bool launching_init = false) {
+static std::vector<std::string> binds(const Layout& l, bool dma_heap, bool launching_init = false) {
     std::vector<std::string> out;
     for (const auto& b : std::vector<std::string>{
              l.binderfs + ":/dev/binderfs", l.data + ":/data", "/proc:/proc", "/sys:/sys", "/dev/null:/dev/null",
@@ -333,6 +364,10 @@ static std::vector<std::string> binds(const Layout& l, bool launching_init = fal
              "/dev/pts:/dev/pts", l.run + ":/run/user/1000", l.run + "/bpf/pins:/sys/fs/bpf"}) {
         out.push_back("-b");
         out.push_back(b);
+    }
+    if (dma_heap && is_packaged_waydroid(l.rootfs)) {
+        out.push_back("-b");
+        out.push_back(std::string(kSystemHeap) + ":" + kSystemHeap + ":ro");
     }
     // Android 16 puts tmpfs over /apex before starting apexd. Keep a
     // separate read-only path to the prepared modules in both namespaces.
@@ -380,7 +415,7 @@ std::vector<std::string> Instance::guest_env() const {
 
 bool Instance::launch_init(std::string* error) {
     std::vector<std::string> argv = {cfg_.lib_dir + "/libtawcroot.so", "-r", layout_.rootfs, "--init", "--all-caps", "--fake-net", "--cgroup", "--owners"};
-    for (const auto& b : binds(layout_, true)) argv.push_back(b);
+    for (const auto& b : binds(layout_, dma_heap_, true)) argv.push_back(b);
     for (const char* a : {"--", "/system/bin/init", "second_stage"}) argv.push_back(a);
     const auto env = guest_env();
 
@@ -538,7 +573,7 @@ bool Instance::resume() {
 
 std::vector<std::string> Instance::exec_argv(const std::vector<std::string>& argv) const {
     std::vector<std::string> out = {cfg_.lib_dir + "/libtawcroot.so", "-r", layout_.rootfs, "--owners"};
-    for (const auto& b : binds(layout_)) out.push_back(b);
+    for (const auto& b : binds(layout_, dma_heap_)) out.push_back(b);
     for (const char* a : {"--", "/system/bin/sh", "-c", "exec \"$@\"", "sh"}) out.push_back(a);
     out.insert(out.end(), argv.begin(), argv.end());
     return out;
