@@ -351,7 +351,9 @@ struct ShmPool : Object {
             const uint32_t format = m.u32();
             if (!m.ok) return;
             if (format != kShmArgb8888 && format != kShmXrgb8888 && format != kShmAbgr8888 && format != kShmXbgr8888) {
-                client->error(id, 0, "unsupported shm format");
+                client->error(id, 0, "unsupported shm format " + std::to_string(format) +
+                              " (" + std::to_string(w) + "x" + std::to_string(h) +
+                              ", stride " + std::to_string(stride) + ")");
                 return;
             }
             if (Buffer* b = client->add<Buffer>(nid, 1)) {

@@ -1,0 +1,400 @@
+From: OpenDroid
+Origin: own
+
+Select core or KHR commands by negotiated Vulkan API and enabled features.
+Translate binary-only submissions before fence tracking on legacy drivers.
+Use dedicated Android images and stage CPU-visible Vulkan data through
+shared memory when the allocator rejects GPU data buffers.
+The experimental fallback copies changes at submit and fence completion.
+It does not provide coherent concurrent access across queues.
+
+diff --git a/host/vulkan/cereal/common/goldfish_vk_dispatch.cpp b/host/vulkan/cereal/common/goldfish_vk_dispatch.cpp
+--- a/host/vulkan/cereal/common/goldfish_vk_dispatch.cpp
++++ b/host/vulkan/cereal/common/goldfish_vk_dispatch.cpp
+@@ -923,13 +923,13 @@
+         (PFN_vkEnumerateDeviceLayerProperties)vk->vkGetInstanceProcAddr(
+             instance, "vkEnumerateDeviceLayerProperties");
+     out->vkCreateInstance =
+-        (PFN_vkCreateInstance)vk->vkGetInstanceProcAddr(instance, "vkCreateInstance");
++        (PFN_vkCreateInstance)vk->vkGetInstanceProcAddr(VK_NULL_HANDLE, "vkCreateInstance");
+     out->vkEnumerateInstanceExtensionProperties =
+         (PFN_vkEnumerateInstanceExtensionProperties)vk->vkGetInstanceProcAddr(
+-            instance, "vkEnumerateInstanceExtensionProperties");
++            VK_NULL_HANDLE, "vkEnumerateInstanceExtensionProperties");
+     out->vkEnumerateInstanceLayerProperties =
+         (PFN_vkEnumerateInstanceLayerProperties)vk->vkGetInstanceProcAddr(
+-            instance, "vkEnumerateInstanceLayerProperties");
++            VK_NULL_HANDLE, "vkEnumerateInstanceLayerProperties");
+     out->vkGetDeviceProcAddr =
+         (PFN_vkGetDeviceProcAddr)vk->vkGetInstanceProcAddr(instance, "vkGetDeviceProcAddr");
+     out->vkGetPhysicalDeviceSparseImageFormatProperties =
+@@ -938,7 +938,7 @@
+ #endif
+ #ifdef VK_VERSION_1_1
+     out->vkEnumerateInstanceVersion = (PFN_vkEnumerateInstanceVersion)vk->vkGetInstanceProcAddr(
+-        instance, "vkEnumerateInstanceVersion");
++        VK_NULL_HANDLE, "vkEnumerateInstanceVersion");
+     out->vkEnumeratePhysicalDeviceGroups =
+         (PFN_vkEnumeratePhysicalDeviceGroups)vk->vkGetInstanceProcAddr(
+             instance, "vkEnumeratePhysicalDeviceGroups");
+diff --git a/host/vulkan/vk_common_operations.cpp b/host/vulkan/vk_common_operations.cpp
+--- a/host/vulkan/vk_common_operations.cpp
++++ b/host/vulkan/vk_common_operations.cpp
+@@ -2087,6 +2087,9 @@
+         }
+         if (imageForDedicatedAllocation.hasValue()) {
+             dedicatedAllocInfo.image = *imageForDedicatedAllocation;
++            if (getExternalMemoryMode() == ExternalMemory::Mode::AndroidAHB && colorBufferInfo) {
++                allocInfo.allocationSize = 0;
++            }
+         }
+         vk_append_struct(&allocInfoChain, &dedicatedAllocInfo);
+     }
+@@ -2242,17 +2245,18 @@
+         VkResult allocRes = vk->vkAllocateMemory(mDevice, &allocInfo, nullptr, &info->memory);
+
+         if (allocRes != VK_SUCCESS) {
+-            GFXSTREAM_DEBUG("allocExternalMemory: failed in vkAllocateMemory: %s",
++            GFXSTREAM_ERROR("allocExternalMemory: failed in vkAllocateMemory: %s",
+                             string_VkResult(allocRes));
+             break;
+         }
+
+-        if (mDeviceInfo.memProps.memoryTypes[info->typeIndex].propertyFlags &
+-            VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT) {
++        if (!(colorBufferInfo && getExternalMemoryMode() == ExternalMemory::Mode::AndroidAHB) &&
++            (mDeviceInfo.memProps.memoryTypes[info->typeIndex].propertyFlags &
++            VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT)) {
+             VkResult mapRes =
+                 vk->vkMapMemory(mDevice, info->memory, 0, info->size, 0, &info->mappedPtr);
+             if (mapRes != VK_SUCCESS) {
+-                GFXSTREAM_DEBUG("allocExternalMemory: failed in vkMapMemory: %s",
++                GFXSTREAM_ERROR("allocExternalMemory: failed in vkMapMemory: %s",
+                                 string_VkResult(mapRes));
+                 break;
+             }
+@@ -2965,6 +2969,7 @@
+
+     const bool isHostVisible = (infoPtr->memoryProperty & VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT);
+     Optional<uint64_t> deviceAlignment = isHostVisible ? Optional<uint64_t>(infoPtr->imageMemReqs.alignment) : kNullopt;
++    if (getExternalMemoryMode() == ExternalMemory::Mode::AndroidAHB) useDedicated = true;
+     Optional<VkImage> dedicatedImage = useDedicated ? Optional<VkImage>(infoPtr->image) : kNullopt;
+
+     // Allocate (ideally) external memory. Note: This funciton will set ColorBufferInfo::externalMemoryCompatible to denote if the allocation actually resulted in a memory allocation
+diff --git a/host/vulkan/vk_decoder_global_state.cpp b/host/vulkan/vk_decoder_global_state.cpp
+--- a/host/vulkan/vk_decoder_global_state.cpp
++++ b/host/vulkan/vk_decoder_global_state.cpp
+@@ -89,6 +89,55 @@
+ namespace host {
+ namespace vk {
+
++// Core aliases share handlers with KHR opcodes. Only select commands
++// authorized by the negotiated device version and enabled features.
++static void configureAndroidDispatch(VulkanDispatch& d, uint32_t api, bool renderPassKHR,
++                                     bool syncKHR, bool sync2) {
++    auto renderPass = [&](auto core, auto khr) {
++        if (api >= VK_API_VERSION_1_2 && core) return core;
++        return renderPassKHR ? khr : nullptr;
++    };
++    d.vkCreateRenderPass2 = renderPass(d.vkCreateRenderPass2, d.vkCreateRenderPass2KHR);
++    d.vkCmdBeginRenderPass2 = renderPass(d.vkCmdBeginRenderPass2, d.vkCmdBeginRenderPass2KHR);
++    d.vkCmdNextSubpass2 = renderPass(d.vkCmdNextSubpass2, d.vkCmdNextSubpass2KHR);
++    d.vkCmdEndRenderPass2 = renderPass(d.vkCmdEndRenderPass2, d.vkCmdEndRenderPass2KHR);
++    auto sync = [&](auto core, auto khr) {
++        if (sync2 && api >= VK_API_VERSION_1_3 && core) return core;
++        return sync2 && syncKHR ? khr : nullptr;
++    };
++    d.vkQueueSubmit2 = sync(d.vkQueueSubmit2, d.vkQueueSubmit2KHR);
++    d.vkCmdPipelineBarrier2 = sync(d.vkCmdPipelineBarrier2, d.vkCmdPipelineBarrier2KHR);
++    d.vkCmdSetEvent2 = sync(d.vkCmdSetEvent2, d.vkCmdSetEvent2KHR);
++    d.vkCmdResetEvent2 = sync(d.vkCmdResetEvent2, d.vkCmdResetEvent2KHR);
++    d.vkCmdWaitEvents2 = sync(d.vkCmdWaitEvents2, d.vkCmdWaitEvents2KHR);
++    d.vkCmdWriteTimestamp2 = sync(d.vkCmdWriteTimestamp2, d.vkCmdWriteTimestamp2KHR);
++}
++
++// Some allocators support external color images but reject CPU-mappable
++// BLOBs with GPU_DATA_BUFFER. Test the contract, not the device name.
++static bool needsStaging() {
++#ifdef __ANDROID__
++    static const bool needed = [] {
++        AHardwareBuffer_Desc desc{};
++        desc.width = getpagesize();
++        desc.height = desc.layers = 1;
++        desc.format = AHARDWAREBUFFER_FORMAT_BLOB;
++        desc.usage = AHARDWAREBUFFER_USAGE_GPU_DATA_BUFFER |
++                     AHARDWAREBUFFER_USAGE_CPU_READ_OFTEN | AHARDWAREBUFFER_USAGE_CPU_WRITE_OFTEN;
++        AHardwareBuffer* buffer = nullptr;
++        if (AHardwareBuffer_allocate(&desc, &buffer) != 0) {
++            GFXSTREAM_INFO("Using shared staging for host-visible Vulkan buffers");
++            return true;
++        }
++        AHardwareBuffer_release(buffer);
++        return false;
++    }();
++    return needed;
++#else
++    return false;
++#endif
++}
++
+ using gfxstream::base::AutoLock;
+ using gfxstream::base::DescriptorType;
+ using gfxstream::base::Lock;
+@@ -160,7 +209,7 @@
+     VK_KHR_EXTERNAL_FENCE_EXTENSION_NAME,
+     VK_KHR_EXTERNAL_FENCE_FD_EXTENSION_NAME,
+     VK_KHR_SAMPLER_YCBCR_CONVERSION_EXTENSION_NAME,
+-#if defined(__QNX__)
++#if defined(__QNX__) || defined(__ANDROID__)
+     VK_KHR_EXTERNAL_MEMORY_FD_EXTENSION_NAME,
+     VK_EXT_EXTERNAL_MEMORY_DMA_BUF_EXTENSION_NAME,
+ #endif
+@@ -1876,7 +1925,9 @@
+         auto physicalDevice = unbox_VkPhysicalDevice(boxed_physicalDevice);
+         auto vk = dispatch_VkPhysicalDevice(boxed_physicalDevice);
+
+-        bool shouldPassthrough = !m_vkEmulation->isYcbcrEmulationEnabled();
++        const bool ahb = needsStaging() &&
++            m_vkEmulation->getExternalMemoryMode() == ExternalMemory::Mode::AndroidAHB;
++        bool shouldPassthrough = !m_vkEmulation->isYcbcrEmulationEnabled() && !ahb;
+ #if defined(__APPLE__)
+         shouldPassthrough = shouldPassthrough && !(m_vkEmulation->getExternalMemoryMode() ==
+                                                    ExternalMemory::Mode::Metal);
+@@ -1928,6 +1979,12 @@
+             properties.push_back(ycbcr_props);
+         }
+
++        // This is the private transport capability consumed by Mesa 25.3's
++        // ResourceTracker to enable guest Android AHB imports. The exported
++        // POSIX descriptors are provided by the transport, not the driver.
++        if (ahb && !hasDeviceExtension(properties, VK_KHR_EXTERNAL_MEMORY_FD_EXTENSION_NAME)) {
++            properties.push_back(VkExtensionProperties{"VK_KHR_external_memory_fd", 1});
++        }
+ #if defined(_WIN32)
+         if (advertiseHostAllocAsWin32) {
+             // Add "VK_KHR_external_memory_win32" to the list, which will be checked by the
+@@ -2289,6 +2346,29 @@
+
+         VulkanDispatch* dispatch = dispatch_VkDevice(boxedDevice);
+         init_vulkan_dispatch_from_device(vk, *pDevice, dispatch);
++        // vkGetDeviceProcAddr may return a non-null, unusable pointer beyond
++        // the requested core version. Inspect the actual successful create info.
++        const auto api = std::min(instanceInfo.apiVersion, physicalDeviceInfo.props.apiVersion);
++        const auto enabled = [&](const char* name) {
++            return std::any_of(updatedDeviceExtensions.begin(), updatedDeviceExtensions.end(),
++                               [name](const char* ext) { return !strcmp(name, ext); });
++        };
++        const bool renderPassKHR = enabled(VK_KHR_CREATE_RENDERPASS_2_EXTENSION_NAME);
++        const bool syncKHR = enabled(VK_KHR_SYNCHRONIZATION_2_EXTENSION_NAME);
++        bool sync2 = false;
++        for (auto* next = static_cast<const VkBaseInStructure*>(createInfoFiltered.pNext);
++             next; next = next->pNext) {
++            if (next->sType == VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_VULKAN_1_3_FEATURES) {
++                sync2 = reinterpret_cast<const VkPhysicalDeviceVulkan13Features*>(next)->synchronization2;
++            } else if (next->sType == VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_SYNCHRONIZATION_2_FEATURES) {
++                sync2 = reinterpret_cast<const VkPhysicalDeviceSynchronization2Features*>(next)->synchronization2;
++            }
++        }
++        configureAndroidDispatch(*dispatch, api, renderPassKHR, syncKHR, sync2);
++        GFXSTREAM_INFO("Guest Vulkan dispatch %u.%u: renderPass2KHR=%d sync2KHR=%d "
++                       "synchronization2=%d legacySubmit=%d",
++                       VK_VERSION_MAJOR(api), VK_VERSION_MINOR(api), renderPassKHR,
++                       syncKHR, sync2, !dispatch->vkQueueSubmit2);
+
+         if (mLogging) {
+             GFXSTREAM_INFO("%s: init vulkan dispatch from device (end)", __func__);
+@@ -3580,6 +3660,39 @@
+         return VK_SUCCESS;
+     }
+
++    void syncStagedLocked(VkDevice device, bool upload) REQUIRES(mMutex) {
++        for (auto& [handle, mem] : mMemoryInfo) {
++            if (mem.device != device || !mem.stagedBytes) continue;
++            auto* prev = mem.stagedBytes.get();
++            auto* host = static_cast<uint8_t*>(mem.ptr);
++            auto* guest = static_cast<uint8_t*>(mem.sharedMemory->get());
++            auto* src = upload ? guest : host;
++            auto* dst = upload ? host : guest;
++            // Preserve independent writes to disjoint suballocations.
++            const size_t chunk = getpagesize();
++            for (size_t pos = 0; pos < mem.size; pos += chunk) {
++                const size_t n = std::min<size_t>(chunk, mem.size - pos);
++                if (!memcmp(src + pos, prev + pos, n)) continue;
++                if (!memcmp(dst + pos, prev + pos, n)) {
++                    memcpy(prev + pos, src + pos, n);
++                    memcpy(dst + pos, prev + pos, n);
++                    continue;
++                }
++                for (size_t i = pos; i < pos + n; ++i) {
++                    if (prev[i] != src[i] && (upload || prev[i] == dst[i])) dst[i] = prev[i] = src[i];
++                }
++            }
++        }
++    }
++
++    VkResult completeStaging(VkDevice device, VkResult result) {
++        if (result == VK_SUCCESS && needsStaging()) {
++            std::lock_guard<std::mutex> lock(mMutex);
++            syncStagedLocked(device, false);
++        }
++        return result;
++    }
++
+     VkResult on_vkGetFenceStatus(gfxstream::base::BumpPool*, VkSnapshotApiCallHandle,
+                                  VkDevice boxed_device, VkFence fence) {
+         auto device = unbox_VkDevice(boxed_device);
+@@ -3593,7 +3706,7 @@
+             }
+         }
+
+-        return vk->vkGetFenceStatus(device, fence);
++        return completeStaging(device, vk->vkGetFenceStatus(device, fence));
+     }
+
+     VkResult on_vkWaitForFences(gfxstream::base::BumpPool*, VkSnapshotApiCallHandle,
+@@ -6224,6 +6337,12 @@
+                 }
+
+                 sharedMemory = std::make_optional<SharedMemory>(std::move(memory));
++            } else if (needsStaging() && m_vkEmulation->getFeatures().ExternalBlob.enabled()) {
++                // The guest maps shared memory, while this process maps the actual Vulkan buffer.
++                SharedMemory staging("vk-stage-" + std::to_string(sUniqueShmemId++),
++                    ALIGN(localAllocInfo.allocationSize, (VkDeviceSize)getpagesize()));
++                if (staging.create(0600)) return VK_ERROR_OUT_OF_HOST_MEMORY;
++                sharedMemory.emplace(std::move(staging));
+             } else if (m_vkEmulation->getFeatures().ExternalBlob.enabled()) {
+                 VkExternalMemoryHandleTypeFlags handleTypes =
+                     m_vkEmulation->getDefaultExternalMemoryHandleType();
+@@ -6778,6 +6897,24 @@
+
+         hostBlobId = (info->blobId && !hostBlobId) ? info->blobId : hostBlobId;
+
++#ifdef __ANDROID__
++        if (needsStaging() && info->sharedMemory && !m_vkEmulation->getFeatures().SystemBlob.enabled()) {
++            if (!info->ptr) {
++                if (vk->vkMapMemory(device, memory, 0, info->size, 0, &info->ptr) != VK_SUCCESS)
++                    return VK_ERROR_MEMORY_MAP_FAILED;
++                info->needUnmap = true;
++            }
++            if (!info->stagedBytes) {
++                info->stagedBytes.reset(new (std::nothrow) uint8_t[info->size]());
++                if (!info->stagedBytes) return VK_ERROR_OUT_OF_HOST_MEMORY;
++            }
++            const int fd = dup(info->sharedMemory->getFd());
++            if (fd < 0) return VK_ERROR_OUT_OF_HOST_MEMORY;
++            ExternalObjectManager::get()->addBlobDescriptorInfo(virtioGpuContextId, hostBlobId, fd,
++                STREAM_HANDLE_TYPE_MEM_SHM, info->caching, std::nullopt);
++            return VK_SUCCESS;
++        }
++#endif
+         if ((m_vkEmulation->getFeatures().SystemBlob.enabled() ||
+              m_vkEmulation->getFeatures().VulkanAllocateHostVisibleAsUdmabuf.enabled()) &&
+             info->sharedMemory.has_value()) {
+@@ -7237,12 +7374,70 @@
+         return pSubmit.pSignalSemaphoreInfos[i].value;
+     }
+
++    // The wire format uses SubmitInfo2 even on older devices. Convert
++    // before creating a tracked fence, including for deferred submissions.
++    VkResult submitLegacy(gfxstream::base::BumpPool* pool, VkSnapshotApiCallHandle call,
++                          VkQueue queue, uint32_t count, const VkSubmitInfo2* submits, VkFence fence) {
++        auto unsupported = [](const char* reason) {
++            GFXSTREAM_WARNING("Unsupported legacy Vulkan submission: %s", reason);
++            return VK_ERROR_FEATURE_NOT_PRESENT;
++        };
++        struct Storage {
++            std::vector<VkCommandBuffer> commands;
++            std::vector<VkSemaphore> waits, signals;
++            std::vector<VkPipelineStageFlags> stages;
++        };
++        auto binary = [&](VkSemaphore semaphore) {
++            std::lock_guard<std::mutex> lock(mMutex);
++            const auto* info = gfxstream::base::find(mSemaphoreInfo, semaphore);
++            return info && !info->isTimelineSemaphore;
++        };
++        std::vector<Storage> storage(count);
++        std::vector<VkSubmitInfo> legacy(count);
++        for (uint32_t i = 0; i < count; ++i) {
++            const auto& src = submits[i];
++            if (src.pNext || src.flags) return unsupported("submit flags or pNext");
++            auto& data = storage[i];
++            for (uint32_t j = 0; j < src.commandBufferInfoCount; ++j) {
++                const auto& cmd = src.pCommandBufferInfos[j];
++                if (cmd.pNext || cmd.deviceMask > 1) return unsupported("device mask or pNext");
++                data.commands.push_back(cmd.commandBuffer);
++            }
++            for (uint32_t j = 0; j < src.waitSemaphoreInfoCount; ++j) {
++                const auto& wait = src.pWaitSemaphoreInfos[j];
++                if (wait.pNext || wait.deviceIndex || !binary(wait.semaphore)) return unsupported("wait semaphore");
++                data.waits.push_back(wait.semaphore);
++                // Preserve legacy wait stages. New high bits have no 1.1 equivalent.
++                const auto stage = static_cast<VkPipelineStageFlags>(wait.stageMask);
++                data.stages.push_back(stage && stage == wait.stageMask ? stage :
++                                      static_cast<VkPipelineStageFlags>(VK_PIPELINE_STAGE_ALL_COMMANDS_BIT));
++            }
++            for (uint32_t j = 0; j < src.signalSemaphoreInfoCount; ++j) {
++                const auto& signal = src.pSignalSemaphoreInfos[j];
++                if (signal.pNext || signal.deviceIndex || !binary(signal.semaphore)) return unsupported("signal semaphore");
++                // vkQueueSubmit signals binary semaphores at batch completion.
++                // This may delay an early signal but never exposes unfinished work.
++                data.signals.push_back(signal.semaphore);
++            }
++            legacy[i] = {VK_STRUCTURE_TYPE_SUBMIT_INFO, nullptr,
++                         src.waitSemaphoreInfoCount, data.waits.data(), data.stages.data(),
++                         src.commandBufferInfoCount, data.commands.data(),
++                         src.signalSemaphoreInfoCount, data.signals.data()};
++        }
++        return on_vkQueueSubmit(pool, call, queue, count, legacy.data(), fence);
++    }
++
+     template <typename VkSubmitInfoType>
+-    VkResult on_vkQueueSubmit(gfxstream::base::BumpPool* pool, VkSnapshotApiCallHandle,
++    VkResult on_vkQueueSubmit(gfxstream::base::BumpPool* pool, VkSnapshotApiCallHandle call,
+                               VkQueue boxed_queue, uint32_t submitCount,
+                               const VkSubmitInfoType* pSubmits, VkFence fence) {
+         auto queue = unbox_VkQueue(boxed_queue);
+         auto vk = dispatch_VkQueue(boxed_queue);
++        if constexpr (std::is_same_v<VkSubmitInfoType, VkSubmitInfo2>) {
++            if (!vk->vkQueueSubmit2) {
++                return submitLegacy(pool, call, boxed_queue, submitCount, pSubmits, fence);
++            }
++        }
+
+         std::unordered_set<HandleType> acquiredColorBuffers;
+         std::unordered_set<HandleType> releasedColorBuffers;
+@@ -7301,6 +7496,7 @@
+             queueMutex = queueInfo->queueMutex.get();
+             pendingOps = queueInfo->pendingOps.get();
+             sharedQueue = queueInfo->usingSharedPhysicalQueue;
++            if (needsStaging()) syncStagedLocked(device, true);
+
+             auto* deviceInfo = gfxstream::base::find(mDeviceInfo, device);
+             if (!deviceInfo) {
+@@ -8150,6 +8346,7 @@
+         auto vk = dispatch_VkDevice(boxed_device);
+         std::lock_guard<std::mutex> lock(mMutex);
+
++        if (!vk->vkCreateRenderPass2) return VK_ERROR_EXTENSION_NOT_PRESENT;
+         VkResult res = vk->vkCreateRenderPass2(device, pCreateInfo, pAllocator, pRenderPass);
+         if (res != VK_SUCCESS) {
+             return res;
+@@ -9055,7 +9252,7 @@
+         const auto endTime = std::chrono::system_clock::now();
+         const uint64_t timePassed = std::chrono::nanoseconds(endTime - startTime).count();
+         const uint64_t timeoutLeft = (timeout > timePassed) ? timeout - timePassed : 0;
+-        return vk->vkWaitForFences(unboxed_device, fenceCount, pFences, waitAll, timeoutLeft);
++        return completeStaging(unboxed_device, vk->vkWaitForFences(unboxed_device, fenceCount, pFences, waitAll, timeoutLeft));
+     }
+
+     VkResult waitForFence(VkFence fence, uint64_t timeout) {
+diff --git a/host/vulkan/vk_decoder_internal_structs.h b/host/vulkan/vk_decoder_internal_structs.h
+--- a/host/vulkan/vk_decoder_internal_structs.h
++++ b/host/vulkan/vk_decoder_internal_structs.h
+@@ -175,5 +175,7 @@
+     std::optional<gfxstream::base::SharedMemory> sharedMemory;
+
+     std::shared_ptr<PrivateMemory> privateMemory;
++    // Previous synchronized contents of a staged host-visible allocation.
++    std::unique_ptr<uint8_t[]> stagedBytes;
+     // virtio-gpu blobs
+     uint64_t blobId = 0;
