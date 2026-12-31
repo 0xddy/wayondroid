@@ -11,12 +11,15 @@
 #include "gralloc_gpu.h"
 
 #include <errno.h>
+#include <fcntl.h>
+#include <linux/memfd.h>
 #include <pthread.h>
 #include <stdint.h>
 #include <stdlib.h>
 #include <string.h>
 #include <sys/mman.h>
 #include <sys/socket.h>
+#include <sys/syscall.h>
 #include <sys/un.h>
 #include <unistd.h>
 
@@ -41,6 +44,7 @@
 #define USAGE_SW_WRITE_MASK 0xf0u
 #define USAGE_HW_COMPOSER 0x800u
 #define USAGE_HW_FB 0x1000u
+#define USAGE_PROTECTED 0x4000u
 /* texture, render, 2d, composer, fb, video encoder, GPU data buffer */
 #define USAGE_GPU_ANY (0xf00u | USAGE_HW_FB | 0x10000u | 0x1000000u)
 
@@ -172,12 +176,28 @@ static cb_handle* from(const void* h) {
 static uint32_t width_of(const cb_handle* cb) { return (uint32_t)cb->mmapedOffset; }
 static uint32_t height_of(const cb_handle* cb) { return (uint32_t)(cb->mmapedOffset >> 32); }
 
+/* CPU-only planes and linear Codec2 blocks do not need a Vulkan resource.
+ * Keep the two-fd transport layout. Both descriptors own the same storage. */
+static int cpu_storage(size_t size, int fds[2]) {
+    int fd = (int)syscall(SYS_memfd_create, "codec-buffer", MFD_CLOEXEC);
+    if (fd < 0) return -errno;
+    if (ftruncate(fd, (off_t)size) || (fds[1] = fcntl(fd, F_DUPFD_CLOEXEC, 0)) < 0) {
+        int error = errno;
+        close(fd);
+        return -error;
+    }
+    fds[0] = fd;
+    return 0;
+}
+
 int vine_gpu_alloc(int w, int h, int format, int usage, const void** handle, int* stride) {
     if (w <= 0 || h <= 0) return -EINVAL;
     if (format == FMT_IMPLEMENTATION_DEFINED) format = FMT_RGBA_8888;
     if (format == FMT_RGB_888) format = FMT_RGBX_8888;
     struct format_info fi;
     if (format_info(format, &fi)) return -EINVAL;
+    const int cpu_only = (format == FMT_BLOB || !fi.bpp) && !(usage & USAGE_GPU_ANY);
+    if (cpu_only && (usage & USAGE_PROTECTED)) return -EINVAL;
     uint64_t size;
     uint32_t s, target = PIPE_TEXTURE_2D, bind = BIND_RENDER_TARGET | BIND_SAMPLER_VIEW, width = w, height = h;
     if (format == FMT_BLOB) {
@@ -191,14 +211,9 @@ int vine_gpu_alloc(int w, int h, int format, int usage, const void** handle, int
         /* The Android bridge cannot export planar ColorBuffers as AHB
          * images. Codec2's byte-buffer path only maps the shared copy.
          * Keep the plane layout in the guest and allocate linear storage. */
-        if (usage & USAGE_GPU_ANY) return -EINVAL;
+        if (!cpu_only) return -EINVAL;
         s = (w + 15u) & ~15u;
         size = (uint64_t)s * h + 2ull * ((s / 2 + 15) & ~15u) * ((h + 1u) / 2);
-        target = PIPE_BUFFER;
-        bind = BIND_LINEAR;
-        fi.virgl = VIRGL_R8;
-        width = (uint32_t)size;
-        height = 1;
     } else {
         /* gfxstream transfers ColorBuffers tightly packed, whatever
          * stride the request names */
@@ -213,7 +228,7 @@ int vine_gpu_alloc(int w, int h, int format, int usage, const void** handle, int
     uint32_t req[12] = {1, target, fi.virgl, bind, width, height, size};
     uint32_t id = 0;
     int fds[2] = {-1, -1};
-    int r = request(req, &id, fds);
+    int r = cpu_only ? cpu_storage(size, fds) : request(req, &id, fds);
     if (r) return r;
     cb_handle* cb = calloc(1, sizeof *cb);
     if (!cb) {
