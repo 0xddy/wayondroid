@@ -32,6 +32,7 @@
 #include "errno_neg.h"
 #include "fdtab.h"
 #include "io.h"
+#include "identity.h"
 #include "linkstore.h"
 #include "mounts.h"
 #include "namespace.h"
@@ -226,6 +227,28 @@ long tawcroot_host_path_to_guest_abs(const char *host, size_t n,
 	return TAWC_ENOENT;
 }
 
+/* The host app owns both installed APKs and mutable app data. Within
+ * Android's guest namespace, package management keeps write access to
+ * /data/app while application UIDs get a read-only view. Apply this to
+ * actual mutations as well as access(W_OK) and fd-based operations. */
+static int guest_app_uid(void)
+{
+	return (tawcroot_namespace.session & TAWC_NS_INIT_SESSION) &&
+	       tawcroot_identity_euid() % 100000u >= 10000u;
+}
+
+static int installed_app_path(int base_fd, const char *suffix)
+{
+	if (suffix[0] != 'a' || suffix[1] != 'p' || suffix[2] != 'p' ||
+	    (suffix[3] && suffix[3] != '/')) return 0;
+	for (size_t i = 0; i < tawcroot_n_binds; ++i) {
+		const struct tawcroot_bind *b = &tawcroot_binds[i];
+		if (b->active && b->src_fd == base_fd && tawc_streq(b->dst, "data"))
+			return guest_app_uid();
+	}
+	return 0;
+}
+
 int tawcroot_host_path_in_ro_bind(const char *host, size_t n)
 {
 	if (!host || n == 0) return 0;
@@ -254,6 +277,9 @@ int tawcroot_host_path_in_ro_bind(const char *host, size_t n)
 			best_ro = b->read_only;
 		}
 	}
+	if (best_bind && n > best_pl && tawc_streq(best_bind->dst, "data") &&
+	    host_prefix_match(host + best_pl, n - best_pl, "/app", 4) && guest_app_uid())
+		return 1;
 	return best_ro;
 }
 
@@ -691,7 +717,7 @@ static long prod_cwd_to_guest_abs(void *ctx, char *out, size_t out_cap)
  * syscalls_fs.c. */
 int tawcroot_view_has_ro(void)
 {
-	if (tawcroot_root_ro) return 1;
+	if (tawcroot_root_ro || guest_app_uid()) return 1;
 	for (size_t i = 0; i < tawcroot_n_binds; i++)
 		if (tawcroot_binds[i].active && tawcroot_binds[i].read_only)
 			return 1;
@@ -981,6 +1007,10 @@ static tawcroot_path_result path_translate(const char *guest_path,
 	 * central check populates them. Containment runs before the RO
 	 * check: an out-of-view target's read-only-ness is not a question
 	 * the guest gets to ask. */
+	if (!r.err && (intent != TAWCROOT_PATH_INTENT_READ ||
+		       mode == TAWCROOT_PATH_PARENT_CREATE || mode == TAWCROOT_PATH_PARENT_REMOVE) &&
+	    installed_app_path(r.base_fd, out_suffix))
+		r.err = TAWC_EROFS;
 	if (r.err == TAWC_EROFS)
 		r.err = ro_refusal_errno(r.base_fd, out_suffix, mode, intent);
 	else if (r.err == 0) {

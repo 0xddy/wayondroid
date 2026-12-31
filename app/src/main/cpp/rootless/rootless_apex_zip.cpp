@@ -38,7 +38,7 @@ struct Entry {
 
 // Use the central directory for sizes: local headers may use data descriptors,
 // and the APK signing block can sit between the data and the directory.
-Entry find_entry(std::ifstream& in, const std::string& member) {
+Entry find_entry(std::ifstream& in, const std::string& member, bool* is_compressed) {
     const auto length = in.tellg();
     check(length >= 22 && length < UINT32_MAX, "invalid ZIP32 size");
     auto tail = read_at(in, std::max<int64_t>(0, int64_t(length) - 65557),
@@ -56,6 +56,7 @@ Entry find_entry(std::ifstream& in, const std::string& member) {
               boundary == uint64_t(length) - tail.size() + i, "invalid ZIP directory");
     const uint64_t directory = pos;
     Entry result{};
+    bool original = false, payload = false;
     for (unsigned j = 0; j < count; ++j) {
         check(pos + 46 <= boundary, "truncated ZIP directory");
         auto header = read_at(in, pos, 46);
@@ -65,8 +66,15 @@ Entry find_entry(std::ifstream& in, const std::string& member) {
         const auto name_at = pos + 46;
         pos = name_at + name_len + u16(h + 30) + u16(h + 32);
         check(pos <= boundary, "bad ZIP entry length");
-        if (name_len != member.size()) continue;
+        if (name_len != member.size() && !(is_compressed &&
+            (name_len == sizeof("original_apex") - 1 || name_len == sizeof("apex_payload.img") - 1))) continue;
         auto name = read_at(in, name_at, name_len);
+        if (is_compressed) {
+            std::string entry(name.begin(), name.end());
+            original |= entry == "original_apex";
+            payload |= entry == "apex_payload.img";
+        }
+        if (name_len != member.size()) continue;
         if (!std::equal(name.begin(), name.end(), member.begin())) continue;
         check(!result.offset, "duplicate ZIP member");
         result = {u16(h + 10), u32(h + 16), u32(h + 20), u32(h + 24), u32(h + 42)};
@@ -81,6 +89,10 @@ Entry find_entry(std::ifstream& in, const std::string& member) {
         check(result.offset + result.packed <= directory, "ZIP member out of bounds");
     }
     check(pos == boundary, "incorrect ZIP directory size");
+    if (is_compressed) {
+        check(!(original && payload), "ambiguous APEX payload");
+        *is_compressed = original;
+    }
     if (!result.offset) throw std::runtime_error("missing " + member);
     return result;
 }
@@ -94,10 +106,10 @@ struct Inflater {
 } // namespace
 
 uint64_t extract_apex_member(const std::filesystem::path& archive, const std::string& member,
-                             const std::filesystem::path& destination, uint64_t limit) {
+                             const std::filesystem::path& destination, uint64_t limit, bool* is_compressed) {
     std::ifstream in(archive, std::ios::binary | std::ios::ate);
     check(bool(in), "cannot open package");
-    auto e = find_entry(in, member);
+    auto e = find_entry(in, member, is_compressed);
     check(e.size && e.size <= limit && e.packed && e.packed <= (1u << 30), "invalid ZIP member size");
     in.seekg(e.offset);
     std::ofstream out(destination, std::ios::binary);

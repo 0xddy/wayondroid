@@ -67,7 +67,10 @@ static long file_size(const struct header *h)
         h->key > MAX_KEY || h->value > MAX_VALUE || h->entries > MAX_ENTRIES)
         return TAWC_EINVAL;
     if (h->type == BPF_MAP_TYPE_ARRAY && h->key != 4) return TAWC_EINVAL;
-    if (h->type != BPF_MAP_TYPE_ARRAY && h->type != BPF_MAP_TYPE_HASH)
+    if (h->type == BPF_MAP_TYPE_LPM_TRIE &&
+        (h->key <= 4 || !(h->flags & BPF_F_NO_PREALLOC))) return TAWC_EINVAL;
+    if (h->type != BPF_MAP_TYPE_ARRAY && h->type != BPF_MAP_TYPE_HASH &&
+        h->type != BPF_MAP_TYPE_LPM_TRIE)
         return TAWC_EOPNOTSUPP;
     long stride = h->value + (h->type == BPF_MAP_TYPE_ARRAY ? 0 : 1 + h->key);
     long size = sizeof *h + h->entries * stride;
@@ -216,6 +219,53 @@ static long array_op(int fd, const struct header *h, int cmd, const union bpf_at
     return e ? e : tawc_copy_to_guest(out, buf, h->value);
 }
 
+/* LPM keys start with a native bit count, followed by network-order
+ * bytes. Normalize unused bits for hash updates and exact deletion. */
+static void mask_prefix(char *key, uint32_t bytes, uint32_t bits)
+{
+    uint32_t i = 4 + bits / 8;
+    if (bits % 8) {
+        key[i] = (char)((unsigned char)key[i] & (0xffu << (8 - bits % 8)));
+        ++i;
+    }
+    memset(key + i, 0, bytes - i);
+}
+
+/* Scan occupied slots for the longest matching prefix. The Android
+ * local network access map is small and normally empty. */
+static long prefix_lookup(int fd, const struct header *h, uint32_t bits,
+                          struct tawcroot_path_scratch *s, void *out)
+{
+    char *key = s->buf[0], *buf = s->buf[1], *states = s->buf[2];
+    const long base = sizeof *h + h->entries, stride = h->key + h->value;
+    long match = -1;
+    uint32_t best = 0;
+    for (uint32_t i = 0; i < h->entries;) {
+        uint32_t n = h->entries - i;
+        if (n > TAWCROOT_PATH_SCRATCH_SIZE) n = TAWCROOT_PATH_SCRATCH_SIZE;
+        long e = read_exact(fd, states, n, sizeof *h + i);
+        if (e) return e;
+        for (uint32_t j = 0; j < n; ++j) {
+            if (states[j] != 1) continue;
+            long off = base + stride * (i + j);
+            e = read_exact(fd, buf, h->key, off);
+            if (e) return e;
+            uint32_t len;
+            memcpy(&len, buf, 4);
+            if (len > bits || (match >= 0 && len <= best)) continue;
+            if (memcmp(buf + 4, key + 4, len / 8)) continue;
+            uint32_t k = 4 + len / 8;
+            if (len % 8 && ((buf[k] ^ key[k]) & (0xffu << (8 - len % 8)))) continue;
+            match = off;
+            best = len;
+        }
+        i += n;
+    }
+    if (match < 0) return TAWC_ENOENT;
+    long e = read_exact(fd, buf, h->value, match + h->key);
+    return e ? e : tawc_copy_to_guest(out, buf, h->value);
+}
+
 static long hash_op(int fd, const struct header *h, int cmd, const union bpf_attr *a,
                     struct tawcroot_path_scratch *s)
 {
@@ -225,6 +275,13 @@ static long hash_op(int fd, const struct header *h, int cmd, const union bpf_att
     uint32_t slot = h->entries, vacant = h->entries;
     if (a->key || cmd != BPF_MAP_GET_NEXT_KEY) {
         if (tawc_copy_from_guest(key, h->key, (void *)(uintptr_t)a->key)) return TAWC_EFAULT;
+        if (h->type == BPF_MAP_TYPE_LPM_TRIE) {
+            uint32_t bits;
+            memcpy(&bits, key, 4);
+            if (bits > (h->key - 4) * 8) return TAWC_EINVAL;
+            if (cmd == BPF_MAP_LOOKUP_ELEM) return prefix_lookup(fd, h, bits, s, out);
+            mask_prefix(key, h->key, bits);
+        }
         uint32_t hash = 2166136261u;
         for (unsigned j = 0; j < h->key; ++j) hash = (hash ^ (uint8_t)key[j]) * 16777619u;
         uint32_t i = hash % h->entries;
@@ -386,6 +443,13 @@ long tawcroot_bpf_setup(void)
         { netd, "stats_map_A", BPF_MAP_TYPE_HASH, 16, 32, 5000 },
         { netd, "stats_map_B", BPF_MAP_TYPE_HASH, 16, 32, 5000 },
         { netd, "iface_index_name_map", BPF_MAP_TYPE_HASH, 4, 16, 1000 },
+        /* Additional Android 16 netd maps, including the data saver
+         * state used by the modular DNS resolver. */
+        { netd, "data_saver_enabled_map", BPF_MAP_TYPE_ARRAY, 4, 1, 1 },
+        { netd, "blocked_ports_map", BPF_MAP_TYPE_ARRAY, 4, 8, 1024 },
+        { netd, "ingress_discard_map", BPF_MAP_TYPE_HASH, 16, 8, 100 },
+        { netd, "local_net_access_map", BPF_MAP_TYPE_LPM_TRIE, 28, 1, 1000 },
+        { netd, "local_net_blocked_uid_map", BPF_MAP_TYPE_HASH, 4, 1, 1000 },
         { clat, "clat_ingress6_map", BPF_MAP_TYPE_HASH, 36, 8, 16 },
         { clat, "clat_egress4_map", BPF_MAP_TYPE_HASH, 8, 40, 16 },
     };
@@ -393,6 +457,7 @@ long tawcroot_bpf_setup(void)
     for (unsigned i = 0; !e && i < sizeof maps / sizeof maps[0]; ++i) {
         struct header h = { MAP_MAGIC, 0, maps[i].type,
             maps[i].key, maps[i].value, maps[i].entries, 0, {0} };
+        if (h.type == BPF_MAP_TYPE_LPM_TRIE) h.flags = BPF_F_NO_PREALLOC;
         for (unsigned j = 0; j + 1 < sizeof h.name && maps[i].name[j]; ++j)
             h.name[j] = maps[i].name[j];
         char path[128];

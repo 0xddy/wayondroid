@@ -263,6 +263,29 @@ std::string drop_manifest_hal(const std::string& xml, const std::string& hal) {
 
 bool drop_vendor_hals(const std::string& R, const std::vector<std::string>& hals, std::string* error);
 
+// Some Waydroid builds include the AOSP example alongside the actual
+// Waydroid IHealth/default. The duplicate invalidates the whole device
+// manifest, including unrelated services such as KeyMint.
+bool select_waydroid_health(const std::string& root, std::string* error) {
+    const auto vendor = root + "/vendor";
+    const auto base = vendor + "/etc/vintf/manifest/android.hardware.health-service";
+    const auto example = base + ".example.xml";
+    const auto rc = vendor + "/etc/init/android.hardware.health-service.example.rc";
+    const auto waydroid = vendor + "/etc/init/android.hardware.health@2.0-service.waydroid.rc";
+    if (!is_regular_file(example) || !is_regular_file(base + ".xml") ||
+        !is_regular_file(vendor + "/bin/hw/android.hardware.health-service") ||
+        !is_regular_file(waydroid)) return true;
+    auto declares_health = [](const std::string& path) {
+        const auto xml = read_file(path).value_or("");
+        return xml.find("<name>android.hardware.health</name>") != std::string::npos &&
+               xml.find("<fqname>IHealth/default</fqname>") != std::string::npos;
+    };
+    if (!declares_health(example) || !declares_health(base + ".xml")) return true;
+    if (is_regular_file(rc) && unlink(rc.c_str())) return fail_errno(error, "remove " + rc);
+    if (unlink(example.c_str())) return fail_errno(error, "remove " + example);
+    return true;
+}
+
 // Services the host can't run (32-bit only binaries, e.g. mediaserver and
 // the omx HAL): their rc files go, and for vendor HALs their VINTF entries
 // too, so nothing waits for them (system_server waits forever for a
@@ -418,12 +441,50 @@ bool prepare_rootfs(const Layout& l, const PrepOptions& o, std::string* error) {
     const std::string& R = l.rootfs;
 
     if (has_packaged_apex(R)) {
+        if (!select_waydroid_health(R, error)) return false;
+        // A service started before APEX activation can inherit the bootstrap
+        // namespace. init must publish the view in its default namespace too.
+        const auto hw = R + "/system/etc/init/hw/init.rc";
+        if (auto text = read_file(hw)) {
+            const std::string enter = "\n    enter_default_mount_ns\n";
+            const std::string bind = "    mount none /factory-apex /apex bind ro\n";
+            auto pos = text->find(enter);
+            bool changed = false;
+            if (pos != text->npos && text->compare(pos + enter.size(), bind.size(), bind) != 0) {
+                text->insert(pos + enter.size(), bind);
+                changed = true;
+            }
+            // Android 16 expects vold's user 0 bind to propagate to
+            // data_mirror. The guest mount table has no shared subtrees.
+            const std::string user0 = "\n    init_user0\n";
+            const std::string ce =
+                "    mount none /data/data /data/user/0 bind rec\n"
+                "    mount none /data/data /data_mirror/data_ce/null/0 bind rec\n";
+            pos = text->find(user0);
+            if (pos != text->npos && text->find("/data_mirror/data_ce/null") != text->npos &&
+                    text->compare(pos + user0.size(), ce.size(), ce) != 0) {
+                text->insert(pos + user0.size(), ce);
+                changed = true;
+            }
+            if (changed && !write_mode(hw, *text, 0644, error)) return false;
+        }
+        if (chmod((R + "/apex").c_str(), 0755) || chmod((R + "/apex/apex-info-list.xml").c_str(), 0644))
+            return fail_errno(error, "publish APEX list");
+        const auto waydroid = R + "/system/etc/init/init.waydroid.rc";
+        if (auto text = read_file(waydroid); text && text->find(
+                "service vendor.hwcomposer-2-1 /vendor/bin/hw/android.hardware.graphics.composer@2.1-service") != text->npos) {
+            const std::string lib = "/vendor/lib64/libvine_hwc_pool.so";
+            if (!copy_mode(o.lib_dir + "/libvine_hwc_pool.so", R + lib, 0644, error)) return false;
+            if (text->find(lib) == text->npos && !write_mode(waydroid, with_service_option(*text,
+                    "vendor.hwcomposer-2-1", "setenv LD_PRELOAD " + lib), 0644, error)) return false;
+        }
         const auto rc = R + "/system/etc/init/apexd.rc";
         const auto original = read_file(rc);
         if (!original) return fail(error, "packaged APEX requires /system/etc/init/apexd.rc");
         auto edited = *original;
         if (!redirect_apexd(&edited, error) ||
             !copy_mode(o.lib_dir + "/libvine_apexd_shim.so", R + "/system/bin/vine_apexd", 0755, error) ||
+            !copy_mode(o.lib_dir + "/libvine_apex_service.so", R + "/system/bin/vine_apex_service", 0755, error) ||
             (edited != *original && !write_mode(rc, edited, 0644, error))) return false;
     } else if (DIR* d = opendir((R + "/system/apex").c_str())) {
         // Flattened APEXes, where /apex/<name> is expected
@@ -465,6 +526,8 @@ bool prepare_rootfs(const Layout& l, const PrepOptions& o, std::string* error) {
         if (!remove_if_exists(l.store + "/" + n, error)) return false;
     }
     unlink((l.run + "/boot_completed").c_str());
+    if (sysconf(_SC_PAGESIZE) == 4096 && !write_mode(l.run + "/pgsize_migration", "0\n", 0644, error))
+        return false;
     if (!write_file(R + "/dev/kmsg", "")) return fail(error, "could not create /dev/kmsg");
 
     // A host without AArch32 can't run the ROM's 32-bit ABIs: present it

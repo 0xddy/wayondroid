@@ -105,6 +105,11 @@ target_link_options(vine_lmkd PRIVATE -static -Wl,-z,max-page-size=16384)
 add_executable(vine_apexd_shim rootless/apexd_shim.c)
 target_link_options(vine_apexd_shim PRIVATE -static -Wl,-z,max-page-size=16384)
 
+# Runs after the default namespace has its prepared APEX view.
+add_executable(vine_apex_service rootless/apex_service.cpp)
+target_link_libraries(vine_apex_service PRIVATE binder_ndk dl)
+target_link_options(vine_apex_service PRIVATE -pie -static-libstdc++ -Wl,-z,max-page-size=16384)
+
 # Rootless guest audio: Waydroid's audio HAL connects to it, AAudio plays and records
 add_executable(vine_pulse
     audio/pulse/vine_pulse_main.cpp
@@ -126,13 +131,18 @@ target_compile_options(vine_gralloc PRIVATE -fvisibility=hidden)
 target_link_libraries(vine_gralloc PRIVATE dl)
 target_link_options(vine_gralloc PRIVATE -Wl,-z,max-page-size=16384)
 
+# Waydroid's composer and its HIDL entry point share one thread pool.
+add_library(vine_hwc_pool SHARED rootless/hwc_pool.c)
+target_link_libraries(vine_hwc_pool PRIVATE dl)
+target_link_options(vine_hwc_pool PRIVATE -Wl,-z,max-page-size=16384)
+
 # Preloaded into the guest's vold: emulated storage without FUSE
 add_library(vine_vold_shim SHARED rootless/vold_fuse_shim.c)
 target_compile_options(vine_vold_shim PRIVATE -fvisibility=hidden)
 target_link_libraries(vine_vold_shim PRIVATE dl)
 target_link_options(vine_vold_shim PRIVATE -Wl,-z,max-page-size=16384)
 
-foreach(tool vine_wl vine_lmkd vine_apexd_shim vine_pulse vine_hal_service)
+foreach(tool vine_wl vine_lmkd vine_apexd_shim vine_apex_service vine_pulse vine_hal_service)
     set_target_properties(${tool} PROPERTIES PREFIX "lib" SUFFIX ".so" OUTPUT_NAME "${tool}")
     if(CMAKE_LIBRARY_OUTPUT_DIRECTORY)
         set_target_properties(${tool} PROPERTIES RUNTIME_OUTPUT_DIRECTORY "${CMAKE_LIBRARY_OUTPUT_DIRECTORY}")

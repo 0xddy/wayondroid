@@ -205,8 +205,26 @@ static int abstract(const char *name)
 	return 0;
 }
 
+static int app_code(void)
+{
+	const char *path = "/data/app/base.apk";
+	int fd = open(path, O_CREAT | O_WRONLY | O_TRUNC, 0644);
+	if (fd < 0 || close(fd)) return 1;
+	if (setresuid(10123, 10123, 10123)) return 2;
+	if (access(path, R_OK) || !access(path, W_OK)) return 3;
+	if (open(path, O_WRONLY) >= 0 || errno != EROFS) return 4;
+	if (!unlink(path) || errno != EROFS) return 5;
+	fd = open("/data/app-private/test", O_CREAT | O_WRONLY, 0600);
+	if (fd < 0 || close(fd)) return 6;
+	return 0;
+}
+
 int main(int argc, char **argv)
 {
+	if (argc > 1 && !strcmp(argv[1], "app-code")) {
+		int e = app_code();
+		return e ? 100 + e : 42;
+	}
 	if (argc > 2 && !strcmp(argv[1], "abstract")) {
 		int e = abstract(argv[2]);
 		return e ? 90 + e : 42;

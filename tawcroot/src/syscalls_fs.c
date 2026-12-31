@@ -276,6 +276,15 @@ static long handle_openat(const tawcroot_syscall_args *args, ucontext_t *uc)
 	char *path = scratch->buf[0];
 	long fe = fetch_guest_path(scratch, 0, gpath);
 	if (fe) return fe;
+	/* Bionic realpath checks the O_PATH fd's device and inode against
+	 * the path returned by readlink. Use the guest ELF for both, so
+	 * the linker can select the matching /linkerconfig section. */
+	if ((flags & (O_PATH | O_NOFOLLOW)) == O_PATH &&
+	    tawcroot_guest_exe_path_len && tawcroot_guest_exe_path[0] == '/' &&
+	    tawcroot_is_proc_self_exe(path)) {
+		if (tawc_str_copy(path, TAWCROOT_PATH_SCRATCH_SIZE, tawcroot_guest_exe_path) < 0)
+			return TAWC_ENAMETOOLONG;
+	}
 	long gamepad = tawcroot_gamepad_open(dirfd, path, flags);
 	if (gamepad != TAWC_ENOSYS) return gamepad;
 	long binder = tawcroot_binder_open(dirfd, path, flags);

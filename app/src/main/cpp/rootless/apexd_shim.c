@@ -4,6 +4,8 @@
 #include <string.h>
 #include <sys/stat.h>
 #ifdef __ANDROID__
+#include <sys/mount.h>
+#include <unistd.h>
 #include <sys/system_properties.h>
 #endif
 
@@ -28,6 +30,19 @@ int vine_apexd_run(int argc, char **argv, const char *list,
 #ifdef __ANDROID__
 int main(int argc, char **argv)
 {
+    // Bootstrap and default may have different /apex tmpfs mounts. Publish
+    // the prepared factory view in each before advertising activation.
+    if (argc == 1 || (argc == 2 && !strcmp(argv[1], "--bootstrap"))) {
+        if (mount("/factory-apex", "/apex", NULL, MS_BIND | MS_RDONLY, NULL)) {
+            perror("apexd: bind prepared modules");
+            return 1;
+        }
+    }
+    if (argc == 1) {
+        execl("/system/bin/vine_apex_service", "vine_apex_service", (char*)NULL);
+        perror("apexd: start factory service");
+        return 1;
+    }
     return vine_apexd_run(argc, argv, "/apex/apex-info-list.xml", __system_property_set);
 }
 #endif

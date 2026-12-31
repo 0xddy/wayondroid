@@ -1,4 +1,5 @@
 #include "rootless_instance.h"
+#include "rootless_apex.h"
 #include "../utils/vine_utils.h"
 #include "../display/vinefb.h"
 
@@ -12,6 +13,7 @@
 #include <poll.h>
 #include <sys/prctl.h>
 #include <sys/socket.h>
+#include <sys/stat.h>
 #include <sys/stat.h>
 #include <sys/un.h>
 #include <sys/wait.h>
@@ -324,7 +326,7 @@ bool Instance::launch_services(std::string* error) {
     return true;
 }
 
-static std::vector<std::string> binds(const Layout& l) {
+static std::vector<std::string> binds(const Layout& l, bool launching_init = false) {
     std::vector<std::string> out;
     for (const auto& b : std::vector<std::string>{
              l.binderfs + ":/dev/binderfs", l.data + ":/data", "/proc:/proc", "/sys:/sys", "/dev/null:/dev/null",
@@ -332,6 +334,25 @@ static std::vector<std::string> binds(const Layout& l) {
              "/dev/pts:/dev/pts", l.run + ":/run/user/1000", l.run + "/bpf/pins:/sys/fs/bpf"}) {
         out.push_back("-b");
         out.push_back(b);
+    }
+    // Android 16 puts tmpfs over /apex before starting apexd. Keep a
+    // separate read-only path to the prepared modules in both namespaces.
+    if (has_packaged_apex(l.rootfs)) {
+        // Extracted system APKs belong to the host app uid. Publish the
+        // actual partitions read-only so ART can enforce immutable code.
+        for (const std::string part : {"/system", "/vendor"}) {
+            if (!is_directory(l.rootfs + part)) continue;
+            out.push_back("-b");
+            out.push_back(l.rootfs + part + ":" + part + ":ro");
+        }
+        out.push_back("-b");
+        out.push_back(l.rootfs + (launching_init ? "/apex:/factory-apex:ro" : "/apex:/apex:ro"));
+    }
+    // Guest ELF segments are mapped by tawcroot. They do not participate in
+    // the host kernel's optional file-backed VMA padding protocol.
+    if (sysconf(_SC_PAGESIZE) == 4096) {
+        out.push_back("-b");
+        out.push_back(l.run + "/pgsize_migration:/sys/kernel/mm/pgsize_migration/enabled:ro");
     }
     return out;
 }
@@ -349,7 +370,7 @@ std::vector<std::string> Instance::guest_env() const {
 
 bool Instance::launch_init(std::string* error) {
     std::vector<std::string> argv = {cfg_.lib_dir + "/libtawcroot.so", "-r", layout_.rootfs, "--init", "--all-caps", "--fake-net", "--cgroup", "--owners"};
-    for (const auto& b : binds(layout_)) argv.push_back(b);
+    for (const auto& b : binds(layout_, true)) argv.push_back(b);
     for (const char* a : {"--", "/system/bin/init", "second_stage"}) argv.push_back(a);
     const auto env = guest_env();
 
@@ -435,6 +456,17 @@ void Instance::poll() {
     }
     if (exited(pulse_pid_, nullptr)) pulse_pid_ = -1; // the guest goes on without sound
     if (phase_ == Phase::Booting) {
+        // Waydroid's composer creates input FIFOs before Android's input
+        // services run. Keep a peer present during startup without consuming
+        // any events, so a blocking open cannot stall init's service queue.
+        const char* names[] = {"wl_keyboard_events", "wl_touch_events"};
+        for (size_t i = 0; i < 2; ++i) {
+            if (input_peers_[i] >= 0) continue;
+            const auto path = layout_.rootfs + "/dev/input/" + names[i];
+            struct stat st{};
+            if (!lstat(path.c_str(), &st) && S_ISFIFO(st.st_mode))
+                input_peers_[i] = open(path.c_str(), O_RDWR | O_NONBLOCK | O_NOFOLLOW | O_CLOEXEC);
+        }
         if (path_exists(layout_.run + "/boot_completed")) {
             booted_ = true;
             phase_ = Phase::Up;
@@ -452,6 +484,10 @@ void Instance::fail(const std::string& why) {
 }
 
 void Instance::teardown() {
+    for (int& fd : input_peers_) {
+        if (fd >= 0) close(fd);
+        fd = -1;
+    }
     if (state_ == State::Paused) resume();
     reap(prep_pid_, SIGKILL, 1000);
     reap(keeper_pid_, SIGTERM, 8000);

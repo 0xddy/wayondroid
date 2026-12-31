@@ -12,7 +12,12 @@
 #include <fcntl.h>
 #include <ifaddrs.h>
 #include <linux/netlink.h>
+#include <linux/bpf.h>
+#include <sys/syscall.h>
 #include <linux/rtnetlink.h>
+#include <linux/xfrm.h>
+#include <errno.h>
+#include <sys/uio.h>
 #include <net/if.h>
 #include <netinet/in.h>
 #include <string.h>
@@ -43,6 +48,11 @@ static int request(int fd, int type, int flags, const void *body, size_t len)
 	h->nlmsg_flags = (unsigned short)(NLM_F_REQUEST | flags);
 	h->nlmsg_seq = seq++;
 	memcpy(NLMSG_DATA(h), body, len);
+	if (type == RTM_GETLINK || type == XFRM_MSG_FLUSHSA || type == XFRM_MSG_FLUSHPOLICY) {
+		/* Android 16 netd uses writev with padding and empty segments. */
+		struct iovec vec[24] = { { buf, NLMSG_HDRLEN }, { NLMSG_DATA(h), len } };
+		return writev(fd, vec, 24) == (ssize_t)h->nlmsg_len ? 0 : -1;
+	}
 	struct sockaddr_nl k = { .nl_family = AF_NETLINK };
 	return sendto(fd, buf, h->nlmsg_len, 0, (struct sockaddr *)&k, sizeof k) == (ssize_t)h->nlmsg_len ? 0 : -1;
 }
@@ -154,8 +164,34 @@ static int eth_addr(int fd, char *out)
 	return 0;
 }
 
+static int local_net_prefixes(void)
+{
+	const char path[] = "/sys/fs/bpf/netd_shared/map_netd_local_net_access_map";
+	union bpf_attr get = { .pathname = (unsigned long)path };
+	int fd = syscall(__NR_bpf, BPF_OBJ_GET, &get, sizeof get);
+	if (fd < 0) return 0;
+	struct { unsigned bits; unsigned char data[24]; } key = { 8, { 10, 255 } };
+	unsigned char value = 1;
+	union bpf_attr op = { .map_fd = fd, .key = (unsigned long)&key, .value = (unsigned long)&value };
+	if (syscall(__NR_bpf, BPF_MAP_UPDATE_ELEM, &op, sizeof op)) return 0;
+	key.bits = 9;
+	value = 2;
+	if (syscall(__NR_bpf, BPF_MAP_UPDATE_ELEM, &op, sizeof op)) return 0;
+	key.bits = 192;
+	key.data[1] = 128;
+	value = 0;
+	if (syscall(__NR_bpf, BPF_MAP_LOOKUP_ELEM, &op, sizeof op) || value != 2) return 0;
+	key.data[1] = 127;
+	if (syscall(__NR_bpf, BPF_MAP_LOOKUP_ELEM, &op, sizeof op) || value != 1) return 0;
+	key.bits = 193;
+	if (!syscall(__NR_bpf, BPF_MAP_UPDATE_ELEM, &op, sizeof op) || errno != EINVAL) return 0;
+	close(fd);
+	return 1;
+}
+
 int main(void)
 {
+	if (!local_net_prefixes()) return 24;
 	DIR *d = opendir("/sys/class/net");
 	int lo = 0, eth = 0;
 	for (struct dirent *e; d && (e = readdir(d));) {
@@ -171,6 +207,17 @@ int main(void)
 	if (nl < 0 || getsockname(nl, (struct sockaddr *)&me, &ml) || me.nl_family != AF_NETLINK || !me.nl_pid)
 		return 2;
 	if (!dump_links(nl)) return 3;
+
+	/* XFRM and routing message ids overlap. The guest only has empty
+	 * policy/state tables, no IPsec implementation. */
+	int xf = socket(AF_NETLINK, SOCK_RAW | SOCK_CLOEXEC, NETLINK_XFRM);
+	struct xfrm_usersa_flush flush = { 0 };
+	if (xf < 0 || request(xf, XFRM_MSG_FLUSHSA, NLM_F_ACK, &flush, sizeof flush) ||
+	    ack(xf) || request(xf, XFRM_MSG_FLUSHPOLICY, NLM_F_ACK, &flush, 0) || ack(xf))
+		return 22;
+	if (request(xf, XFRM_MSG_NEWSA, NLM_F_ACK, &flush, 0) || ack(xf) != -EOPNOTSUPP)
+		return 23;
+	close(xf);
 
 	int mon = nl_socket(RTMGRP_LINK);
 	int on = 1;

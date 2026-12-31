@@ -124,8 +124,10 @@ class ApexTest(unittest.TestCase):
                          {"SYSTEM", "SYSTEM_EXT", "PRODUCT", "VENDOR"})
         self.assertEqual(modules["com.test.art"].get("versionName"), "A&B")
         self.assertTrue((self.root / modules["com.test.art"].get("modulePath")[1:]).is_file())
-        link = self.view / "com.test.runtime"
-        self.assertEqual(os.readlink(link), "com.test.runtime@300")
+        canonical = self.view / "com.test.runtime"
+        link = self.view / "com.test.runtime@300"
+        self.assertTrue(canonical.is_dir() and not canonical.is_symlink())
+        self.assertEqual(os.readlink(link), canonical.name)
         self.assertEqual((link / "bin/alias").read_text(), "guest")
         self.assertTrue(os.access(link / "bin/tool", os.X_OK))
         self.assertFalse((self.view / "ignored").exists())
@@ -140,6 +142,31 @@ class ApexTest(unittest.TestCase):
         link.unlink()
         link.symlink_to("/system")
         self.prepare("broken APEX link")
+
+    def test_compressed_module_using_apex_extension(self):
+        (self.source / "component.apex").write_bytes(self.capex)
+        for _ in range(2):
+            self.assertEqual(self.prepare(), "packaged")
+            module = ElementTree.parse(self.view / "apex-info-list.xml").getroot()[0]
+            self.assertEqual(module.get("preinstalledModulePath"), "/system/apex/component.apex")
+            self.assertEqual(module.get("modulePath"), "/apex/.com.test.art@300.decompressed.apex")
+            self.assertTrue((self.root / module.get("modulePath")[1:]).is_file())
+
+    def test_upgrade_legacy_view(self):
+        (self.source / "renamed.apex").write_bytes(self.apex)
+        self.prepare()
+        canonical = self.view / "com.test.runtime"
+        versioned = self.view / "com.test.runtime@300"
+        inode = canonical.stat().st_ino
+        versioned.unlink()
+        canonical.rename(versioned)
+        canonical.symlink_to(versioned.name)
+        self.assertEqual(self.prepare(), "packaged")
+        self.assertEqual(canonical.lstat().st_ino, inode)
+        self.assertEqual(os.readlink(versioned), canonical.name)
+        versioned.unlink()  # interrupted after the directory rename
+        self.assertEqual(self.prepare(), "packaged")
+        self.assertEqual(os.readlink(versioned), canonical.name)
 
     def test_atomic_retry(self):
         (self.source / "a.apex").write_bytes(self.apex)

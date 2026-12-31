@@ -661,6 +661,20 @@ test(prod_init_session)
 
 /* --init fakes nspawn's capability set; --all-caps the full one, which
  * Android's init needs for its services. */
+test(prod_init_app_code)
+{
+	rh_rmrf(FAKE_ROOTFS);
+	test_true(build_rootfs());
+	test_true(rh_mkdir_p(FAKE_ROOTFS "/data/app", 0755));
+	test_true(rh_mkdir_p(FAKE_ROOTFS "/data/app-private", 0755));
+	const char *args[] = {
+		"-r", FAKE_ROOTFS, "-b", FAKE_ROOTFS "/data:/data", "--init", "--",
+		"/bin/static_init_check", "app-code", NULL
+	};
+	test_int_eq(run_with(args), 42);
+	rh_rmrf(FAKE_ROOTFS);
+}
+
 test(prod_init_caps)
 {
 	rh_rmrf(FAKE_ROOTFS);
@@ -793,8 +807,12 @@ test(prod_init_fake_net)
 {
 	rh_rmrf(FAKE_ROOTFS);
 	test_true(build_rootfs());
+	test_true(rh_mkdir_p(FAKE_ROOTFS "/bpf/pins/netd_shared", 0755));
+	test_true(rh_mkdir_p(FAKE_ROOTFS "/bpf/pins/net_shared", 0755));
+	test_true(rh_mkdir_p(FAKE_ROOTFS "/bpf/objects", 0755));
 	const char *args[] = {
-		"-r", FAKE_ROOTFS, "-b", "/proc:/proc", "-b", "/sys:/sys", "--init", "--fake-net", "--",
+		"-r", FAKE_ROOTFS, "-b", "/proc:/proc", "-b", "/sys:/sys",
+		"-b", FAKE_ROOTFS "/bpf/pins:/sys/fs/bpf", "--init", "--fake-net", "--",
 		"/bin/static_fakenet_check", NULL
 	};
 	test_int_eq(run_with(args), 42);

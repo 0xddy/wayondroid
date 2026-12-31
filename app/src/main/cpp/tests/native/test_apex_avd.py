@@ -49,7 +49,7 @@ def main():
         out = Path(tmp)
         compile_runner(args.ndk, out)
         with ZipFile(args.apk) as apk:
-            for name in ["libvine_lmkd.so", "libvine_apexd_shim.so"]:
+            for name in ["libvine_lmkd.so", "libvine_apexd_shim.so", "libvine_apex_service.so"]:
                 (out / name).write_bytes(apk.read("lib/arm64-v8a/" + name))
         work = shell("mktemp -d /data/local/tmp/vine-apex.XXXXXX")
         if not re.fullmatch(r"/data/local/tmp/vine-apex\.[A-Za-z0-9]{6}", work):

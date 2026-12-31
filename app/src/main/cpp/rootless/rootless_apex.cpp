@@ -9,6 +9,7 @@
 #include <sstream>
 #include <stdexcept>
 #include <string_view>
+#include <sys/stat.h>
 #include <vector>
 
 namespace vine::rootless {
@@ -157,9 +158,9 @@ std::vector<Package> scan(const fs::path& root) {
     return packages;
 }
 
-Manifest package_manifest(const fs::path& archive, const fs::path& stage) {
+Manifest package_manifest(const fs::path& archive, const fs::path& stage, bool* compressed = nullptr) {
     auto tmp = stage / ".manifest";
-    extract_apex_member(archive, "apex_manifest.pb", tmp, kManifestLimit);
+    extract_apex_member(archive, "apex_manifest.pb", tmp, kManifestLimit, compressed);
     auto m = manifest(read_small(tmp));
     fs::remove(tmp);
     return m;
@@ -174,13 +175,15 @@ void build_view(const fs::path& root, const fs::path& stage, const fs::path& own
         const auto src = root / package.path.substr(1);
         try {
             require(safe_name(src.filename().string()), "invalid package filename");
-            auto m = package.flat ? manifest(read_small(src / "apex_manifest.pb")) : package_manifest(src, stage);
+            // Android 16 QPR images also ship compressed modules named .apex.
+            bool compressed = false;
+            auto m = package.flat ? manifest(read_small(src / "apex_manifest.pb")) : package_manifest(src, stage, &compressed);
             require(names.insert(m.name).second, "duplicate APEX module " + m.name);
             if (package.flat) {
                 fs::create_symlink(package.path, stage / m.name);
             } else {
                 auto archive = src;
-                if (src.extension() == ".capex") {
+                if (compressed || src.extension() == ".capex") {
                     const auto filename = "." + m.id() + ".decompressed.apex";
                     archive = stage / filename;
                     extract_apex_member(src, "original_apex", archive, kMemberLimit);
@@ -190,12 +193,14 @@ void build_view(const fs::path& root, const fs::path& stage, const fs::path& own
                 remaining -= extract_apex_member(archive, "apex_payload.img", payload,
                                                  std::min(kMemberLimit, remaining));
                 char message[512]{};
-                const auto dest = stage / m.id();
+                // linkerconfig enumerates real directories without an @version
+                // suffix. A symlink at the canonical name hides the module.
+                const auto dest = stage / m.name;
                 if (vine_ext4_extract(payload.c_str(), dest.c_str(), owners.c_str(), message, sizeof message)) {
                     throw std::runtime_error(message);
                 }
                 fs::remove(payload);
-                fs::create_symlink(m.id(), stage / m.name);
+                fs::create_symlink(m.name, stage / m.id());
             }
             index << package.path << ' ' << m.id() << '\n';
         } catch (const std::exception& e) {
@@ -207,7 +212,8 @@ void build_view(const fs::path& root, const fs::path& stage, const fs::path& own
 
 // Rebuild the list from the published payload manifests, including on cache
 // hits. This checks identities and detects truncated XML without opening ZIPs.
-std::string module_list(const fs::path& root, const fs::path& apex, const std::vector<Package>& packages) {
+std::string module_list(const fs::path& root, const fs::path& apex, const std::vector<Package>& packages,
+                        bool legacy = false) {
     std::ostringstream xml;
     xml << "<?xml version=\"1.0\" encoding=\"utf-8\"?>\n<apex-info-list>\n";
     std::istringstream index(read_small(apex / kIndex));
@@ -218,21 +224,48 @@ std::string module_list(const fs::path& root, const fs::path& apex, const std::v
         const auto name = id.substr(0, at);
         require(at != id.npos && safe_name(name) && id.size() > at + 1 &&
                     id.find_first_not_of("0123456789", at + 1) == id.npos, "bad APEX index");
-        require(fs::read_symlink(apex / name) == (package.flat ? path : id), "broken APEX link " + name);
+        const auto canonical = apex / name, versioned = apex / id;
+        if (package.flat) {
+            require(fs::read_symlink(canonical) == path, "broken APEX link " + name);
+        } else {
+            // Older instances used the reverse layout. Keep the directory's
+            // inode (and the owners table entry), including across a retry.
+            if (directory(versioned)) {
+                require(manifest(read_small(versioned / "apex_manifest.pb")).id() == id,
+                        "payload manifest mismatch for " + id);
+                if (fs::exists(fs::symlink_status(canonical))) {
+                    require(fs::is_symlink(canonical) && fs::read_symlink(canonical) == id,
+                            "broken APEX link " + name);
+                    fs::remove(canonical);
+                }
+                fs::rename(versioned, canonical);
+            }
+            require(directory(canonical), "incomplete " + id);
+            if (!fs::exists(fs::symlink_status(versioned))) fs::create_symlink(name, versioned);
+            require(fs::is_symlink(versioned) && fs::read_symlink(versioned) == name,
+                    "broken APEX link " + name);
+        }
         auto active = package.path;
-        const auto module = package.flat ? root / path.substr(1) : apex / id;
+        const auto module = package.flat ? root / path.substr(1) : canonical;
         require(directory(module), "incomplete " + id);
         const auto m = manifest(read_small(module / "apex_manifest.pb"));
         require(m.id() == id, "payload manifest mismatch for " + id);
-        if (!package.flat && fs::path(path).extension() == ".capex") {
-            const auto file = "." + id + ".decompressed.apex";
+        const auto file = "." + id + ".decompressed.apex";
+        if (!package.flat && (fs::path(path).extension() == ".capex" || regular(apex / file))) {
             require(regular(apex / file), "missing decompressed " + id);
             active = "/apex/" + file;
         }
         xml << "  <apex-info moduleName=\"" << m.name << "\" modulePath=\"" << active
             << "\" preinstalledModulePath=\"" << package.path << "\" versionCode=\"" << m.version
-            << "\" versionName=\"" << xml_escape(m.version_name) << "\" isFactory=\"true\" isActive=\"true\""
-            << " provideSharedApexLibs=\"" << (m.shared ? "true" : "false")
+            << "\" versionName=\"" << xml_escape(m.version_name) << "\" isFactory=\"true\" isActive=\"true\"";
+        // AOSP apexd supplies st_mtime here. odrefresh requires this field.
+        if (!legacy) {
+            struct stat st{};
+            const auto file = active.compare(0, 6, "/apex/") == 0 ? apex / active.substr(6) : root / active.substr(1);
+            require(!lstat(file.c_str(), &st), "missing active module " + name);
+            xml << " lastUpdateMillis=\"" << st.st_mtime << "\"";
+        }
+        xml << " provideSharedApexLibs=\"" << (m.shared ? "true" : "false")
             << "\" partition=\"" << package.partition << "\"/>\n";
     }
     require(!(index >> path), "unexpected cached module");
@@ -256,8 +289,16 @@ bool prepare_apex(const std::string& root, const std::string& store, std::string
     try {
         const auto packages = scan(root);
         if (has_packaged_apex(root)) {
-            require(!packages.empty() && read_small(apex / kList) == module_list(root, apex, packages),
-                    "APEX list changed or incomplete");
+            const auto previous = read_small(apex / kList);
+            const auto current = module_list(root, apex, packages);
+            require(!packages.empty(), "APEX list changed or incomplete");
+            if (previous != current) {
+                require(previous == module_list(root, apex, packages, true), "APEX list changed or incomplete");
+                const auto tmp = apex / ".list.pending";
+                fs::remove(tmp);
+                save(tmp, current);
+                fs::rename(tmp, apex / kList);
+            }
             return true;
         }
         if (packages.empty()) return true;

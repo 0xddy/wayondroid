@@ -24,6 +24,7 @@
 #include <asm/unistd.h>
 #include <linux/netlink.h>
 #include <linux/rtnetlink.h>
+#include <linux/xfrm.h>
 #include "cgroup.h"
 #include "errno_neg.h"
 #include "fdtab.h"
@@ -41,6 +42,8 @@
 #include "tawc_string.h"
 #include "usercopy.h"
 
+/* Reserve disjoint port ranges so dup/fork preserve the netlink protocol. */
+#define NE_XFRM_BASE 0xc0000000u
 #define NE_UNIX 1
 #define NE_INET 2
 #define NE_INET6 10
@@ -79,7 +82,7 @@
 #define NE_LINKS 2
 #define NE_ADDRS 32
 #define NE_SUBS 64
-#define NE_MAX_IOV 16
+#define NE_MAX_IOV 32
 #define NE_OUT_CAP TAWCROOT_PATH_SCRATCH_SIZE
 
 struct ne_link { int32_t index; uint32_t flags, mtu; uint16_t type; uint8_t mac[6]; char name[16]; };
@@ -640,8 +643,10 @@ static long gather(struct ne_iov *iov, uint64_t giov, uint64_t n)
 static long nl_write(long fd, uint32_t port, const struct ne_iov *iov, int n)
 {
 	uint64_t total = 0;
-	for (int i = 0; i < n; ++i) total += iov[i].len;
-	if (total > TAWCROOT_PATH_SCRATCH_SIZE) return TAWC_EMSGSIZE;
+	for (int i = 0; i < n; ++i) {
+		if (iov[i].len > TAWCROOT_PATH_SCRATCH_SIZE - total) return TAWC_EMSGSIZE;
+		total += iov[i].len;
+	}
 	TAWCROOT_PATH_SCRATCH_AUTO(scratch);
 	char *in = scratch->buf[0];
 	size_t off = 0;
@@ -658,7 +663,19 @@ static long nl_write(long fd, uint32_t port, const struct ne_iov *iov, int n)
 	for (off = 0; off + NLMSG_HDRLEN <= total;) {
 		const struct nlmsghdr *h = (const struct nlmsghdr *)(in + off);
 		if (h->nlmsg_len < NLMSG_HDRLEN || off + h->nlmsg_len > total) break;
-		rt_request(map.s, h, &o);
+		if (port >= NE_XFRM_BASE) {
+			/* Android 16 netd clears both databases at startup. The
+			 * guest has no SAs or policies. Never install an IPsec
+			 * transform or forward these requests to the host. */
+			long err = TAWC_EOPNOTSUPP;
+			if (h->nlmsg_type == XFRM_MSG_FLUSHPOLICY) err = 0;
+			if (h->nlmsg_type == XFRM_MSG_FLUSHSA)
+				err = h->nlmsg_len >= NLMSG_LENGTH(sizeof(struct xfrm_usersa_flush))
+					? 0 : TAWC_EINVAL;
+			if (err || (h->nlmsg_flags & NLM_F_ACK)) out_ack(&o, h, err);
+		} else {
+			rt_request(map.s, h, &o);
+		}
 		off += NLMSG_ALIGN(h->nlmsg_len);
 	}
 	out_flush(&o);
@@ -757,7 +774,8 @@ static uint32_t get_groups(uint32_t port)
 
 long tawcroot_netemu_socket(long domain, long type, long proto)
 {
-	if (!enabled() || domain != NE_NETLINK || proto != NETLINK_ROUTE) return TAWC_ENOSYS;
+	if (!enabled() || domain != NE_NETLINK ||
+	    (proto != NETLINK_ROUTE && proto != NETLINK_XFRM)) return TAWC_ENOSYS;
 	long fd = TAWC_RAW(TAWC_SYS_socket, NE_UNIX, (type & ~0xfL) | NE_DGRAM, 0, 0, 0, 0);
 	if (fd < 0) return fd;
 	struct ne_map m;
@@ -765,13 +783,15 @@ long tawcroot_netemu_socket(long domain, long type, long proto)
 	if (e < 0) { tawc_close((int)fd); return e; }
 	/* Like the kernel: the first socket gets the process id, later
 	 * ones a distinct high id. */
+	uint32_t base = proto == NETLINK_XFRM ? NE_XFRM_BASE : 0x80000000u;
 	uint32_t port = (uint32_t)tawc_getpid();
+	if (proto == NETLINK_XFRM) port |= base;
 	for (int i = 0; i < 64; ++i) {
 		struct ne_un un;
 		long len = stub_addr(&un, port);
 		e = TAWC_RAW(TAWC_SYS_bind, fd, (long)&un, len, 0, 0, 0);
 		if (e != TAWC_EADDRINUSE) break;
-		port = 0x80000000u | (++m.s->next_port & 0x7fffffffu);
+		port = base | (++m.s->next_port & 0x3fffffffu);
 	}
 	/* A reused id must not inherit a dead socket's groups. */
 	for (int i = 0; !e && i < NE_SUBS; ++i)
@@ -840,7 +860,7 @@ long tawcroot_netemu_call(const tawcroot_syscall_args *a, ucontext_t *uc)
 		if (!a->b || a->c < (long)sizeof nl) return TAWC_EINVAL;
 		if (tawc_copy_from_guest(&nl, sizeof nl, (const void *)(uintptr_t)a->b) < 0) return TAWC_EFAULT;
 		if (nl.family != NE_NETLINK) return TAWC_EINVAL;
-		set_groups(port, nl.groups, 0);
+		if (port < NE_XFRM_BASE) set_groups(port, nl.groups, 0);
 		return 0;
 	}
 	case TAWC_SYS_connect:
@@ -868,6 +888,11 @@ long tawcroot_netemu_call(const tawcroot_syscall_args *a, ucontext_t *uc)
 		iov[0].base = (uint64_t)a->b;
 		iov[0].len = (uint64_t)a->c;
 		return nl_write(a->a, port, iov, 1);
+	case TAWC_SYS_writev:
+		/* Android 16 netd sends a route request as a header + payload. */
+		n = gather(iov, (uint64_t)a->b, (uint64_t)a->c);
+		if (n < 0) return n;
+		return nl_write(a->a, port, iov, (int)n);
 	case TAWC_SYS_sendmsg:
 		if (!a->b || tawc_copy_from_guest(&mh, sizeof mh, (const void *)(uintptr_t)a->b) < 0)
 			return TAWC_EFAULT;
@@ -896,6 +921,13 @@ long tawcroot_netemu_call(const tawcroot_syscall_args *a, ucontext_t *uc)
 	return TAWC_ENOSYS;
 }
 
+long tawcroot_netemu_writev(const tawcroot_syscall_args *a, ucontext_t *uc)
+{
+	long r = tawcroot_netemu_call(a, uc);
+	if (r != TAWC_ENOSYS) return r;
+	return TAWC_RAW(TAWC_SYS_writev, a->a, a->b, a->c, 0, 0, 0);
+}
+
 long tawcroot_netemu_read(const tawcroot_syscall_args *a, ucontext_t *uc)
 {
 	long r = tawcroot_netemu_call(a, uc);
@@ -916,7 +948,7 @@ long tawcroot_netemu_setsockopt(const tawcroot_syscall_args *a, ucontext_t *uc)
 			    a->d && a->e >= 4 &&
 			    tawc_copy_from_guest(&g, 4, (const void *)(uintptr_t)a->d) == 0 &&
 			    g >= 1 && g <= 32)
-				set_groups(port, 1u << (g - 1), opt == NETLINK_ADD_MEMBERSHIP ? 1 : 2);
+				if (port < NE_XFRM_BASE) set_groups(port, 1u << (g - 1), opt == NETLINK_ADD_MEMBERSHIP ? 1 : 2);
 			return 0;
 		}
 		/* Socket filters, forced buffer sizes...: what an AF_UNIX
@@ -1259,6 +1291,7 @@ long tawcroot_netemu_setup(void)
 	/* Stub reads and writes go by fd, above the floor; setsockopt
 	 * everywhere (SO_MARK). */
 	if ((e = tawcroot_install_fd_floor_filter(TAWC_SYS_read, 0)) < 0) return e;
+	if ((e = tawcroot_install_fd_floor_filter(TAWC_SYS_writev, 0)) < 0) return e;
 	if (!(ns->session & TAWC_NS_CG_WRITE_TRAP)) {
 		if ((e = tawcroot_install_fd_floor_filter(TAWC_SYS_write, 0)) < 0) return e;
 		ns->session |= TAWC_NS_CG_WRITE_TRAP;
