@@ -449,6 +449,7 @@ bool prepare_rootfs(const Layout& l, const PrepOptions& o, std::string* error) {
     // The guest bpffs view and its backing objects belong to one boot.
     if (!remove_if_exists(l.run + "/bpf", error) ||
         !mkdirs_or_fail(l.run + "/bpf/objects", error) ||
+        !mkdirs_or_fail(l.run + "/bpf/pins/net_shared", error) ||
         !mkdirs_or_fail(l.run + "/bpf/pins/netd_shared", error)) return false;
 
     // The previous boot's runtime state: the guest's /dev, tawcroot's

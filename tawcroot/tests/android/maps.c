@@ -29,6 +29,30 @@ static int get(const char *path, int flags)
     return op(BPF_OBJ_GET, &a);
 }
 
+static int check_clat(const char *path, uint32_t key_size, uint32_t value_size)
+{
+    int fd = get(path, 0);
+    CHECK(fd >= 0);
+    struct bpf_map_info info = {0};
+    union bpf_attr query = {};
+    query.info.bpf_fd = fd;
+    query.info.info_len = sizeof info;
+    query.info.info = PTR(&info);
+    CHECK(!op(BPF_OBJ_GET_INFO_BY_FD, &query));
+    CHECK(info.type == BPF_MAP_TYPE_HASH && info.max_entries == 16);
+    CHECK(info.key_size == key_size && info.value_size == value_size);
+    uint8_t key[36] = {0}, value[40] = {0};
+    key[key_size - 1] = 1;
+    value[value_size - 1] = 2;
+    union bpf_attr a = { .map_fd = fd, .key = PTR(key), .value = PTR(value) };
+    CHECK(!op(BPF_MAP_UPDATE_ELEM, &a));
+    memset(value, 0, sizeof value);
+    CHECK(!op(BPF_MAP_LOOKUP_ELEM, &a) && value[value_size - 1] == 2);
+    CHECK(!op(BPF_MAP_DELETE_ELEM, &a));
+    close(fd);
+    return 0;
+}
+
 int main(int argc, char **argv)
 {
     (void)argv;
@@ -58,6 +82,8 @@ int main(int argc, char **argv)
     int network = get("/sys/fs/bpf/netd_shared/map_netd_iface_index_name_map", BPF_F_RDONLY);
     CHECK(network >= 0);
     close(network);
+    CHECK(!check_clat("/sys/fs/bpf/net_shared/map_clatd_clat_ingress6_map", 36, 8));
+    CHECK(!check_clat("/sys/fs/bpf/net_shared/map_clatd_clat_egress4_map", 8, 40));
     ERR(get("/sys/fs/bpf/nonexistent", 0), ENOENT);
     ERR(get("/sys/fs/bpf/../objects/1", 0), EINVAL);
     ERR(get("/sys/fs/bpf/redirect/1", 0), ENOTDIR);
@@ -138,6 +164,6 @@ int main(int argc, char **argv)
     close(fd);
     make.max_entries = UINT32_MAX;
     ERR(op(BPF_MAP_CREATE, &make), EINVAL);
-    puts("PASS maps: hash, array, pins, fd permissions, iteration, fork/exec, invalid inputs");
+    puts("PASS maps: hash, array, netd, CLAT, pins, fd permissions, iteration, fork/exec, invalid inputs");
     return 0;
 }

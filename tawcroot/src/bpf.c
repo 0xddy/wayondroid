@@ -362,7 +362,7 @@ long tawcroot_bpf_synchronize(void)
 }
 
 /* Android's network service opens these before any guest can populate
- * them. Layouts match the netd_shared/netd.o factory map definitions.
+ * them. Layouts match Android 13 netd_shared/netd.o and net_shared/clatd.o.
  * They start empty: this is no source of host traffic or accounting. */
 long tawcroot_bpf_setup(void)
 {
@@ -370,20 +370,24 @@ long tawcroot_bpf_setup(void)
     if (pins < 0) return 0;  /* generic --fake-net sessions have no bpffs bind */
     long dir = tawc_openat(pins, "../objects", DIRECTORY, 0);
     if (dir < 0) return dir;
+    static const char netd[] = PIN_PREFIX "netd_shared/map_netd_";
+    static const char clat[] = PIN_PREFIX "net_shared/map_clatd_";
     static const struct {
-        const char *name;
+        const char *prefix, *name;
         uint32_t type, key, value, entries;
     } maps[] = {
-        { "configuration_map", BPF_MAP_TYPE_ARRAY, 4, 4, 2 },
-        { "uid_permission_map", BPF_MAP_TYPE_HASH, 4, 1, 4000 },
-        { "uid_owner_map", BPF_MAP_TYPE_HASH, 4, 8, 4000 },
-        { "iface_stats_map", BPF_MAP_TYPE_HASH, 4, 32, 1000 },
-        { "cookie_tag_map", BPF_MAP_TYPE_HASH, 8, 8, 10000 },
-        { "uid_counterset_map", BPF_MAP_TYPE_HASH, 4, 1, 4000 },
-        { "app_uid_stats_map", BPF_MAP_TYPE_HASH, 4, 32, 10000 },
-        { "stats_map_A", BPF_MAP_TYPE_HASH, 16, 32, 5000 },
-        { "stats_map_B", BPF_MAP_TYPE_HASH, 16, 32, 5000 },
-        { "iface_index_name_map", BPF_MAP_TYPE_HASH, 4, 16, 1000 },
+        { netd, "configuration_map", BPF_MAP_TYPE_ARRAY, 4, 4, 2 },
+        { netd, "uid_permission_map", BPF_MAP_TYPE_HASH, 4, 1, 4000 },
+        { netd, "uid_owner_map", BPF_MAP_TYPE_HASH, 4, 8, 4000 },
+        { netd, "iface_stats_map", BPF_MAP_TYPE_HASH, 4, 32, 1000 },
+        { netd, "cookie_tag_map", BPF_MAP_TYPE_HASH, 8, 8, 10000 },
+        { netd, "uid_counterset_map", BPF_MAP_TYPE_HASH, 4, 1, 4000 },
+        { netd, "app_uid_stats_map", BPF_MAP_TYPE_HASH, 4, 32, 10000 },
+        { netd, "stats_map_A", BPF_MAP_TYPE_HASH, 16, 32, 5000 },
+        { netd, "stats_map_B", BPF_MAP_TYPE_HASH, 16, 32, 5000 },
+        { netd, "iface_index_name_map", BPF_MAP_TYPE_HASH, 4, 16, 1000 },
+        { clat, "clat_ingress6_map", BPF_MAP_TYPE_HASH, 36, 8, 16 },
+        { clat, "clat_egress4_map", BPF_MAP_TYPE_HASH, 8, 40, 16 },
     };
     long e = 0;
     for (unsigned i = 0; !e && i < sizeof maps / sizeof maps[0]; ++i) {
@@ -391,9 +395,10 @@ long tawcroot_bpf_setup(void)
             maps[i].key, maps[i].value, maps[i].entries, 0, {0} };
         for (unsigned j = 0; j + 1 < sizeof h.name && maps[i].name[j]; ++j)
             h.name[j] = maps[i].name[j];
-        char path[128] = PIN_PREFIX "netd_shared/map_netd_";
-        size_t n = tawc_strlen(path);
-        e = tawc_str_append(path, sizeof path, &n, maps[i].name);
+        char path[128];
+        size_t n = 0;
+        e = tawc_str_append(path, sizeof path, &n, maps[i].prefix);
+        if (!e) e = tawc_str_append(path, sizeof path, &n, maps[i].name);
         if (e) break;
         long fd = create_map((int)dir, &h);
         if (fd < 0) { e = fd; break; }

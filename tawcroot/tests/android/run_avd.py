@@ -19,7 +19,7 @@ def guest_test(adb, cc, work, out, program):
     subprocess.run([cc, "-O2", "-static", "-Wall", "-Wextra", "-Werror",
                     "-Wl,-z,max-page-size=16384", HERE / (program + ".c"), "-o", binary], check=True)
     shell(f"set -e; mkdir {path}; cd {path}; mkdir -p rootfs/bin rootfs/proc rootfs/sys rootfs/dev "
-          "rootfs/mnt tawcroot run/bpf/objects run/bpf/pins/netd_shared; "
+          "rootfs/mnt tawcroot run/bpf/objects run/bpf/pins/netd_shared run/bpf/pins/net_shared; "
           "ln -s ../objects run/bpf/pins/redirect")
     subprocess.run([*adb, "push", binary, path + "/rootfs/bin/"], check=True, stdout=subprocess.DEVNULL)
     print(shell(f"cd {path} && {work}/tawcroot -r {path}/rootfs --init --fake-net "
