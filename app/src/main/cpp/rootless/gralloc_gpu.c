@@ -140,28 +140,46 @@ static int request(const uint32_t req[12], uint32_t* value, int fds[2]) {
     }
     int32_t reply[2];
     struct iovec iov = {reply, sizeof reply};
-    char control[CMSG_SPACE(2 * sizeof(int))];
-    struct msghdr mh = {.msg_iov = &iov, .msg_iovlen = 1, .msg_control = control, .msg_controllen = sizeof control};
-    ssize_t n = recvmsg(fd, &mh, MSG_CMSG_CLOEXEC);
-    if (n != sizeof reply) {
-        close(fd);
-        g_sock = -1;
-        goto out;
-    }
-    int got = 0;
-    for (struct cmsghdr* c = CMSG_FIRSTHDR(&mh); c; c = CMSG_NXTHDR(&mh, c)) {
-        if (c->cmsg_level != SOL_SOCKET || c->cmsg_type != SCM_RIGHTS) continue;
-        int k = (int)((c->cmsg_len - CMSG_LEN(0)) / sizeof(int));
-        for (int i = 0; i < k; ++i) {
-            int f;
-            memcpy(&f, CMSG_DATA(c) + i * sizeof(int), sizeof f);
-            if (fds && got < 2) fds[got++] = f;
-            else close(f);
+    union {
+        struct cmsghdr align;
+        char bytes[CMSG_SPACE(2 * sizeof(int))];
+    } control;
+    struct msghdr mh = {.msg_iov = &iov, .msg_iovlen = 1,
+                        .msg_control = control.bytes, .msg_controllen = sizeof control.bytes};
+    ssize_t n;
+    do {
+        n = recvmsg(fd, &mh, MSG_CMSG_CLOEXEC);
+    } while (n < 0 && errno == EINTR);
+
+    // recvmsg installs descriptors even when the payload is short or the
+    // ancillary buffer overflows. Publish only a complete successful pair.
+    int received[2], got = 0;
+    int malformed = n != sizeof reply || (mh.msg_flags & (MSG_TRUNC | MSG_CTRUNC));
+    if (n >= 0) {
+        for (struct cmsghdr* c = CMSG_FIRSTHDR(&mh); c; c = CMSG_NXTHDR(&mh, c)) {
+            if (c->cmsg_level != SOL_SOCKET || c->cmsg_type != SCM_RIGHTS) continue;
+            size_t count = (c->cmsg_len - CMSG_LEN(0)) / sizeof(int);
+            for (size_t i = 0; i < count; ++i) {
+                int handle;
+                memcpy(&handle, CMSG_DATA(c) + i * sizeof(int), sizeof handle);
+                if (got < 2) received[got++] = handle;
+                else { close(handle); malformed = 1; }
+            }
         }
     }
-    r = reply[0];
-    if (value) *value = (uint32_t)reply[1];
-    if (r == 0 && fds && got < 2) r = -EIO;
+    if (malformed) {
+        close(fd);
+        g_sock = -1;
+    } else {
+        r = reply[0];
+        if (!r && got != (fds ? 2 : 0)) r = -EIO;
+    }
+    if (r) {
+        for (int i = 0; i < got; ++i) close(received[i]);
+    } else {
+        if (fds) memcpy(fds, received, sizeof received);
+        if (value) *value = (uint32_t)reply[1];
+    }
 out:
     pthread_mutex_unlock(&g_lock);
     return r;

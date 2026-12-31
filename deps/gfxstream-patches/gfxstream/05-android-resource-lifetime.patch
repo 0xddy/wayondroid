@@ -1,0 +1,1104 @@
+diff --git a/host/common/external_object_manager.cpp b/host/common/external_object_manager.cpp
+--- a/host/common/external_object_manager.cpp
++++ b/host/common/external_object_manager.cpp
+@@ -51,27 +51,37 @@
+     return std::nullopt;
+ }
+
+-void ExternalObjectManager::addBlobDescriptorInfo(uint32_t ctxId, uint64_t blobId,
++void ExternalObjectManager::discardContext(uint32_t ctxId) {
++    std::lock_guard<std::mutex> lock(mMutex);
++    auto erase = [ctxId](auto& entries) {
++        for (auto it = entries.begin(); it != entries.end();) {
++            if (it->first.first == ctxId) it = entries.erase(it);
++            else ++it;
++        }
++    };
++    erase(mHostMemInfos);
++    erase(mBlobDescriptorInfos);
++    erase(mSyncDescriptorInfos);
++}
++
++bool ExternalObjectManager::addBlobDescriptorInfo(uint32_t ctxId, uint64_t blobId,
+                                                   BlobDescriptorValueType descriptor,
+                                                   uint32_t streamHandleType, uint32_t caching,
+                                                   std::optional<VulkanInfo> vulkanInfoOpt) {
+     struct BlobDescriptorInfo info = {
+         .descriptorInfo =
+-            {
+ #if defined(__ANDROID__)
+-                .handle = descriptor,
++            BlobDescriptorType(descriptor, streamHandleType),
+ #else
+-                .descriptor = std::move(descriptor),
++            {std::move(descriptor), streamHandleType},
+ #endif
+-                .streamHandleType = streamHandleType,
+-            },
+         .caching = caching,
+         .vulkanInfoOpt = vulkanInfoOpt,
+     };
+
+     auto key = std::make_pair(ctxId, blobId);
+     std::lock_guard<std::mutex> lock(mMutex);
+-    mBlobDescriptorInfos.insert(std::make_pair(key, std::move(info)));
++    return mBlobDescriptorInfos.emplace(key, std::move(info)).second;
+ }
+
+ std::optional<BlobDescriptorInfo> ExternalObjectManager::removeBlobDescriptorInfo(uint32_t ctxId,
+@@ -88,7 +98,7 @@
+     return std::nullopt;
+ }
+
+-void ExternalObjectManager::addSyncDescriptorInfo(uint32_t ctxId, uint64_t syncId,
++bool ExternalObjectManager::addSyncDescriptorInfo(uint32_t ctxId, uint64_t syncId,
+                                                   ManagedDescriptor descriptor,
+                                                   uint32_t streamHandleType) {
+     SyncDescriptorInfo info = {
+@@ -98,7 +108,7 @@
+
+     auto key = std::make_pair(ctxId, syncId);
+     std::lock_guard<std::mutex> lock(mMutex);
+-    mSyncDescriptorInfos.insert(std::make_pair(key, std::move(info)));
++    return mSyncDescriptorInfos.emplace(key, std::move(info)).second;
+ }
+
+ std::optional<SyncDescriptorInfo> ExternalObjectManager::removeSyncDescriptorInfo(uint32_t ctxId,
+diff --git a/host/common/include/gfxstream/host/external_object_manager.h b/host/common/include/gfxstream/host/external_object_manager.h
+--- a/host/common/include/gfxstream/host/external_object_manager.h
++++ b/host/common/include/gfxstream/host/external_object_manager.h
+@@ -18,6 +18,10 @@
+ #include <atomic>
+ #include <mutex>
+ #include <optional>
++#ifdef __ANDROID__
++#include <android/hardware_buffer.h>
++#include <unistd.h>
++#endif
+ #include <unordered_map>
+ #include <utility>
+
+@@ -105,7 +109,38 @@
+ };
+
+ #if defined(__ANDROID__)
+-typedef ExternalHandleInfo BlobDescriptorType;
++// An exported object owns one reference until the VMM takes it. Never
++// confuse a local AHB pointer with a descriptor or close a borrowed handle.
++struct BlobDescriptorType {
++    ExternalHandleType handle = -1;
++    uint32_t streamHandleType = 0;
++    BlobDescriptorType() = default;
++    BlobDescriptorType(ExternalHandleType raw, uint32_t type)
++        : handle(raw), streamHandleType(type) {}
++    static BlobDescriptorType retain(const ExternalHandleInfo& source) {
++        if (source.streamHandleType != STREAM_HANDLE_TYPE_PLATFORM_AHB ||
++            !source.handle || source.handle == -1) return {};
++        AHardwareBuffer_acquire(reinterpret_cast<AHardwareBuffer*>(source.handle));
++        return {source.handle, source.streamHandleType};
++    }
++    BlobDescriptorType(const BlobDescriptorType&) = delete;
++    BlobDescriptorType(BlobDescriptorType&& other) noexcept
++        : handle(other.release()), streamHandleType(other.streamHandleType) {}
++    BlobDescriptorType& operator=(BlobDescriptorType other) noexcept {
++        std::swap(handle, other.handle);
++        std::swap(streamHandleType, other.streamHandleType);
++        return *this;
++    }
++    ExternalHandleType release() { return std::exchange(handle, -1); }
++    ~BlobDescriptorType() {
++        if (handle == -1) return;
++        if (streamHandleType == STREAM_HANDLE_TYPE_PLATFORM_AHB) {
++            if (handle) AHardwareBuffer_release(reinterpret_cast<AHardwareBuffer*>(handle));
++        } else if (handle >= 0 && handle <= INT32_MAX) {
++            close(static_cast<int>(handle));
++        }
++    }
++};
+ #else
+ typedef GenericDescriptorInfo BlobDescriptorType;
+ #endif
+@@ -132,11 +167,12 @@
+     void addMapping(uint32_t ctx_id, uint64_t blobId, void* addr, uint32_t caching);
+     std::optional<HostMemInfo> removeMapping(uint32_t ctx_id, uint64_t blobId);
+
+-    void addBlobDescriptorInfo(uint32_t ctx_id, uint64_t blobId, BlobDescriptorValueType descriptor,
++    void discardContext(uint32_t ctxId);
++    bool addBlobDescriptorInfo(uint32_t ctx_id, uint64_t blobId, BlobDescriptorValueType descriptor,
+                                uint32_t streamHandleType, uint32_t caching,
+                                std::optional<VulkanInfo> vulkanInfoOpt);
+     std::optional<BlobDescriptorInfo> removeBlobDescriptorInfo(uint32_t ctx_id, uint64_t blobId);
+
+-    void addSyncDescriptorInfo(uint32_t ctx_id, uint64_t syncId, ManagedDescriptor descriptor,
++    bool addSyncDescriptorInfo(uint32_t ctx_id, uint64_t syncId, ManagedDescriptor descriptor,
+                                uint32_t streamHandleType);
+     std::optional<SyncDescriptorInfo> removeSyncDescriptorInfo(uint32_t ctx_id, uint64_t syncId);
+diff --git a/host/frame_buffer.cpp b/host/frame_buffer.cpp
+--- a/host/frame_buffer.cpp
++++ b/host/frame_buffer.cpp
+@@ -5690,17 +5690,16 @@
+             "ColorBuffer not in FrameBuffer", handle);
+         return nullptr;
+     }
+-    // descriptorInfo.handle is int64_t on Android, holding an
+-    // AHardwareBuffer* (see external_object_manager.h, ExternalHandleInfo).
+-    AHardwareBuffer* ahb = reinterpret_cast<AHardwareBuffer*>(
+-        static_cast<intptr_t>(info->descriptorInfo.handle));
++    auto& descriptor = info->descriptorInfo;
++    if (descriptor.streamHandleType != STREAM_HANDLE_TYPE_PLATFORM_AHB ||
++        descriptor.handle == -1) return nullptr;
++    auto* ahb = reinterpret_cast<AHardwareBuffer*>(descriptor.release());
+     if (!ahb) {
+         GFXSTREAM_ERROR(
+             "tawc_gfxstream_lookup_ahb(%u): exportColorBuffer ok but descriptorInfo.handle "
+             "is null", handle);
+         return nullptr;
+     }
+-    AHardwareBuffer_acquire(ahb);
+     return ahb;
+ }
+ #endif  // __ANDROID__
+diff --git a/host/sync_thread.cpp b/host/sync_thread.cpp
+--- a/host/sync_thread.cpp
++++ b/host/sync_thread.cpp
+@@ -283,8 +283,8 @@
+     ss << "triggerWaitVk vkFence=0x" << std::hex << reinterpret_cast<uintptr_t>(vkFence)
+        << " timeline=0x" << std::hex << timeline;
+     sendAsync(
+-        [vkFence, timeline](WorkerId) {
+-            doSyncWaitVk(vkFence, [timeline] {
++        [wait = vk::VkDecoderGlobalState::get()->prepareFenceWait(vkFence), timeline](WorkerId) {
++            doSyncWaitVk(wait, [timeline] {
+                 DPRINT("vk wait done, use goldfish sync timeline inc");
+                 gfxstream_sync_timeline_inc(timeline, kTimelineInterval);
+             });
+@@ -296,7 +296,8 @@
+     std::stringstream ss;
+     ss << "triggerWaitVkWithCompletionCallback vkFence=0x" << std::hex
+        << reinterpret_cast<uintptr_t>(vkFence);
+-    sendAsync([vkFence, cb = std::move(cb)](WorkerId) { doSyncWaitVk(vkFence, std::move(cb)); },
++    auto wait = vk::VkDecoderGlobalState::get()->prepareFenceWait(vkFence);
++    sendAsync([wait = std::move(wait), cb = std::move(cb)](WorkerId) { doSyncWaitVk(wait, cb); },
+               ss.str());
+ }
+
+@@ -431,15 +432,11 @@
+     command.mTask(workerId);
+ }
+
+-int SyncThread::doSyncWaitVk(VkFence vkFence, std::function<void()> onComplete) {
+-    DPRINT("enter");
+-
+-    auto decoder = vk::VkDecoderGlobalState::get();
+-    auto result = decoder->waitForFence(vkFence, kDefaultTimeoutNsecs);
+-    if (result == VK_TIMEOUT) {
+-        DPRINT("SYNC_WAIT_VK timeout: vkFence=%p", vkFence);
+-    } else if (result != VK_SUCCESS) {
+-        DPRINT("SYNC_WAIT_VK error: %d vkFence=%p", result, vkFence);
++int SyncThread::doSyncWaitVk(std::function<VkResult(uint64_t)> wait,
++                              std::function<void()> onComplete) {
++    const auto result = wait(kDefaultTimeoutNsecs);
++    if (result != VK_SUCCESS) {
++        GFXSTREAM_WARNING("Async Vulkan fence retired or timed out: %d", result);
+     }
+
+     DPRINT("issue timeline increment");
+diff --git a/host/sync_thread.h b/host/sync_thread.h
+--- a/host/sync_thread.h
++++ b/host/sync_thread.h
+@@ -133,7 +133,7 @@
+     // |doSyncThreadCmd| execute the actual task. These run on the sync thread.
+     void doSyncThreadCmd(Command&& command, ThreadPool::WorkerId);
+
+-    static int doSyncWaitVk(VkFence, std::function<void()> onComplete);
++    static int doSyncWaitVk(std::function<VkResult(uint64_t)> wait, std::function<void()> onComplete);
+
+     // EGL objects / object handles specific to
+     // a sync thread.
+diff --git a/host/virtio_gpu_frontend.cpp b/host/virtio_gpu_frontend.cpp
+--- a/host/virtio_gpu_frontend.cpp
++++ b/host/virtio_gpu_frontend.cpp
+@@ -13,6 +13,7 @@
+ // limitations under the License.
+
+ #include "virtio_gpu_frontend.h"
++#include "gfxstream/host/external_object_manager.h"
+
+ #ifdef GFXSTREAM_BUILD_WITH_SNAPSHOT_FRONTEND_SUPPORT
+ #include <filesystem>
+@@ -194,6 +195,11 @@
+     auto& context = contextIt->second;
+
+     context.Destroy(get_gfxstream_address_space_ops());
++    ExternalObjectManager::get()->discardContext(contextId);
++    for (auto it = mSyncMap.begin(); it != mSyncMap.end();) {
++        if (it->second.contextId == contextId) it = mSyncMap.erase(it);
++        else ++it;
++    }
+
+     mContexts.erase(contextIt);
+     return 0;
+@@ -427,7 +433,8 @@
+         return -EINVAL;
+     }
+
+-    mSyncMap[fenceId] = std::make_shared<SyncDescriptorInfo>(std::move(*syncInfoOpt));
++    if (!mSyncMap.emplace(fenceId, ContextSync{contextId, std::move(*syncInfoOpt)}).second)
++        return -EEXIST;
+
+     return 0;
+ }
+@@ -601,7 +608,7 @@
+ #endif
+
+ #if GFXSTREAM_UNSTABLE_VULKAN_EXTERNAL_SYNC
+-            capset->externalSync = 1;
++            capset->externalSync = mFeatures.VulkanExternalSync.enabled() ? 1 : 0;
+ #endif
+
+             memset(capset->virglSupportedFormats, 0, sizeof(capset->virglSupportedFormats));
+@@ -876,7 +883,7 @@
+     if (syncIt == mSyncMap.end()) {
+         return -EINVAL;
+     }
+-    auto& sync = syncIt->second;
++    auto* sync = &syncIt->second.info;
+
+     auto rawDescriptorOpt = sync->descriptor.release();
+     if (!rawDescriptorOpt) {
+diff --git a/host/virtio_gpu_frontend.h b/host/virtio_gpu_frontend.h
+--- a/host/virtio_gpu_frontend.h
++++ b/host/virtio_gpu_frontend.h
+@@ -153,7 +153,11 @@
+     // LINT.IfChange(virtio_gpu_frontend)
+     std::unordered_map<VirtioGpuContextId, VirtioGpuContext> mContexts;
+     std::unordered_map<VirtioGpuResourceId, VirtioGpuResource> mResources;
+-    std::unordered_map<uint64_t, std::shared_ptr<SyncDescriptorInfo>> mSyncMap;
++    struct ContextSync {
++        uint32_t contextId;
++        SyncDescriptorInfo info;
++    };
++    std::unordered_map<uint64_t, ContextSync> mSyncMap;
+     // When we wait for gpu or wait for gpu vulkan, the next (and subsequent)
+     // fences created for that context should not be signaled immediately.
+     // Rather, they should get in line.
+diff --git a/host/virtio_gpu_gfxstream_renderer.cpp b/host/virtio_gpu_gfxstream_renderer.cpp
+--- a/host/virtio_gpu_gfxstream_renderer.cpp
++++ b/host/virtio_gpu_gfxstream_renderer.cpp
+@@ -68,8 +68,15 @@
+         &features, EglOnEgl,
+         rendererFlags & STREAM_RENDERER_FLAGS_USE_EGL_BIT ||
+         gfxstream::base::getEnvironmentVariable("ANDROID_EGL_ON_EGL") == "1");
++    // The bundled Android Kumquat transport cannot carry every SYNC_FD
++    // payload (in particular the already-signalled -1 sentinel). Use the
++    // virtio timeline end to end, including the guest capability query.
++#ifdef __ANDROID__
++    GFXSTREAM_SET_BOOL_FEATURE_ON_CONDITION(&features, VulkanExternalSync, false);
++#else
+     GFXSTREAM_SET_BOOL_FEATURE_ON_CONDITION(&features, VulkanExternalSync,
+                                        rendererFlags & STREAM_RENDERER_FLAGS_VULKAN_EXTERNAL_SYNC);
++#endif
+     GFXSTREAM_SET_BOOL_FEATURE_ON_CONDITION(
+         &features, GlAsyncSwap, false);
+     GFXSTREAM_SET_BOOL_FEATURE_ON_CONDITION(
+diff --git a/host/virtio_gpu_resource.cpp b/host/virtio_gpu_resource.cpp
+--- a/host/virtio_gpu_resource.cpp
++++ b/host/virtio_gpu_resource.cpp
+@@ -224,9 +224,11 @@
+         if (createBlobArgs->blob_mem == STREAM_BLOB_MEM_GUEST &&
+             (createBlobArgs->blob_flags & STREAM_BLOB_FLAG_CREATE_GUEST_HANDLE)) {
+ #if defined(__ANDROID__)
+-            ExternalObjectManager::get()->addBlobDescriptorInfo(
+-                contextId, createBlobArgs->blob_id, handle->os_handle, handle->handle_type, 0,
+-                std::nullopt);
++            if (!handle || handle->os_handle < 0 || handle->os_handle > INT32_MAX ||
++                handle->handle_type == STREAM_HANDLE_TYPE_PLATFORM_AHB) return std::nullopt;
++            if (!ExternalObjectManager::get()->addBlobDescriptorInfo(
++                    contextId, createBlobArgs->blob_id, handle->os_handle, handle->handle_type, 0,
++                    std::nullopt)) return std::nullopt;
+ #elif defined(__linux__) || defined(__QNX__)
+             ManagedDescriptor managedHandle(handle->os_handle);
+             ExternalObjectManager::get()->addBlobDescriptorInfo(
+@@ -759,7 +761,8 @@
+     } else if (std::holds_alternative<ExternalMemoryInfo>(*mBlobMemory)) {
+         auto& memory = std::get<ExternalMemoryInfo>(*mBlobMemory);
+ #ifdef __ANDROID__
+-        auto rawDescriptor = memory->descriptorInfo.handle;
++        auto rawDescriptor = memory->descriptorInfo.release();
++        if (rawDescriptor == -1) return -EINVAL;
+ #else
+         auto rawDescriptorOpt = memory->descriptorInfo.descriptor.release();
+         if (!rawDescriptorOpt) {
+diff --git a/host/vulkan/buffer_vk.cpp b/host/vulkan/buffer_vk.cpp
+--- a/host/vulkan/buffer_vk.cpp
++++ b/host/vulkan/buffer_vk.cpp
+@@ -55,14 +55,11 @@
+     }
+     return BlobDescriptorInfo{
+         .descriptorInfo =
+-            {
+ #if defined(__ANDROID__)
+-                .handle = dupHandleInfo->handle,
++            BlobDescriptorType::retain(*dupHandleInfo),
+ #else
+-                .descriptor = dupHandleInfo->toManagedDescriptor(),
++            {(*dupHandleInfo).toManagedDescriptor(), (*dupHandleInfo).streamHandleType},
+ #endif
+-                .streamHandleType = dupHandleInfo->streamHandleType,
+-            },
+         .caching = 0,
+         .vulkanInfoOpt = std::nullopt,
+     };
+diff --git a/host/vulkan/color_buffer_vk.cpp b/host/vulkan/color_buffer_vk.cpp
+--- a/host/vulkan/color_buffer_vk.cpp
++++ b/host/vulkan/color_buffer_vk.cpp
+@@ -94,14 +94,11 @@
+     if (info) {
+         return BlobDescriptorInfo{
+             .descriptorInfo =
+-                {
+ #if defined(__ANDROID__)
+-                    .handle = info->handleInfo.handle,
++                BlobDescriptorType::retain(info->handleInfo),
+ #else
+-                    .descriptor = info->handleInfo.toManagedDescriptor(),
++                {(info->handleInfo).toManagedDescriptor(), (info->handleInfo).streamHandleType},
+ #endif
+-                    .streamHandleType = info->handleInfo.streamHandleType,
+-                },
+             .caching = 0,
+             .vulkanInfoOpt = std::nullopt,
+         };
+diff --git a/host/vulkan/vk_decoder_global_state.cpp b/host/vulkan/vk_decoder_global_state.cpp
+--- a/host/vulkan/vk_decoder_global_state.cpp
++++ b/host/vulkan/vk_decoder_global_state.cpp
+@@ -12,6 +12,9 @@
+ // See the License for the specific language governing permissions and
+ // limitations under the License.
+ #include "vk_decoder_global_state.h"
++#ifdef __unix__
++#include <fcntl.h>
++#endif
+
+ #include <algorithm>
+ #include <climits>
+@@ -279,6 +282,8 @@
+         mCommandPoolInfo.clear();
+         mQueueInfo.clear();
+         mBufferInfo.clear();
++        for (auto& entry : mMemoryInfo)
++            if (entry.second.staging) entry.second.staging->retire();
+         mMemoryInfo.clear();
+         mShaderModuleInfo.clear();
+         mSamplerYcbcrConversionInfo.clear();
+@@ -288,6 +293,7 @@
+         mRenderPassInfo.clear();
+         mFramebufferInfo.clear();
+         mSemaphoreInfo.clear();
++        for (auto& entry : mFenceInfo) entry.second.generation->retire();
+         mFenceInfo.clear();
+ #ifdef _WIN32
+         mSemaphoreId = 1;
+@@ -1052,6 +1058,7 @@
+                 const auto& device = it->second.device;
+                 const auto& deviceInfo = gfxstream::base::find(mDeviceInfo, device);
+                 VulkanDispatch* dvk = dispatch_VkDevice(deviceInfo->boxed);
++                it->second.resetGeneration();
+                 dvk->vkResetFences(device, 1, &unboxedFence);
+             }
+ #ifdef CONFIG_AEMU
+@@ -1916,6 +1923,14 @@
+             physicalDeviceMemoryHelper->getGuestMemoryProperties();
+     }
+
++    bool useAndroidStaging() const {
++        const auto& features = m_vkEmulation->getFeatures();
++        return features.ExternalBlob.enabled() && !features.SystemBlob.enabled() &&
++               !features.VulkanAllocateHostVisibleAsUdmabuf.enabled() &&
++               m_vkEmulation->getExternalMemoryMode() == ExternalMemory::Mode::AndroidAHB &&
++               needsStaging();
++    }
++
+     VkResult on_vkEnumerateDeviceExtensionProperties(gfxstream::base::BumpPool* pool,
+                                                      VkSnapshotApiCallHandle,
+                                                      VkPhysicalDevice boxed_physicalDevice,
+@@ -1925,8 +1940,7 @@
+         auto physicalDevice = unbox_VkPhysicalDevice(boxed_physicalDevice);
+         auto vk = dispatch_VkPhysicalDevice(boxed_physicalDevice);
+
+-        const bool ahb = needsStaging() &&
+-            m_vkEmulation->getExternalMemoryMode() == ExternalMemory::Mode::AndroidAHB;
++        const bool ahb = useAndroidStaging();
+         bool shouldPassthrough = !m_vkEmulation->isYcbcrEmulationEnabled() && !ahb;
+ #if defined(__APPLE__)
+         shouldPassthrough = shouldPassthrough && !(m_vkEmulation->getExternalMemoryMode() ==
+@@ -2696,9 +2710,10 @@
+             auto fence = fenceInfoIt->first;
+             auto& fenceInfo = fenceInfoIt->second;
+             if (fenceInfo.device == device) {
++                const auto boxed = fenceInfo.boxed;
+                 destroyFenceWithExclusiveInfo(device, deviceDispatch, deviceInfo, fence, fenceInfo,
+                                               nullptr, /*allowExternalFenceRecycling=*/false);
+-                delete_VkFence(fenceInfo.boxed);
++                if (boxed) delete_VkFence(boxed);
+                 fenceInfoIt = fenceInfos.erase(fenceInfoIt);
+             } else {
+                 ++fenceInfoIt;
+@@ -3498,6 +3513,7 @@
+             }
+         }
+
++        if (!vk->vkGetSemaphoreFdKHR) return VK_ERROR_EXTENSION_NOT_PRESENT;
+         return vk->vkGetSemaphoreFdKHR(device, &getFd, outHandle);
+ #else
+         return VK_ERROR_OUT_OF_HOST_MEMORY;
+@@ -3570,7 +3586,8 @@
+                 }
+             }
+
+-            vk_append_struct(&structChainIter, &localExportSemaphoreCi);
++            if (localExportSemaphoreCi.handleTypes)
++                vk_append_struct(&structChainIter, &localExportSemaphoreCi);
+         }
+
+         VkResult res = vk->vkCreateSemaphore(device, &localCreateInfo, pAllocator, pSemaphore);
+@@ -3650,22 +3667,31 @@
+             fenceInfo.boxed = *pFence;
+             fenceInfo.external = exportSyncFd;
+
+-            if (localCreateInfo.flags & VK_FENCE_CREATE_SIGNALED_BIT) {
+-                fenceInfo.state = FenceInfo::State::kWaitable;
+-            } else {
+-                fenceInfo.state = FenceInfo::State::kNotWaitable;
+-            }
++            if (fenceReused) fenceInfo.resetGeneration();
++            if (localCreateInfo.flags & VK_FENCE_CREATE_SIGNALED_BIT)
++                fenceInfo.generation->submit();
+         }
+
+         return VK_SUCCESS;
+     }
+
+-    void syncStagedLocked(VkDevice device, bool upload) REQUIRES(mMutex) {
+-        for (auto& [handle, mem] : mMemoryInfo) {
+-            if (mem.device != device || !mem.stagedBytes) continue;
+-            auto* prev = mem.stagedBytes.get();
+-            auto* host = static_cast<uint8_t*>(mem.ptr);
+-            auto* guest = static_cast<uint8_t*>(mem.sharedMemory->get());
++    void syncStaged(VkDevice device, bool upload) {
++        if (!useAndroidStaging()) return;
++        std::vector<std::shared_ptr<StagedMapping>> mappings;
++        {
++            std::lock_guard<std::mutex> lock(mMutex);
++            for (auto& [handle, mem] : mMemoryInfo)
++                if (mem.device == device && mem.staging) mappings.push_back(mem.staging);
++        }
++        // Do not serialize unrelated queues behind allocation-sized copies.
++        // Free takes the same mapping lock before unmapping host or guest.
++        for (auto& mapping : mappings) {
++            auto& mem = *mapping;
++            std::lock_guard<std::mutex> lock(mem.lock);
++            if (!mem.host) continue;
++            auto* prev = mem.previous.get();
++            auto* host = mem.host;
++            auto* guest = mem.guest;
+             auto* src = upload ? guest : host;
+             auto* dst = upload ? host : guest;
+             // Preserve independent writes to disjoint suballocations.
+@@ -3686,10 +3712,7 @@
+     }
+
+     VkResult completeStaging(VkDevice device, VkResult result) {
+-        if (result == VK_SUCCESS && needsStaging()) {
+-            std::lock_guard<std::mutex> lock(mMutex);
+-            syncStagedLocked(device, false);
+-        }
++        if (result == VK_SUCCESS) syncStaged(device, false);
+         return result;
+     }
+
+@@ -3700,10 +3723,8 @@
+         {
+             std::lock_guard<std::mutex> lock(mMutex);
+             auto* fenceInfo = gfxstream::base::find(mFenceInfo, fence);
+-            if (!fenceInfo) {
+-                GFXSTREAM_ERROR("%s: Invalid fence %p", fence);
+-                return VK_SUCCESS;
+-            }
++            if (!fenceInfo || !fenceInfo->boxed || fenceInfo->device != device)
++                return VK_ERROR_DEVICE_LOST;
+         }
+
+         return completeStaging(device, vk->vkGetFenceStatus(device, fence));
+@@ -3715,8 +3736,17 @@
+         auto device = unbox_VkDevice(boxed_device);
+         auto vk = dispatch_VkDevice(boxed_device);
+
+-        // TODO(b/397501277): wait state checks cause test failures on old API levels
+-        return waitForFences(device, vk, fenceCount, pFences, waitAll, timeout, false);
++        if (!fenceCount) return VK_SUCCESS;
++        {
++            std::lock_guard<std::mutex> lock(mMutex);
++            for (uint32_t i = 0; i < fenceCount; ++i) {
++                auto* info = gfxstream::base::find(mFenceInfo, pFences[i]);
++                if (!info || !info->boxed || info->device != device || info->vk != vk)
++                    return VK_ERROR_DEVICE_LOST;
++            }
++        }
++        // Ordinary Vulkan waits preserve the driver's wait-any / wait-all semantics.
++        return completeStaging(device, vk->vkWaitForFences(device, fenceCount, pFences, waitAll, timeout));
+     }
+
+     VkResult on_vkResetFences(gfxstream::base::BumpPool* pool, VkSnapshotApiCallHandle,
+@@ -3753,9 +3783,8 @@
+                 if (fenceInfo.external) {
+                     externalFences.push_back(fence);
+                 } else {
+-                    // Reset all fences' states to kNotWaitable.
+                     cleanedFences.push_back(fence);
+-                    fenceInfo.state = FenceInfo::State::kNotWaitable;
++                    fenceInfo.resetGeneration();
+                 }
+             }
+         }
+@@ -3813,6 +3842,7 @@
+             if (replacement == VK_NULL_HANDLE) {
+                 VK_CHECK(vk->vkCreateFence(device, &createInfo, 0, &replacement));
+             }
++            mFenceInfo.at(fence).generation->retire();
+             deviceInfo->externalFencePool->add(fence);
+
+             {
+@@ -3824,7 +3854,7 @@
+                 fenceInfo.vk = vk;
+                 fenceInfo.boxed = boxed_fence;
+                 fenceInfo.external = true;
+-                fenceInfo.state = FenceInfo::State::kNotWaitable;
++                fenceInfo.resetGeneration();
+
+                 mFenceInfo[fence].boxed = VK_NULL_HANDLE;
+             }
+@@ -3876,9 +3906,17 @@
+             }
+         }
+
++        if (!vk->vkImportSemaphoreFdKHR) return VK_ERROR_EXTENSION_NOT_PRESENT;
+         VkImportSemaphoreFdInfoKHR importInfo = *pImportSemaphoreFdInfo;
+-        importInfo.fd = dup(pImportSemaphoreFdInfo->fd);
+-        return vk->vkImportSemaphoreFdKHR(device, &importInfo);
++        // A signalled SYNC_FD can be represented by -1. Never pass a failed
++        // duplicate to Vulkan as if the original had already signalled.
++        if (importInfo.fd == -1 && importInfo.handleType == VK_EXTERNAL_SEMAPHORE_HANDLE_TYPE_SYNC_FD_BIT)
++            return vk->vkImportSemaphoreFdKHR(device, &importInfo);
++        importInfo.fd = fcntl(importInfo.fd, F_DUPFD_CLOEXEC, 0);
++        if (importInfo.fd < 0) return VK_ERROR_INVALID_EXTERNAL_HANDLE;
++        const auto result = vk->vkImportSemaphoreFdKHR(device, &importInfo);
++        if (result != VK_SUCCESS) close(importInfo.fd);
++        return result;
+ #endif
+     }
+
+@@ -3889,20 +3927,20 @@
+         auto vk = dispatch_VkDevice(boxed_device);
+         VK_EXT_SYNC_HANDLE handle;
+
+-        VkResult result = exportSemaphore(vk, device, pGetFdInfo->semaphore, &handle);
++        VkResult result = exportSemaphore(vk, device, pGetFdInfo->semaphore, &handle,
++                                          pGetFdInfo->handleType);
+         if (result != VK_SUCCESS) {
+             return result;
+         }
+
++#ifdef _WIN32
+         std::lock_guard<std::mutex> lock(mMutex);
+         mSemaphoreInfo[pGetFdInfo->semaphore].externalHandle = handle;
+-#ifdef _WIN32
+         int nextId = genSemaphoreId();
+         mExternalSemaphoresById[nextId] = pGetFdInfo->semaphore;
+         *pFd = nextId;
+ #else
+-        // No next id; its already an fd
+-        mSemaphoreInfo[pGetFdInfo->semaphore].externalHandle = handle;
++        *pFd = handle;  // Ownership transfers to the caller exactly once.
+ #endif
+         return result;
+     }
+@@ -3955,8 +3993,9 @@
+         }
+
+         ManagedDescriptor descriptor(handle);
+-        ExternalObjectManager::get()->addSyncDescriptorInfo(
+-            virtioGpuContextId, syncId, std::move(descriptor), /*streamHandleType*/ 0);
++        if (!ExternalObjectManager::get()->addSyncDescriptorInfo(
++                virtioGpuContextId, syncId, std::move(descriptor), /*streamHandleType*/ 0))
++            return VK_ERROR_INVALID_EXTERNAL_HANDLE;
+         return VK_SUCCESS;
+     }
+
+@@ -4128,13 +4167,17 @@
+                             }
+                         }
+
+-                        // Remove 'call_iter' from the pending list
++                        const auto submittedFence = pendingSubmitCall->mFence;
++                        if (res == VK_SUCCESS) {
++                            if (auto* info = gfxstream::base::find(mFenceInfo, submittedFence))
++                                info->generation->submit();
++                        }
+                         call_iter = pendingCalls.erase(call_iter);
+
+                         if (res != VK_SUCCESS) {
+                             GFXSTREAM_VERBOSE(
+                                 "%s failed to execute pending submissions, fence: %p.", __func__,
+-                                pendingSubmitCall->mFence);
++                                submittedFence);
+                             return res;
+                         }
+                     }
+@@ -4183,12 +4226,14 @@
+                                                      FenceInfo& fenceInfo,
+                                                      const VkAllocationCallbacks* pAllocator,
+                                                      bool allowExternalFenceRecycling) {
++        fenceInfo.generation->retire();
++        const bool alreadyPooled = !fenceInfo.boxed;
+         fenceInfo.boxed = VK_NULL_HANDLE;
+
+         // External fences are just slated for recycling. This addresses known
+         // behavior where the guest might destroy the fence prematurely. b/228221208
+-        if (fenceInfo.external) {
+-            if (allowExternalFenceRecycling) {
++        if (fenceInfo.external && (allowExternalFenceRecycling || alreadyPooled)) {
++            if (!alreadyPooled) {
+                 deviceInfo.externalFencePool->add(fence);
+             }
+             return DestroyFenceStatus::kRecycled;
+@@ -6337,7 +6382,7 @@
+                 }
+
+                 sharedMemory = std::make_optional<SharedMemory>(std::move(memory));
+-            } else if (needsStaging() && m_vkEmulation->getFeatures().ExternalBlob.enabled()) {
++            } else if (useAndroidStaging()) {
+                 // The guest maps shared memory, while this process maps the actual Vulkan buffer.
+                 SharedMemory staging("vk-stage-" + std::to_string(sUniqueShmemId++),
+                     ALIGN(localAllocInfo.allocationSize, (VkDeviceSize)getpagesize()));
+@@ -6520,6 +6565,7 @@
+             }
+         }
+
++        if (memoryInfo.staging) memoryInfo.staging->retire();
+         if (memoryInfo.needUnmap && memoryInfo.ptr) {
+             deviceDispatch->vkUnmapMemory(device, memory);
+         }
+@@ -6739,6 +6785,7 @@
+             auto fenceInfo = gfxstream::base::find(mFenceInfo, fence);
+             if (fenceInfo != nullptr) {
+                 fenceInfo->latestUse = aniCompletedWaitable;
++                fenceInfo->generation->submit();
+             }
+         }
+
+@@ -6898,20 +6945,26 @@
+         hostBlobId = (info->blobId && !hostBlobId) ? info->blobId : hostBlobId;
+
+ #ifdef __ANDROID__
+-        if (needsStaging() && info->sharedMemory && !m_vkEmulation->getFeatures().SystemBlob.enabled()) {
++        if (useAndroidStaging() && info->sharedMemory) {
+             if (!info->ptr) {
+                 if (vk->vkMapMemory(device, memory, 0, info->size, 0, &info->ptr) != VK_SUCCESS)
+                     return VK_ERROR_MEMORY_MAP_FAILED;
+                 info->needUnmap = true;
+             }
+-            if (!info->stagedBytes) {
+-                info->stagedBytes.reset(new (std::nothrow) uint8_t[info->size]());
+-                if (!info->stagedBytes) return VK_ERROR_OUT_OF_HOST_MEMORY;
+-            }
+-            const int fd = dup(info->sharedMemory->getFd());
++            if (!info->staging) {
++                auto staging = std::make_shared<StagedMapping>();
++                staging->previous.reset(new (std::nothrow) uint8_t[info->size]());
++                if (!staging->previous) return VK_ERROR_OUT_OF_HOST_MEMORY;
++                staging->host = static_cast<uint8_t*>(info->ptr);
++                staging->guest = static_cast<uint8_t*>(info->sharedMemory->get());
++                staging->size = info->size;
++                info->staging = std::move(staging);
++            }
++            const int fd = fcntl(info->sharedMemory->getFd(), F_DUPFD_CLOEXEC, 0);
+             if (fd < 0) return VK_ERROR_OUT_OF_HOST_MEMORY;
+-            ExternalObjectManager::get()->addBlobDescriptorInfo(virtioGpuContextId, hostBlobId, fd,
+-                STREAM_HANDLE_TYPE_MEM_SHM, info->caching, std::nullopt);
++            if (!ExternalObjectManager::get()->addBlobDescriptorInfo(virtioGpuContextId, hostBlobId,
++                    fd, STREAM_HANDLE_TYPE_MEM_SHM, info->caching, std::nullopt))
++                return VK_ERROR_INVALID_EXTERNAL_HANDLE;
+             return VK_SUCCESS;
+         }
+ #endif
+@@ -6921,9 +6974,10 @@
+             // We transfer ownership of the shared memory handle to the descriptor info.
+             // The memory itself is destroyed only when all processes unmap / release their
+             // handles.
+-            ExternalObjectManager::get()->addBlobDescriptorInfo(
+-                virtioGpuContextId, hostBlobId, info->sharedMemory->releaseHandle(),
+-                STREAM_HANDLE_TYPE_MEM_SHM, info->caching, std::nullopt);
++            if (!ExternalObjectManager::get()->addBlobDescriptorInfo(
++                    virtioGpuContextId, hostBlobId, info->sharedMemory->releaseHandle(),
++                    STREAM_HANDLE_TYPE_MEM_SHM, info->caching, std::nullopt))
++                return VK_ERROR_INVALID_EXTERNAL_HANDLE;
+         } else if (m_vkEmulation->getFeatures().ExternalBlob.enabled()) {
+ #ifdef __APPLE__
+             if (m_vkEmulation->getExternalMemoryMode() == ExternalMemory::Mode::Metal) {
+@@ -6959,14 +7013,14 @@
+             }
+             auto& exportedMemory = *exportedMemoryOpt;
+ #ifdef __ANDROID__
+-            auto& descriptor = exportedMemory.handle;
++            auto descriptor = exportedMemory.release();
+ #else
+             auto& descriptor = exportedMemory.descriptor;
+ #endif
+-            ExternalObjectManager::get()->addBlobDescriptorInfo(
+-                virtioGpuContextId, hostBlobId, std::move(descriptor),
+-                exportedMemory.streamHandleType, info->caching,
+-                std::optional<VulkanInfo>(vulkanInfo));
++            if (!ExternalObjectManager::get()->addBlobDescriptorInfo(
++                    virtioGpuContextId, hostBlobId, std::move(descriptor),
++                    exportedMemory.streamHandleType, info->caching, vulkanInfo))
++                return VK_ERROR_INVALID_EXTERNAL_HANDLE;
+         } else if (!info->needUnmap) {
+             VkResult mapResult = vk->vkMapMemory(device, memory, 0, info->size, 0, &info->ptr);
+             if (mapResult != VK_SUCCESS) {
+@@ -7496,7 +7550,6 @@
+             queueMutex = queueInfo->queueMutex.get();
+             pendingOps = queueInfo->pendingOps.get();
+             sharedQueue = queueInfo->usingSharedPhysicalQueue;
+-            if (needsStaging()) syncStagedLocked(device, true);
+
+             auto* deviceInfo = gfxstream::base::find(mDeviceInfo, device);
+             if (!deviceInfo) {
+@@ -7525,6 +7578,7 @@
+             }
+         }
+
++        syncStaged(device, true);
+         for (HandleType cb : acquiredColorBuffers) {
+             m_vkEmulation->getCallbacks().invalidateColorBuffer(cb);
+         }
+@@ -7663,16 +7717,9 @@
+                 }
+             }
+
+-            // After vkQueueSubmit is called, we can signal the conditional variable
+-            // in FenceInfo, so that other threads (e.g. SyncThread) can call
+-            // waitForFence() on this fence.
+             auto* fenceInfo = gfxstream::base::find(mFenceInfo, fence);
+             if (fenceInfo) {
+-                {
+-                    std::unique_lock<std::mutex> fenceLock(fenceInfo->mutex);
+-                    fenceInfo->state = FenceInfo::State::kWaitable;
+-                }
+-                fenceInfo->cv.notify_all();
++                if (canDispatch) fenceInfo->generation->submit();
+                 // Also update the latestUse waitable for this fence, to ensure
+                 // it is not asynchronously destroyed before all the waitables
+                 // referencing it
+@@ -7762,12 +7809,14 @@
+
+         if (!queue) return VK_SUCCESS;
+
+-        std::mutex* queueMutex;
++        VkDevice device;
++        std::shared_ptr<std::mutex> queueMutex;
+         {
+             std::lock_guard<std::mutex> lock(mMutex);
+             auto* queueInfo = gfxstream::base::find(mQueueInfo, queue);
+             if (!queueInfo) return VK_SUCCESS;
+-            queueMutex = queueInfo->queueMutex.get();
++            queueMutex = queueInfo->queueMutex;
++            device = queueInfo->device;
+         }
+
+         // TODO(b/379862480): register and track gpu workload to wait only for the
+@@ -7775,8 +7824,12 @@
+         // other fences/work. It should not hold the queue lock/ql while waiting to allow
+         // submissions and other operations on the virtualized queue
+
+-        std::lock_guard<std::mutex> queueLock(*queueMutex);
+-        return vk->vkQueueWaitIdle(queue);
++        VkResult result;
++        {
++            std::lock_guard<std::mutex> queueLock(*queueMutex);
++            result = vk->vkQueueWaitIdle(queue);
++        }
++        return completeStaging(device, result);
+     }
+
+     VkResult on_vkResetCommandBuffer(gfxstream::base::BumpPool* pool, VkSnapshotApiCallHandle,
+@@ -9185,95 +9238,50 @@
+         GFXSTREAM_FATAL("Encountered device lost.");
+     }
+
+-    VkResult waitForFences(VkDevice unboxed_device, VulkanDispatch* vk, uint32_t fenceCount,
+-                           const VkFence* pFences, VkBool32 waitAll, uint64_t timeout, bool checkWaitState) {
+-        if (!fenceCount) {
+-            return VK_SUCCESS;
+-        }
+-
+-        const auto startTime = std::chrono::system_clock::now();
+-        for (uint32_t i = 0; i < fenceCount; i++) {
+-            VkFence fence = pFences[i];
+-            {
+-                std::mutex* fenceMutex = nullptr;
+-                std::condition_variable* cv = nullptr;
+-                {
+-                    std::lock_guard<std::mutex> lock(mMutex);
+-                    auto* fenceInfo = gfxstream::base::find(mFenceInfo, fence);
+-                    if (!fenceInfo) {
+-                        GFXSTREAM_ERROR("%s: Invalid fence information! (%p)", __func__, fence);
+-                        return VK_ERROR_OUT_OF_DEVICE_MEMORY;
++    std::function<VkResult(uint64_t)> prepareFenceWait(VkFence boxed) {
++        std::lock_guard<std::mutex> lock(mMutex);
++        const auto fence = try_unbox_VkFence(boxed);
++        auto* info = gfxstream::base::find(mFenceInfo, fence);
++        if (!info || !boxed || info->boxed != boxed) {
++            // The virtio sync opcode also carries binary semaphores. A
++            // newly-created semaphore with no submitted work has no GPU
++            // payload for this marker. Never wait for a future use: that
++            // submission can depend on completion of this very ring task.
++            auto* sem = gfxstream::base::find(mSemaphoreInfo, reinterpret_cast<VkSemaphore>(fence));
++            if (!sem || !boxed || sem->isTimelineSemaphore ||
++                sem->boxed != reinterpret_cast<VkSemaphore>(boxed))
++                return [](uint64_t) { return VK_ERROR_DEVICE_LOST; };
++            if (!sem->latestUse) return [](uint64_t) { return VK_SUCCESS; };
++            auto* owner = gfxstream::base::find(mDeviceInfo, sem->device);
++            if (!owner) return [](uint64_t) { return VK_ERROR_DEVICE_LOST; };
++            return [this, use = *sem->latestUse, device = sem->device,
++                    tracker = owner->deviceOpTracker](uint64_t timeout) {
++                using namespace std::chrono;
++                const auto start = steady_clock::now();
++                while (!IsDone(use)) {
++                    {
++                        std::lock_guard<std::mutex> guard(mMutex);
++                        auto* current = gfxstream::base::find(mDeviceInfo, device);
++                        if (!current || !tracker || tracker != current->deviceOpTracker)
++                            return VK_ERROR_DEVICE_LOST;
++                        tracker->PollAndProcessGarbage();
+                     }
+-
+-                    if (unboxed_device != fenceInfo->device || vk != fenceInfo->vk) {
+-                        GFXSTREAM_ERROR("%s: Invalid fence device! (%p, %p, %p)", __func__, fence,
+-                                        unboxed_device, fenceInfo->device);
+-                        return VK_ERROR_OUT_OF_HOST_MEMORY;
+-                    }
+-
+-                    fenceMutex = &fenceInfo->mutex;
+-                    cv = &fenceInfo->cv;
++                    if (IsDone(use)) break;
++                    const uint64_t elapsed = duration_cast<nanoseconds>(steady_clock::now() - start).count();
++                    if (elapsed >= timeout) return VK_TIMEOUT;
++                    use.wait_for(nanoseconds(std::min<uint64_t>(timeout - elapsed, 500000)));
+                 }
+-
+-                // Vulkan specs require fences of vkQueueSubmit to be *externally
+-                // synchronized*, i.e. we cannot submit a queue while waiting for the
+-                // fence in another thread. For threads that call this function, they
+-                // have to wait until a vkQueueSubmit() using this fence is called
+-                // before calling vkWaitForFences(). So we use a conditional variable
+-                // and mutex for thread synchronization.
+-                //
+-                // See:
+-                // https://www.khronos.org/registry/vulkan/specs/1.2/html/vkspec.html#fundamentals-threadingbehavior
+-                // https://github.com/KhronosGroup/Vulkan-LoaderAndValidationLayers/issues/519
+-
+-                // Current implementation does not respect waitAll here.
+-                if (checkWaitState) {
+-                    std::unique_lock<std::mutex> lock(*fenceMutex);
+-                    cv->wait(lock, [this, fence] {
+-                        std::lock_guard<std::mutex> lock(mMutex);
+-                        auto* fenceInfo = gfxstream::base::find(mFenceInfo, fence);
+-                        if (!fenceInfo) {
+-                            GFXSTREAM_FATAL("Fence was destroyed while waiting.");
+-                        }
+-
+-                        // Block vkWaitForFences calls until the fence is waitable
+-                        // Should also allow 'kWaiting' stage as the user can call
+-                        // vkWaitForFences multiple times on the same fence.
+-                        if (fenceInfo->state == FenceInfo::State::kNotWaitable) {
+-                            return false;
+-                        }
+-                        fenceInfo->state = FenceInfo::State::kWaiting;
+-                        return true;
+-                    });
+-                }
+-            }
+-        }
+-
+-        const auto endTime = std::chrono::system_clock::now();
+-        const uint64_t timePassed = std::chrono::nanoseconds(endTime - startTime).count();
+-        const uint64_t timeoutLeft = (timeout > timePassed) ? timeout - timePassed : 0;
+-        return completeStaging(unboxed_device, vk->vkWaitForFences(unboxed_device, fenceCount, pFences, waitAll, timeoutLeft));
+-    }
+-
+-    VkResult waitForFence(VkFence fence, uint64_t timeout) {
+-        VkDevice device;
+-        VulkanDispatch* vk;
+-        {
+-            std::lock_guard<std::mutex> lock(mMutex);
+-            auto* fenceInfo = gfxstream::base::find(mFenceInfo, fence);
+-            if (!fenceInfo) {
+-                // No fence, could be a semaphore.
+-                // TODO: Async wait for semaphores
+-                return VK_SUCCESS;
+-            }
+-
+-            device = fenceInfo->device;
+-            vk = fenceInfo->vk;
+-        }
+-
+-        return waitForFences(device, vk, 1, &fence, true, timeout, true);
+-    }
+-
++                return completeStaging(device, VK_SUCCESS);
++            };
++        }
++        return [this, generation = info->generation, fence, vk = info->vk,
++                device = info->device](uint64_t timeout) {
++            const auto result = generation->wait(timeout, [&](uint64_t ns) {
++                return vk->vkWaitForFences(device, 1, &fence, VK_TRUE, ns);
++            });
++            return completeStaging(device, result);
++        };
++    }
+
+     AsyncResult registerQsriCallback(VkImage boxed_image, VkQsriTimeline::Callback callback) {
+         std::lock_guard<std::mutex> lock(mMutex);
+@@ -12077,9 +12085,8 @@
+
+ void VkDecoderGlobalState::on_DeviceLost() { mImpl->on_DeviceLost(); }
+
+-VkResult VkDecoderGlobalState::waitForFence(VkFence boxed_fence, uint64_t timeout) {
+-    VkFence fence = unbox_VkFence(boxed_fence);
+-    return mImpl->waitForFence(fence, timeout);
++std::function<VkResult(uint64_t)> VkDecoderGlobalState::prepareFenceWait(VkFence boxed) {
++    return mImpl->prepareFenceWait(boxed);
+ }
+
+ AsyncResult VkDecoderGlobalState::registerQsriCallback(VkImage image,
+diff --git a/host/vulkan/vk_decoder_global_state.h b/host/vulkan/vk_decoder_global_state.h
+--- a/host/vulkan/vk_decoder_global_state.h
++++ b/host/vulkan/vk_decoder_global_state.h
+@@ -913,7 +913,7 @@
+     void on_DeviceLost();
+
+     // Fence waits
+-    VkResult waitForFence(VkFence boxed_fence, uint64_t timeout);
++    std::function<VkResult(uint64_t)> prepareFenceWait(VkFence boxed_fence);
+
+     // Wait for present (vkQueueSignalReleaseImageANDROID). This explicitly
+     // requires the image to be presented again versus how many times it's been
+diff --git a/host/vulkan/vk_decoder_internal_structs.h b/host/vulkan/vk_decoder_internal_structs.h
+--- a/host/vulkan/vk_decoder_internal_structs.h
++++ b/host/vulkan/vk_decoder_internal_structs.h
+@@ -22,7 +22,9 @@
+
+ #include <stdlib.h>
+
++#include <chrono>
+ #include <condition_variable>
++#include <memory>
+ #include <mutex>
+ #include <optional>
+ #include <set>
+@@ -152,6 +154,18 @@
+ // We always map the whole size on host.
+ // This makes it much easier to implement
+ // the memory map API.
++struct StagedMapping {
++    std::mutex lock;
++    uint8_t* host = nullptr;
++    uint8_t* guest = nullptr;
++    size_t size = 0;
++    std::unique_ptr<uint8_t[]> previous;
++    void retire() {
++        std::lock_guard<std::mutex> guard(lock);
++        host = guest = nullptr;
++    }
++};
++
+ struct MemoryInfo {
+     // This indicates whether the VkDecoderGlobalState needs to clean up
+     // and unmap the mapped memory; only the owner of the mapped memory
+@@ -176,7 +190,7 @@
+
+     std::shared_ptr<PrivateMemory> privateMemory;
+     // Previous synchronized contents of a staged host-visible allocation.
+-    std::unique_ptr<uint8_t[]> stagedBytes;
++    std::shared_ptr<StagedMapping> staging;
+     // virtio-gpu blobs
+     uint64_t blobId = 0;
+
+@@ -388,19 +402,57 @@
+     std::shared_ptr<bool> alive{new bool(true)};
+ };
+
++// Async workers retain one submission generation, never a map entry.
++// Lock order is decoder -> generation. No driver wait owns the decoder lock.
++class FenceGeneration {
++    using Clock = std::chrono::steady_clock;
++    std::mutex lock;
++    std::condition_variable changed;
++    bool submitted = false;
++    bool retired = false;
++
++public:
++    void submit() {
++        std::lock_guard<std::mutex> guard(lock);
++        submitted = true;
++        changed.notify_all();
++    }
++    void retire() {
++        std::lock_guard<std::mutex> guard(lock);
++        retired = true;
++        changed.notify_all();
++    }
++    template<class Wait>
++    VkResult wait(uint64_t timeout, Wait driverWait) {
++        using namespace std::chrono;
++        const auto start = Clock::now();
++        const auto maxNs = duration_cast<nanoseconds>(Clock::time_point::max() - start).count();
++        const auto deadline = start + nanoseconds(std::min<uint64_t>(timeout, maxNs));
++        std::unique_lock<std::mutex> guard(lock);
++        if (!changed.wait_until(guard, deadline, [&] { return submitted || retired; }))
++            return VK_TIMEOUT;
++        while (!retired) {
++            // Pin this native fence only for a bounded driver call. Reset and
++            // teardown can retire it between slices, even on a wedged queue.
++            const auto ns = duration_cast<nanoseconds>(deadline - Clock::now()).count();
++            const uint64_t slice = ns <= 0 ? 0 : std::min<uint64_t>(ns, 2000000);
++            const auto result = driverWait(slice);
++            if (result != VK_TIMEOUT || Clock::now() >= deadline) return result;
++            changed.wait_for(guard, microseconds(50), [&] { return retired; });
++        }
++        return VK_ERROR_DEVICE_LOST;
++    }
++};
++
+ struct FenceInfo {
+     VkDevice device = VK_NULL_HANDLE;
+     VkFence boxed = VK_NULL_HANDLE;
+     VulkanDispatch* vk = nullptr;
+
+-    std::mutex mutex;
+-    std::condition_variable cv;
+-
+-    enum class State {
+-        kNotWaitable,   // Newly created or reset
+-        kWaitable,      // A submission is made, or created as signaled
+-        kWaiting,       // Fence waitable status is acknowledged
+-    };
+-    State state = State::kNotWaitable;
++    std::shared_ptr<FenceGeneration> generation = std::make_shared<FenceGeneration>();
++    void resetGeneration() {
++        generation->retire();
++        generation = std::make_shared<FenceGeneration>();
++    }
+
+     bool external = false;
