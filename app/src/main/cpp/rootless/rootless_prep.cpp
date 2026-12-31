@@ -9,6 +9,7 @@
 #include <cstring>
 #include <dirent.h>
 #include <fcntl.h>
+#include <sstream>
 #include <sys/stat.h>
 #include <sys/utsname.h>
 #include <unistd.h>
@@ -83,6 +84,52 @@ std::string with_service_option(const std::string& rc, const std::string& servic
     return rc.substr(0, end + 1) + "    " + option + "\n" + rc.substr(end + 1);
 }
 
+// Android init only passes one value per environment variable. Keep the
+// guest's existing OpenDroid bridge and the kernel reader in a single entry.
+// Never change another service or a ROM-specific preload.
+bool prepare_kernel_reader(const Layout& l, const PrepOptions& o, std::string* error) {
+    const auto rc = l.rootfs + "/system/etc/init/hw/init.zygote64.rc";
+    const auto text = read_file(rc);
+    if (!text) return true;
+
+    const std::string lib = "/system/lib64/libvine_kernel_info.so";
+    const std::string bridge = "/system/lib64/libzygote_bridge.so";
+    const std::string prefix = "setenv LD_PRELOAD ";
+    const bool available = !kernel_info_dir(l).empty();
+    bool primary = false, has_bridge = false;
+    std::string updated;
+    for (size_t at = 0; at < text->size();) {
+        const auto newline = text->find('\n', at);
+        const auto end = newline == std::string::npos ? text->size() : newline + 1;
+        const auto raw = text->substr(at, end - at);
+        at = end;
+        std::istringstream words(raw);
+        std::string verb, name, value, extra;
+        words >> verb >> name;
+        if (verb == "service" || verb == "on" || verb == "import")
+            primary = verb == "service" && name == "zygote";
+        if (!primary || verb != "setenv" || name != "LD_PRELOAD") {
+            updated += raw;
+            continue;
+        }
+        // A backup from an earlier boot can contain the standalone reader.
+        // Collapse that entry and the managed bridge, even after a toggle.
+        if (!(words >> value) || (words >> extra)) return true;
+        if (value == bridge || value == bridge + ":" + lib) has_bridge = true;
+        else if (value != lib) return true;
+    }
+
+    std::string value = has_bridge ? bridge : "";
+    if (available) value += (value.empty() ? "" : ":") + lib;
+    if (!value.empty()) {
+        auto configured = with_service_option(updated, "zygote", prefix + value);
+        if (configured == updated) return true;
+        updated = std::move(configured);
+    }
+    if (available && !copy_mode(o.lib_dir + "/libvine_kernel_info.so", l.rootfs + lib, 0644, error)) return false;
+    return updated == *text || write_mode(rc, updated, 0644, error);
+}
+
 // Waydroid's .sim service has no physical HCI controller. Let SystemConfig
 // suppress the unsupported framework features without stopping the HAL.
 bool prepare_waydroid_services(const Layout& l, const PrepOptions& o, std::string* error) {
@@ -98,21 +145,7 @@ bool prepare_waydroid_services(const Layout& l, const PrepOptions& o, std::strin
         return fail_errno(error, "remove " + features);
     }
 
-    // libselinux may not discover a selinuxfs mount in this namespace.
-    // Never overwrite an image's own preload or keep ours after an OTA.
-    const auto rc = R + "/system/etc/init/hw/init.zygote64.rc";
-    auto text = read_file(rc);
-    if (!text) return true;
-    const std::string lib = "/system/lib64/libvine_kernel_info.so";
-    const std::string option = "setenv LD_PRELOAD " + lib;
-    const std::string line = "    " + option + "\n";
-    const auto at = text->find(line);
-    if (kernel_info_dir(l).empty()) {
-        return at == text->npos || write_mode(rc, text->erase(at, line.size()), 0644, error);
-    }
-    if (at == text->npos && text->find("setenv LD_PRELOAD") != text->npos) return true;
-    if (!copy_mode(o.lib_dir + "/libvine_kernel_info.so", R + lib, 0644, error)) return false;
-    return at != text->npos || write_mode(rc, with_service_option(*text, "zygote", option), 0644, error);
+    return prepare_kernel_reader(l, o, error);
 }
 
 // The rc that adapts init's services to an app sandbox

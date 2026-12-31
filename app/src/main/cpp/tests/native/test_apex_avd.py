@@ -4,6 +4,7 @@ import argparse
 import os
 from pathlib import Path
 import re
+import shlex
 import subprocess
 import tempfile
 from xml.etree import ElementTree as ET
@@ -78,9 +79,30 @@ def main():
                 if shell(f"grep -c '/system/bin/vine_apexd' {root}/system/etc/init/apexd.rc") != "3":
                     raise RuntimeError(f"{phase}: wrong apexd services")
                 shell(f"cmp {instance}/libvine_apexd_shim.so {root}/system/bin/vine_apexd")
-            shell(f"echo old-build >>{info}/kernel && {instance}/runner {instance}")
-            if "libvine_kernel_info.so" in shell(f"cat {zygote}"):
-                raise RuntimeError("used kernel information from a different build")
+            primary = "service zygote /system/bin/app_process64"
+            secondary = "service zygote_secondary /system/bin/app_process32\n    setenv LD_PRELOAD vendor.so"
+            bridge = "/system/lib64/libzygote_bridge.so"
+            reader = "/system/lib64/libvine_kernel_info.so"
+
+            def rc(values):
+                lines = [primary] + ["    setenv LD_PRELOAD " + value for value in values]
+                return "\n".join(lines + ["    class main", secondary])
+
+            def check_rc(before, after):
+                shell(f"echo {shlex.quote(rc(before))} >{zygote}")
+                for _ in range(2):
+                    shell(f"{instance}/runner {instance}")
+                    if shell(f"cat {zygote}") != rc(after):
+                        raise RuntimeError(f"unexpected kernel reader configuration for {before}")
+
+            combined = bridge + ":" + reader
+            check_rc([], [reader])
+            check_rc([bridge], [combined])
+            check_rc([bridge, reader], [combined])
+            check_rc(["vendor.so"], ["vendor.so"])
+            shell(f"echo old-build >>{info}/kernel")
+            check_rc([combined], [bridge])
+            check_rc([reader], [])
             expected = modules(shell("cat /apex/apex-info-list.xml"))
             actual = modules(shell(f"cat {root}/apex/apex-info-list.xml"))
             if not actual or actual != expected:
