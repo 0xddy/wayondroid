@@ -84,7 +84,7 @@ static int open_and_parse(const char *path, struct tawc_loader_image *img)
 	if (pread(fd, pbuf, pbytes, (off_t)img->e_phoff) != (ssize_t)pbytes) {
 		close(fd); return -1;
 	}
-	if (tawc_loader_parse_phdrs(pbuf, sizeof pbuf, 4096, img) != 0) {
+	if (tawc_loader_parse_phdrs(pbuf, sizeof pbuf, (size_t)sysconf(_SC_PAGESIZE), img) != 0) {
 		close(fd); return -1;
 	}
 	return fd;
@@ -230,6 +230,7 @@ test(placement_et_exec_16k_page)
 	test_int_eq((int)img.addr_max, 0x40c000);
 
 	struct tawc_loader_placement pl;
+	test_int_eq(tawc_loader_map(&img, -1, 0, 4096, &mock_io, &pl), -EINVAL);
 	test_int_eq(tawc_loader_map(&img, /*fd*/-1, 0, P16, &mock_io, &pl), 0);
 	test_int_eq((int)pl.base, 0x404000);
 	test_int_eq((int)pl.span, 0x8000);   /* addr_max - addr_min */
@@ -244,7 +245,7 @@ test(map_real_self_exe_dyn)
 	test_int_eq(img.e_type, TAWC_ET_DYN);
 
 	struct tawc_loader_placement pl;
-	long rc = tawc_loader_map(&img, fd, /*requested_base*/ 0, 4096,
+	long rc = tawc_loader_map(&img, fd, /*requested_base*/ 0, (size_t)sysconf(_SC_PAGESIZE),
 	                          &libc_io, &pl);
 	test_int_eq(rc, 0);
 	test_true(pl.base != 0);
@@ -301,7 +302,7 @@ test(map_real_self_exe_at_specific_base)
 	munmap(probe, img.addr_max);
 
 	struct tawc_loader_placement pl;
-	long rc = tawc_loader_map(&img, fd, want_base, 4096, &libc_io, &pl);
+	long rc = tawc_loader_map(&img, fd, want_base, (size_t)sysconf(_SC_PAGESIZE), &libc_io, &pl);
 	test_int_eq(rc, 0);
 	test_int_eq((int)pl.base, (int)want_base);
 
@@ -377,7 +378,7 @@ test(map_dyn_at_occupied_base_fails_clean)
 	test_true(blocker != MAP_FAILED);
 
 	struct tawc_loader_placement pl;
-	long rc = tawc_loader_map(&img, fd, (uintptr_t)blocker, 4096,
+	long rc = tawc_loader_map(&img, fd, (uintptr_t)blocker, (size_t)sysconf(_SC_PAGESIZE),
 	                          &libc_io, &pl);
 	test_int_eq((int)rc, -17);
 

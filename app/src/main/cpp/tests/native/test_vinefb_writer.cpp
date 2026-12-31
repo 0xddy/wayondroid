@@ -43,9 +43,12 @@ static void make_host_file(const char* path, uint32_t w, uint32_t h, uint32_t fo
 }
 
 int main() {
-    char path[] = "/tmp/vinefb_writer.XXXXXX";
-    close(mkstemp(path));
-    const uint32_t w = 64, h = 48;
+    char path[] = "./vinefb_writer.XXXXXX";
+    int tmp = mkstemp(path);
+    if (tmp < 0) return 2;
+    close(tmp);
+    // Pixels begin at byte 4096 and cross a 16 KiB page boundary.
+    const uint32_t w = 64, h = 49;
     make_host_file(path, w, h, (uint32_t)VineFbFormat::RGBA_8888, w * 4);
 
     printf("[vinefb writer]\n");

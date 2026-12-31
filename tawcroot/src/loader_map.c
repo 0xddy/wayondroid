@@ -91,7 +91,8 @@ long tawc_loader_map(const struct tawc_loader_image *img,
 		return TAWC_EINVAL;
 	if (img->n_loads == 0)
 		return TAWC_EINVAL;
-	if (page_size < 4096 || (page_size & (page_size - 1)))
+	/* A stale layout can otherwise partially replace adjacent mappings. */
+	if (page_size != img->page_size || page_size < 4096 || (page_size & (page_size - 1)))
 		return TAWC_EINVAL;
 
 	const int is_dyn = (img->e_type == TAWC_ET_DYN);

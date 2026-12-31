@@ -27,6 +27,7 @@
 #include <sys/un.h>
 #include <time.h>
 #include <unistd.h>
+#include "lmkd_memory.h"
 
 enum {
     LMK_PROCPRIO = 1,
@@ -80,7 +81,7 @@ static long private_kb(int32_t pid)
     int ok = fgets(buf, sizeof buf, f) && sscanf(buf, "%ld %ld %ld", &size, &resident, &shared) == 3;
     fclose(f);
     if (!ok) return -1;
-    return resident > shared ? (resident - shared) * page_kb : 0;
+    return lmkd_private_kb(resident, shared, page_kb);
 }
 
 /* MemAvailable and MemTotal in KB, 0 if unknown */
@@ -125,7 +126,7 @@ static int check_memory(long budget_kb, const int *subscribers, const struct pol
             procs[i] = procs[--nprocs]; /* died without a PROCREMOVE yet */
             continue;
         }
-        used += kb;
+        used = lmkd_total_kb(used, kb);
         ++i;
     }
     long avail, total;
@@ -218,10 +219,17 @@ int main(int argc, char **argv)
     long budget_kb = 0;
     const char *path = NULL;
     for (int i = 1; i < argc; ++i) {
-        if (!strcmp(argv[i], "--budget-mb") && i + 1 < argc) budget_kb = atol(argv[++i]) * 1024;
-        else path = argv[i];
+        if (!strcmp(argv[i], "--budget-mb")) {
+            if (++i == argc) return 1;
+            char *end;
+            errno = 0;
+            long mb = strtol(argv[i], &end, 10);
+            if (errno || end == argv[i] || *end || mb < 0 || mb > LONG_MAX / 1024) return 1;
+            budget_kb = mb * 1024;
+        } else path = argv[i];
     }
     page_kb = sysconf(_SC_PAGESIZE) / 1024;
+    if (page_kb <= 0) return 1;
     int lfd = open_socket(path);
     if (lfd < 0 || listen(lfd, MAX_CLIENTS) != 0) {
         fprintf(stderr, "vine_lmkd: no control socket\n");

@@ -69,7 +69,7 @@ build_static() {
         return
     fi
     local out="$OUT_DIR/$name"
-    "$CC" -static -nostdlib -O2 -Wl,--build-id=none "$src" -o "$out"
+    "$CC" -static -nostdlib -O2 -Wl,-z,max-page-size=16384 -Wl,--build-id=none "$src" -o "$out"
     echo "  built $name"
 }
 
@@ -82,7 +82,7 @@ build_dynamic() {
         return
     fi
     local out="$OUT_DIR/$name"
-    "$CC" -O2 -Wl,--build-id=none "$src" -o "$out"
+    "$CC" -O2 -Wl,-z,max-page-size=16384 -Wl,--build-id=none "$src" -o "$out"
     echo "  built $name (dynamic, bionic)"
 }
 
@@ -90,14 +90,14 @@ build_dynamic() {
 build_static_c() {
     local name="$1"
     local out="$OUT_DIR/$name"
-    "$CC" -static -O2 -Wl,--build-id=none "$PROG_DIR/${name}.c" -o "$out"
+    "$CC" -static -O2 -Wl,-z,max-page-size=16384 -Wl,--build-id=none "$PROG_DIR/${name}.c" -o "$out"
     echo "  built $name (static, bionic)"
 }
 
 # --- dynamic fixture compiled with -fstack-clash-protection ---
 build_dynamic_big_stack() {
     local out="$OUT_DIR/dynamic_big_stack"
-    "$CC" -O2 -fstack-clash-protection -Wl,--build-id=none \
+    "$CC" -O2 -fstack-clash-protection -Wl,-z,max-page-size=16384 -Wl,--build-id=none \
         "$PROG_DIR/dynamic_big_stack.c" -o "$out"
     echo "  built dynamic_big_stack (dynamic, bionic, -fstack-clash-protection)"
 }
@@ -105,14 +105,14 @@ build_dynamic_big_stack() {
 # --- androidfilter wrap (host-bionic helper used by handler/test_androidfilter.c) ---
 build_binderd() {
     local out="$OUT_DIR/binderd"
-    "$CC" -O2 -Wall -Wextra -Werror -I"$TAWCROOT_DIR/include" -Wl,--build-id=none \
+    "$CC" -O2 -Wall -Wextra -Werror -I"$TAWCROOT_DIR/include" -Wl,-z,max-page-size=16384 -Wl,--build-id=none \
         "$TAWCROOT_DIR/binderd/binderd.c" -o "$out"
     echo "  built binderd"
 }
 
 build_wrap() {
     local out="$OUT_DIR/wrap"
-    "$CC" -O2 -Wall -Wextra -Werror -Wl,--build-id=none "$WRAP_SRC" -o "$out"
+    "$CC" -O2 -Wall -Wextra -Werror -Wl,-z,max-page-size=16384 -Wl,--build-id=none "$WRAP_SRC" -o "$out"
     echo "  built androidfilter/wrap"
 }
 

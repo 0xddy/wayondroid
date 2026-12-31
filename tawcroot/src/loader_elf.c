@@ -29,6 +29,7 @@ static inline uint64_t align_up  (uint64_t v, uint64_t a) { return (v + a - 1) &
 static void zero_image_tail(struct tawc_loader_image *img)
 {
 	img->n_loads       = 0;
+	img->page_size     = 0;
 	img->addr_min      = 0;
 	img->addr_max      = 0;
 	img->interp_present = 0;
@@ -248,6 +249,7 @@ long tawc_loader_parse_phdrs(const void *phdr_buf, size_t phdr_buf_len,
 	}
 
 	img->n_loads = n_loads;
+	img->page_size = page_size;
 
 	uintptr_t lo = img->loads[0].vaddr_lo;
 	uintptr_t hi = img->loads[n_loads - 1].vaddr_memhi;

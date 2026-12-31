@@ -83,7 +83,7 @@ static int open_parse(const char *path, struct tawc_loader_image *img)
 	if (pread(fd, pbuf, pbytes, (off_t)img->e_phoff) != (ssize_t)pbytes) {
 		close(fd); return -1;
 	}
-	if (tawc_loader_parse_phdrs(pbuf, sizeof pbuf, 4096, img) != 0) {
+	if (tawc_loader_parse_phdrs(pbuf, sizeof pbuf, (size_t)sysconf(_SC_PAGESIZE), img) != 0) {
 		close(fd); return -1;
 	}
 	return fd;
@@ -130,9 +130,9 @@ static void child_load_dynamic_and_jump(const struct dyn_args *da)
 
 	/* --- 3. Map both. --- */
 	struct tawc_loader_placement bin_pl, ld_pl;
-	if (tawc_loader_map(&bin_img, bin_fd, 0, 4096, &libc_io, &bin_pl) != 0)
+	if (tawc_loader_map(&bin_img, bin_fd, 0, (size_t)sysconf(_SC_PAGESIZE), &libc_io, &bin_pl) != 0)
 		_exit(208);
-	if (tawc_loader_map(&ld_img, ld_fd, 0, 4096, &libc_io, &ld_pl) != 0)
+	if (tawc_loader_map(&ld_img, ld_fd, 0, (size_t)sysconf(_SC_PAGESIZE), &libc_io, &ld_pl) != 0)
 		_exit(209);
 
 	close(bin_fd);
@@ -163,7 +163,7 @@ static void child_load_dynamic_and_jump(const struct dyn_args *da)
 		.at_execfn     = path,
 		.at_platform   = "x86_64",
 		.at_random16   = random16,
-		.at_pagesz     = 4096,
+		.at_pagesz     = (size_t)sysconf(_SC_PAGESIZE),
 		.at_clktck     = (uint64_t)getauxval(AT_CLKTCK),
 		.at_hwcap      = (uint64_t)getauxval(AT_HWCAP),
 		.at_hwcap2     = (uint64_t)getauxval(AT_HWCAP2),

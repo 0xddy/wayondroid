@@ -31,6 +31,7 @@
 #include "arch.h"
 #include "chroot.h"
 #include "fastpath.h"
+#include "loader_exec.h"
 #include "raw_sys.h"
 #include "rescue.h"
 #include "sysnr.h"
@@ -50,7 +51,6 @@
 #define FP_REGIONS     64
 #define FP_STUB        32
 #define FP_REACH       (120L * 1024 * 1024)
-#define FP_PAGE        4096UL
 
 #define INSN_SVC0      0xd4000001u
 #define FP_RANGES      256
@@ -282,15 +282,16 @@ static void patch(struct fp_site *s, uintptr_t site, long nr)
 	*(uint64_t *)(stub + 24) = (uint64_t)(uintptr_t)tawcroot_fast_common;
 	flush_code(stub, stub + FP_STUB);
 
-	uintptr_t page = site & ~(FP_PAGE - 1);
-	if (TAWC_RAW(TAWC_SYS_mprotect, (long)page, FP_PAGE,
+	const size_t page_size = tawcroot_loader_page_size();
+	uintptr_t page = site & ~(page_size - 1);
+	if (TAWC_RAW(TAWC_SYS_mprotect, (long)page, page_size,
 		     PROT_READ | PROT_WRITE | PROT_EXEC, 0, 0, 0) != 0) {
 		s->done = 2;
 		return;
 	}
 	__atomic_store_n((uint32_t *)site, enc_b(site, stub), __ATOMIC_RELEASE);
 	flush_code(site, site + 4);
-	TAWC_RAW(TAWC_SYS_mprotect, (long)page, FP_PAGE,
+	TAWC_RAW(TAWC_SYS_mprotect, (long)page, page_size,
 		 PROT_READ | PROT_EXEC, 0, 0, 0);
 	s->done = 1;
 }

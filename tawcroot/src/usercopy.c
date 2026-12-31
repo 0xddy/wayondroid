@@ -7,6 +7,7 @@
 
 #include "errno_neg.h"
 #include "usercopy.h"
+#include "loader_exec.h"
 #include "raw_sys.h"
 #include "sysnr.h"
 
@@ -47,11 +48,12 @@ static void pid_cache_init(void)
 		tawc_usercopy_refresh_pid();
 		return;
 	}
-	long m = TAWC_RAW(TAWC_SYS_mmap, 0, 4096, PROT_READ | PROT_WRITE,
+	const size_t page = tawcroot_loader_page_size();
+	long m = TAWC_RAW(TAWC_SYS_mmap, 0, page, PROT_READ | PROT_WRITE,
 			  MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
 	if (m < 0 && m > -4096) return;
-	if (TAWC_RAW(TAWC_SYS_madvise, m, 4096, TAWC_MADV_WIPEONFORK, 0, 0, 0) < 0) {
-		(void)TAWC_RAW(TAWC_SYS_munmap, m, 4096, 0, 0, 0, 0);
+	if (TAWC_RAW(TAWC_SYS_madvise, m, page, TAWC_MADV_WIPEONFORK, 0, 0, 0) < 0) {
+		(void)TAWC_RAW(TAWC_SYS_munmap, m, page, 0, 0, 0, 0);
 		return;
 	}
 	g_self_pid = (volatile long *)m;
@@ -107,7 +109,6 @@ static long readv_guest(void *dst, size_t len, const void *src)
 /* Chunk for string reads. Paths are almost always shorter, so one
  * syscall usually finds the NUL. */
 #define STR_CHUNK 512u
-#define STR_PAGE  4096u
 
 long tawc_copy_string_from_guest(char *dst, size_t cap,
 				 const char *guest_src)
@@ -119,14 +120,14 @@ long tawc_copy_string_from_guest(char *dst, size_t cap,
 	/* The kernel only completes whole iovec elements, so a chunk that
 	 * runs into an unmapped page must be split at the page boundary
 	 * for the mapped head to come back as a partial read instead of
-	 * EFAULT for the whole chunk. 4 KiB is the smallest page size we
-	 * run on; splitting finer on 16 KiB kernels is harmless. */
+	 * EFAULT for the whole chunk. */
+	const size_t page = tawcroot_loader_page_size();
 	size_t off = 0;
 	while (off < cap) {
 		size_t want = cap - off;
 		if (want > STR_CHUNK) want = STR_CHUNK;
 		uintptr_t at = (uintptr_t)guest_src + off;
-		size_t head = STR_PAGE - (at & (STR_PAGE - 1));
+		size_t head = tawcroot_bytes_to_page_end(at, page);
 		if (head > want) head = want;
 		struct iovec liov = { .iov_base = dst + off, .iov_len = want };
 		struct iovec riov[2] = {

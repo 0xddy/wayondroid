@@ -75,7 +75,7 @@ void tawcroot_loader_set_host_auxv(uint64_t hwcap, uint64_t hwcap2,
 	g_host_at_clktck       = clktck;
 	g_host_at_flags        = flags;
 	/* Fall back to 4 KiB for a missing / nonsensical AT_PAGESZ. */
-	g_host_page_size = is_pow2(page_size) ? (size_t)page_size : 4096;
+	g_host_page_size = page_size >= 4096 && is_pow2(page_size) ? (size_t)page_size : 4096;
 	/* Preserve native altstack addresses. Advertise space for our syscall
 	 * signal handler through the standard ABI instead of substituting stacks.
 	 * Older kernels omit AT_MINSIGSTKSZ; use a conservative frame allowance. */

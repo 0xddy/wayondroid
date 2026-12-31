@@ -62,7 +62,6 @@
  * the batch. Longer strings fall back to a full string copy. */
 #define BATCH      32
 #define BATCH_HEAD 256u
-#define GUEST_PAGE 4096u
 
 /* Batch staging; lives in the private exec_scratch mapping, not on
  * the signal stack. */
@@ -72,17 +71,13 @@ struct exec_batch {
 	char         heads[BATCH * BATCH_HEAD];
 };
 
-static size_t to_page_end(uintptr_t a)
-{
-	return GUEST_PAGE - (a & (GUEST_PAGE - 1));
-}
-
 static long collect_array(char *const *guest_arr,
                           char *strings, size_t strings_cap,
                           const char **ptrs, int cap,
                           size_t max_string, size_t *used,
                           struct exec_batch *batch)
 {
+	const size_t page = tawcroot_loader_page_size();
 	uintptr_t    *p     = batch->ptr;
 	struct iovec *riov  = batch->iov;
 	char         *heads = batch->heads;
@@ -102,7 +97,7 @@ static long collect_array(char *const *guest_arr,
 	int i = 0;
 	for (;;) {
 		uintptr_t slot = (uintptr_t)&guest_arr[i];
-		size_t nptr = to_page_end(slot) / sizeof(uintptr_t);
+		size_t nptr = tawcroot_bytes_to_page_end(slot, page) / sizeof(uintptr_t);
 		if (nptr == 0) nptr = 1;
 		if (nptr > BATCH) nptr = BATCH;
 		long rc = tawc_copy_from_guest(p, nptr * sizeof p[0],
@@ -111,7 +106,7 @@ static long collect_array(char *const *guest_arr,
 
 		size_t nstr = 0;
 		while (nstr < nptr && p[nstr]) {
-			size_t len = to_page_end(p[nstr]);
+			size_t len = tawcroot_bytes_to_page_end(p[nstr], page);
 			riov[nstr].iov_base = (void *)p[nstr];
 			riov[nstr].iov_len = len < BATCH_HEAD ? len : BATCH_HEAD;
 			nstr++;

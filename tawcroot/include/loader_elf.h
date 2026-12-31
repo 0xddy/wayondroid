@@ -192,6 +192,7 @@ struct tawc_loader_image {
 
 	struct tawc_loader_seg loads[TAWC_LOADER_MAX_LOADS];
 	unsigned   n_loads;
+	size_t     page_size;          /* Geometry used by parse_phdrs. */
 
 	/* Span covering all PT_LOADs.
 	 *   ET_DYN: addr_min is always 0 (image-relative); addr_max is the

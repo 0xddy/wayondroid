@@ -271,6 +271,7 @@ COMMON_LDFLAGS=(
     -Wl,--build-id=none
     -Wl,-z,noexecstack
     -Wl,-z,relro
+    -Wl,-z,max-page-size=16384
 )
 
 # Build one binary (production or testhost) for one ABI.
@@ -558,7 +559,7 @@ build_tests() {
     objs+=("$arch_o")
 
     local out="$out_dir/tests"
-    "$cc" "${objs[@]}" -lm -pthread -o "$out"
+    "$cc" "${objs[@]}" -lm -pthread -Wl,-z,max-page-size=16384 -o "$out"
     echo "    -> $out"
 }
 

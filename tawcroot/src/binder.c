@@ -29,6 +29,7 @@
 #include "io.h"
 #include "namespace.h"
 #include "path.h"
+#include "loader_exec.h"
 #include "raw_sys.h"
 #include "sysnr.h"
 #include "tawc_string.h"
@@ -141,10 +142,11 @@ static int own_tables(void)
 static void owner_setup(void)
 {
 	if (!g_owner) {
-		long m = tawc_mmap(0, 4096, PROT_READ_ | PROT_WRITE_, MAP_PRIVATE_ | MAP_ANONYMOUS_, -1, 0);
+		const size_t page = tawcroot_loader_page_size();
+		long m = tawc_mmap(0, page, PROT_READ_ | PROT_WRITE_, MAP_PRIVATE_ | MAP_ANONYMOUS_, -1, 0);
 		if (m < 0 && m > -4096) return;
-		if (TAWC_RAW(TAWC_SYS_madvise, m, 4096, MADV_WIPEONFORK_, 0, 0, 0) < 0) {
-			tawc_munmap((void *)m, 4096);
+		if (TAWC_RAW(TAWC_SYS_madvise, m, page, MADV_WIPEONFORK_, 0, 0, 0) < 0) {
+			tawc_munmap((void *)m, page);
 			return;
 		}
 		g_owner = (volatile long *)m;

@@ -12,7 +12,7 @@ namespace vinefb {
 
 constexpr uint32_t kMagic = 0x31424656; // "VFB1"
 constexpr uint32_t kVersion = 1;
-constexpr uint32_t kHeaderSize = 4096;
+constexpr uint32_t kHeaderSize = 4096; // v1 file layout, never passed as an mmap offset
 
 enum Format : uint32_t { RGBA_8888 = 0, BGRA_8888 = 1, RGB_565 = 2, RGBX_8888 = 3 };
 
@@ -52,8 +52,11 @@ public:
         base_ = static_cast<uint8_t*>(p);
         size_ = (size_t)st.st_size;
         const Header* h = header();
-        const bool ok = h->magic == kMagic && h->version == kVersion && h->data_offset == kHeaderSize && h->stride >= h->width * bpp(h->format) &&
-                        (uint64_t)h->stride * h->height <= h->capacity && (uint64_t)kHeaderSize + h->capacity <= size_;
+        const bool ok = h->magic == kMagic && h->version == kVersion && h->data_offset == kHeaderSize &&
+                        h->width && h->width <= 16384 && h->height && h->height <= 16384 &&
+                        h->format <= RGBX_8888 && h->stride >= h->width * bpp(h->format) &&
+                        (uint64_t)h->stride * h->height <= h->capacity &&
+                        (uint64_t)h->data_offset + h->capacity <= size_;
         if (!ok) close();
         return ok;
     }

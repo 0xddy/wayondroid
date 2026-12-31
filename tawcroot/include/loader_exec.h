@@ -63,9 +63,15 @@ extern const struct tawc_loader_io tawcroot_loader_io_prod;
  * mmap alignment, the stack guard page, and the synthesized AT_PAGESZ —
  * a 16 KiB-page kernel (Android 15+, Pixel emulator images) rejects
  * 4 KiB-aligned file-backed mmaps and lies to the guest's ld.so/malloc
- * if we hardcode 4096. Passed as 0 (or a non-power-of-two) falls back
+ * if we hardcode 4096. A value < 4096 or a non-power-of-two falls back
  * to 4096. */
 size_t tawcroot_loader_page_size(void);
+
+/* A speculative usercopy must not fault in a subsequent unmapped page. */
+static inline size_t tawcroot_bytes_to_page_end(uintptr_t addr, size_t page)
+{
+	return page - (addr & (page - 1));
+}
 void tawcroot_loader_set_host_auxv(uint64_t hwcap, uint64_t hwcap2,
                                    uintptr_t sysinfo_ehdr,
                                    uint64_t clktck, uint64_t flags,
