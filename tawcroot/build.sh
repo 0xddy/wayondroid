@@ -171,6 +171,7 @@ SRC_C_PROD=(
     "$TAWCROOT_DIR/src/proc_tcp.c"
     "$TAWCROOT_DIR/src/namespace.c"
     "$TAWCROOT_DIR/src/cgroup.c"
+    "$TAWCROOT_DIR/src/bpf.c"
     "$TAWCROOT_DIR/src/mounts.c"
     "$TAWCROOT_DIR/src/uts.c"
     "$TAWCROOT_DIR/src/netemu.c"

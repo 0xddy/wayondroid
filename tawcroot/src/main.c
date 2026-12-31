@@ -48,6 +48,7 @@
 #include "namespace.h"
 #include "owners.h"
 #include "cgroup.h"
+#include "bpf.h"
 #include "netemu.h"
 #include "mounts.h"
 #include "uts.h"
@@ -528,7 +529,7 @@ __attribute__((noreturn)) static void prod_main(int argc, char **argv)
 		tawc_exit_group(96);
 	}
 	if ((all_caps || fake_net) && !init) usage(2);
-	if (fake_net && tawcroot_netemu_setup() < 0) {
+	if (fake_net && (tawcroot_netemu_setup() < 0 || tawcroot_bpf_setup() < 0)) {
 		tawc_io_str("tawcroot: --fake-net setup failed\n");
 		tawc_exit_group(96);
 	}

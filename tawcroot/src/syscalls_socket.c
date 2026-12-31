@@ -76,10 +76,15 @@
 #include "ports.h"
 #include "namespace.h"
 #include "netemu.h"
+#include "bpf.h"
 #include "blocking.h"
 
 #define AF_UNIX_FAMILY  1
+#define AF_KEY_FAMILY 15
+#define PF_KEY_V2_PROTO 2
+#define SOCK_RAW_TYPE 3
 #define AF_NETLINK_FAMILY  16
+#define NETLINK_SOCK_DIAG_PROTO 4
 #define NETLINK_AUDIT_PROTO 9
 #define NETLINK_KOBJECT_UEVENT_PROTO 15
 #define NETLINK_NFLOG_PROTO 5
@@ -695,6 +700,11 @@ static long handle_connect(const tawcroot_syscall_args *args, ucontext_t *uc)
 	(void)uc;
 	long ne = tawcroot_netemu_call(args, uc);
 	if (ne != TAWC_ENOSYS) return ne;
+	/* The listener also connects to netlink pid 0. An empty event
+	 * source has no host peer, so keep the socket local. */
+	if ((tawcroot_namespace.session & TAWC_NS_BPF_MAPS) &&
+	    to_netlink_stub((int)args->a, (void *)(uintptr_t)args->b, args->c))
+		return 0;
 	long result = tawcroot_ports_call(args);
 	if (result == TAWC_ENOSYS)
 		result = do_translate_unix_addr(TAWC_SYS_connect, args);
@@ -1084,6 +1094,24 @@ static long handle_socket(const tawcroot_syscall_args *args, ucontext_t *uc)
 	if ((int)args->a == AF_NETLINK_FAMILY &&
 	    (int)args->c == NETLINK_AUDIT_PROTO)
 		return TAWC_EPROTONOSUPPORT;
+	/* Android 13 uses a PF_KEY_V2 open/close as a grace period
+	 * after switching stats maps. Synchronize only the guest tables
+	 * and return an unconnected local endpoint for close(). There
+	 * is no kernel key management or host networking here. */
+	if ((tawcroot_namespace.session & TAWC_NS_BPF_MAPS) &&
+	    (int)args->a == AF_KEY_FAMILY && (args->b & SOCK_TYPE_MASK) == SOCK_RAW_TYPE &&
+	    (int)args->c == PF_KEY_V2_PROTO) {
+		long e = tawcroot_bpf_synchronize();
+		if (e < 0) return e;
+		return TAWC_RAW(TAWC_SYS_socket, AF_UNIX_FAMILY,
+				(args->b & ~SOCK_TYPE_MASK) | SOCK_DGRAM_TYPE, 0, 0, 0, 0);
+	}
+	/* TrafficController subscribes to socket destruction events to
+	 * expire cookie tags. Guest maps have no host socket events. Keep
+	 * this listener local, just like the empty device event source. */
+	if ((tawcroot_namespace.session & TAWC_NS_BPF_MAPS) &&
+	    (int)args->a == AF_NETLINK_FAMILY && (int)args->c == NETLINK_SOCK_DIAG_PROTO)
+		return open_uevent_stub(args->b, 0);
 	long ne = tawcroot_netemu_socket(args->a, args->b, args->c);
 	if (ne != TAWC_ENOSYS) return ne;
 	long rv = TAWC_RAW(TAWC_SYS_socket, args->a, args->b, args->c,

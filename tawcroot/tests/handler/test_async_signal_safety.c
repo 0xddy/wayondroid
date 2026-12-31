@@ -79,6 +79,9 @@ static const char *const banned[] = {
 static const char *const handler_objs[] = {
 	"handler.c.o",
 	"dispatch.c.o",
+	"bpf.c.o",
+	"mounts.c.o",
+	"namespace.c.o",
 	"rescue.c.o",
 	"syscalls_fs.c.o",
 	"syscalls_fd.c.o",

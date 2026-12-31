@@ -482,6 +482,11 @@ static long do_mount(const char *gsource, const char *gtarget, const char *gtype
     int missing = e == TAWC_ENOENT;
     if (missing) e = virtual_target(gtarget, abs);
     if (e) return e;
+    if ((tawcroot_namespace.session & TAWC_NS_BPF_MAPS) && tawc_streq(abs, "/sys/fs/bpf")) {
+        char kind[16];
+        long n = tawc_copy_string_from_guest(kind, sizeof kind, gtype);
+        return n < 0 ? n : tawc_streq(kind, "bpf") ? 0 : TAWC_EPERM;
+    }
     static const char *const api[] = {
         "/proc", "/sys", "/dev", "/dev/shm", "/dev/pts", "/run", "/sys/fs/cgroup",
     };
@@ -718,7 +723,7 @@ static const char *bind_type(const struct tawcroot_bind *b)
     static const char *const known[][2] = {
         { "proc", "proc" }, { "sys", "sysfs" }, { "dev", "devtmpfs" },
         { "dev/pts", "devpts" }, { "dev/shm", "tmpfs" }, { "run", "tmpfs" },
-        { "sys/fs/cgroup", "cgroup2" },
+        { "sys/fs/cgroup", "cgroup2" }, { "sys/fs/bpf", "bpf" },
     };
     if (!b->mount_id)
         for (size_t i = 0; i < sizeof known / sizeof known[0]; ++i)
@@ -860,7 +865,7 @@ long tawcroot_mounts_fstatfs(const tawcroot_syscall_args *a, ucontext_t *uc)
         out[10] |= 1; /* ST_RDONLY */
     for (size_t i = 0; g_tab && i < tawcroot_n_binds; ++i) {
         const struct tawcroot_bind *b = &tawcroot_binds[i];
-        if (!b->active || !b->mount_id || !tawc_starts_with(host, b->src) ||
+        if (!b->active || (!b->mount_id && !tawc_streq(b->dst, "sys/fs/bpf")) || !tawc_starts_with(host, b->src) ||
             (host[b->src_len] && host[b->src_len] != '/')) continue;
         long m = tawcroot_mounts_magic(b->src_fd);
         if (m) out[0] = m;
@@ -873,7 +878,10 @@ long tawcroot_mounts_magic(int fd)
     if (!g_tab) return 0;
     for (size_t i = 0; i < tawcroot_n_binds; ++i) {
         const struct tawcroot_bind *b = &tawcroot_binds[i];
-        if (!b->active || !b->mount_id || b->src_fd != fd) continue;
+        if (!b->active || b->src_fd != fd) continue;
+        if ((tawcroot_namespace.session & TAWC_NS_BPF_MAPS) && tawc_streq(b->dst, "sys/fs/bpf"))
+            return 0xcafe4a11L; /* BPF_FS_MAGIC */
+        if (!b->mount_id) continue;
         const struct entry *e = find_id(b->mount_id);
         if (!e) return 0;
         return tawc_streq(e->type, "tmpfs") ? TMPFS_MAGIC :

@@ -329,7 +329,7 @@ static std::vector<std::string> binds(const Layout& l) {
     for (const auto& b : std::vector<std::string>{
              l.binderfs + ":/dev/binderfs", l.data + ":/data", "/proc:/proc", "/sys:/sys", "/dev/null:/dev/null",
              "/dev/zero:/dev/zero", "/dev/random:/dev/random", "/dev/urandom:/dev/urandom", "/dev/ptmx:/dev/ptmx",
-             "/dev/pts:/dev/pts", l.run + ":/run/user/1000"}) {
+             "/dev/pts:/dev/pts", l.run + ":/run/user/1000", l.run + "/bpf/pins:/sys/fs/bpf"}) {
         out.push_back("-b");
         out.push_back(b);
     }

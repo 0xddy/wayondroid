@@ -9,6 +9,7 @@
 #include "netemu.h"
 #include "loader_exec.h"
 #include "cgroup.h"
+#include "bpf.h"
 #include "mounts.h"
 #include "uts.h"
 #include "ports.h"
@@ -932,6 +933,9 @@ void tawcroot_namespace_register(void)
 {
     tawcroot_dispatch_install(TAWC_SYS_clone, clone_namespace);
     tawcroot_dispatch_install(TAWC_SYS_unshare, unshare_namespace);
+    /* The dispatch table is installed before --init setup and before
+     * restoring exec state. The handler checks the live session flag. */
+    tawcroot_dispatch_install(__NR_bpf, tawcroot_bpf);
     tawcroot_dispatch_install_lazy(TAWC_SYS_getpid, namespace_pid);
     tawcroot_dispatch_install_lazy(TAWC_SYS_getppid, namespace_pid);
     tawcroot_dispatch_install(__NR_capget, namespace_cap);
