@@ -98,7 +98,9 @@ static int format_info(int format, struct format_info* out) {
     case FMT_RGB_565: *out = (struct format_info){VIRGL_B5G6R5, FOURCC('R', 'G', '1', '6'), 2}; return 0;
     case FMT_RGBA_FP16: *out = (struct format_info){VIRGL_R16G16B16A16_FLOAT, FOURCC('A', 'B', '4', 'H'), 8}; return 0;
     case FMT_RGBA_1010102: *out = (struct format_info){VIRGL_R10G10B10A2, FOURCC('A', 'B', '3', '0'), 4}; return 0;
-    case FMT_R_8: *out = (struct format_info){VIRGL_R8, FOURCC('R', '8', ' ', ' '), 1}; return 0;
+    /* R8 probes must fail before the bridge tries to create an
+     * unsupported ColorBuffer. BLOB still uses VIRGL_R8 as a buffer. */
+    case FMT_R_8: return -1;
     case FMT_YV12: *out = (struct format_info){VIRGL_YV12, FOURCC('Y', 'V', '1', '2'), 0}; return 0;
     case FMT_YCBCR_420_888: *out = (struct format_info){VIRGL_NV12, FOURCC('N', 'V', '1', '2'), 0}; return 0;
     case FMT_BLOB: *out = (struct format_info){VIRGL_R8, 0, 1}; return 0;
@@ -176,25 +178,29 @@ int vine_gpu_alloc(int w, int h, int format, int usage, const void** handle, int
     if (format == FMT_RGB_888) format = FMT_RGBX_8888;
     struct format_info fi;
     if (format_info(format, &fi)) return -EINVAL;
-    uint32_t s, size, target = PIPE_TEXTURE_2D, bind = BIND_RENDER_TARGET | BIND_SAMPLER_VIEW, width = w, height = h;
+    uint64_t size;
+    uint32_t s, target = PIPE_TEXTURE_2D, bind = BIND_RENDER_TARGET | BIND_SAMPLER_VIEW, width = w, height = h;
     if (format == FMT_BLOB) {
         target = PIPE_BUFFER;
         bind = BIND_LINEAR;
         s = w;
-        size = w * h;
-        width = w * h;
+        size = (uint64_t)w * h;
+        width = (uint32_t)size;
         height = 1;
     } else if (!fi.bpp) {
-        s = (w + 15) & ~15u;
-        size = s * h + 2 * (((s / 2 + 15) & ~15u) * ((h + 1) / 2));
+        s = (w + 15u) & ~15u;
+        size = (uint64_t)s * h + 2ull * ((s / 2 + 15) & ~15u) * ((h + 1u) / 2);
     } else {
         /* gfxstream transfers ColorBuffers tightly packed, whatever
          * stride the request names */
         s = w;
-        size = s * h * fi.bpp;
+        if ((uint64_t)s * h > INT32_MAX / fi.bpp) return -EINVAL;
+        size = (uint64_t)s * h * fi.bpp;
     }
     if (usage & (USAGE_HW_COMPOSER | USAGE_HW_FB)) bind |= BIND_SCANOUT;
-    size = (size + 4095) & ~4095u;
+    const uint64_t page = (uint64_t)getpagesize();
+    if (size > INT32_MAX - (page - 1)) return -EINVAL;
+    size = (size + page - 1) & ~(page - 1);
     uint32_t req[12] = {1, target, fi.virgl, bind, width, height, size};
     uint32_t id = 0;
     int fds[2] = {-1, -1};

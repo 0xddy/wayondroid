@@ -33,6 +33,29 @@ bool directory(const fs::path& path) {
     return fs::is_directory(fs::symlink_status(path));
 }
 
+// An absolute link inside the factory APEX bind can be resolved by the
+// host linker. Only materialize links to the guest's own regular system
+// libraries, never arbitrary guest paths or versioned module aliases.
+void localize_system_libraries(const fs::path& root, const fs::path& apex) {
+    const auto libs = root / "system/lib64";
+    if (!directory(root / "system") || !directory(libs)) return;
+    for (const auto& module : fs::directory_iterator(apex)) {
+        const auto dir = module.path() / "lib64";
+        if (!directory(module.path()) || !directory(dir)) continue;
+        for (const auto& entry : fs::directory_iterator(dir)) {
+            const auto& link = entry.path();
+            if (!fs::is_symlink(entry.symlink_status()) || link.extension() != ".so") continue;
+            const auto target = fs::path("/system/lib64") / link.filename();
+            const auto source = libs / link.filename();
+            if (fs::read_symlink(link) != target || !regular(source)) continue;
+            const auto tmp = dir / ("." + link.filename().string() + ".pending");
+            fs::remove(tmp);
+            fs::copy_file(source, tmp);
+            fs::rename(tmp, link);
+        }
+    }
+}
+
 std::string read_small(const fs::path& path) {
     require(regular(path), "missing " + path.filename().string());
     auto size = fs::file_size(path);
@@ -289,6 +312,7 @@ bool prepare_apex(const std::string& root, const std::string& store, std::string
     try {
         const auto packages = scan(root);
         if (has_packaged_apex(root)) {
+            localize_system_libraries(root, apex);
             const auto previous = read_small(apex / kList);
             const auto current = module_list(root, apex, packages);
             require(!packages.empty(), "APEX list changed or incomplete");
@@ -318,6 +342,7 @@ bool prepare_apex(const std::string& root, const std::string& store, std::string
             fs::copy_file(owners, new_owners);
         }
         build_view(root, stage, new_owners, packages);
+        localize_system_libraries(root, stage);
         save(stage / kList, module_list(root, stage, packages));
         fs::rename(new_owners, owners);
         fs::rename(stage, apex);

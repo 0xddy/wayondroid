@@ -176,6 +176,17 @@ void kill_own_tree() {
     }
 }
 
+// A failed bootstrap can keep forking copies of init before exec. Distinguish
+// those stuck children from real Android services and unrelated host apps.
+bool init_storm(pid_t init) {
+    int copies = 0;
+    for (pid_t p : children_of(init)) {
+        auto name = read_file_prefix("/proc/" + std::to_string(p) + "/comm", 32);
+        if (name && *name == "init\n" && ++copies >= 12) return true;
+    }
+    return false;
+}
+
 // The keeper: subreaper for init and everything it starts. Exits with
 // init's status (128 + signal when killed) after killing the rest, or
 // with 0 after a SIGTERM.
@@ -204,9 +215,24 @@ void kill_own_tree() {
     (void)!write(report_fd, &init, sizeof init);
     close(report_fd);
     if (init < 0) _exit(125);
+    int64_t next_check = 0;
+    bool suspect = false;
+    bool booting = true;
+    const timespec interval{0, 300000000};
     for (;;) {
+        if (booting && monotonic_ms() >= next_check) {
+            booting = !path_exists(cwd + "/../run/boot_completed");
+            const bool storm = booting && init_storm(init);
+            if (storm && suspect) {
+                fprintf(stderr, "Stopping guest: repeated init forks without exec\n");
+                kill_own_tree();
+                _exit(124);
+            }
+            suspect = storm;
+            next_check = monotonic_ms() + 300;
+        }
         siginfo_t info{};
-        if (sigwaitinfo(&set, &info) < 0) continue;
+        if (sigtimedwait(&set, &info, booting ? &interval : nullptr) < 0) continue;
         if (info.si_signo != SIGCHLD) {
             kill_own_tree();
             _exit(0);
@@ -369,9 +395,7 @@ static std::vector<std::string> binds(const Layout& l, bool dma_heap, bool launc
         out.push_back("-b");
         out.push_back(std::string(kSystemHeap) + ":" + kSystemHeap + ":ro");
     }
-    // Android 16 puts tmpfs over /apex before starting apexd. Keep a
-    // separate read-only path to the prepared modules in both namespaces.
-    if (has_packaged_apex(l.rootfs)) {
+    if (is_regular_file(l.rootfs + "/system/etc/init/init.waydroid.rc")) {
         // A debug host can supply read-only snapshots when app SELinux
         // prevents libvintf from querying these two kernel files directly.
         if (const auto info = kernel_info_dir(l); !info.empty()) {
@@ -383,6 +407,10 @@ static std::vector<std::string> binds(const Layout& l, bool dma_heap, bool launc
                 }
             }
         }
+    }
+    // Android 16 puts tmpfs over /apex before starting apexd. Keep a
+    // separate read-only path to the prepared modules in both namespaces.
+    if (has_packaged_apex(l.rootfs)) {
         // Extracted system APKs belong to the host app uid. Publish the
         // actual partitions read-only so ART can enforce immutable code.
         for (const std::string part : {"/system", "/vendor"}) {
@@ -485,6 +513,7 @@ void Instance::poll() {
     }
     if (exited(keeper_pid_, &code)) {
         keeper_pid_ = -1;
+        if (code == 124) return fail("Android init repeatedly forked without starting services; stopped this guest");
         return fail("Android stopped (init exited with " + std::to_string(code) + ")");
     }
     if (exited(binderd_pid_, &code)) {

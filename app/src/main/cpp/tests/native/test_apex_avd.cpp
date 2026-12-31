@@ -8,6 +8,9 @@
 int main(int argc, char** argv) {
     if (argc != 2 && (argc != 3 || std::string(argv[2]) != "dma")) return 2;
     using namespace vine::rootless;
+    if (!needs_virtual_bpf_abi("4.19.157-perf+") || !needs_virtual_bpf_abi("5.3.1") ||
+        needs_virtual_bpf_abi("4.14.0") || needs_virtual_bpf_abi("5.4.186") ||
+        needs_virtual_bpf_abi("6.6.0") || needs_virtual_bpf_abi("unknown")) return 3;
     const auto layout = layout_for(argv[1]);
     PrepOptions options;
     options.lib_dir = argv[1];

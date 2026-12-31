@@ -15,6 +15,10 @@ CPP = Path(__file__).resolve().parents[2]
 
 def compile_runner(ndk, out):
     cc = next(ndk.glob("toolchains/llvm/prebuilt/*/bin/aarch64-linux-android29-clang"))
+    subprocess.run([str(cc) + "++", "-std=c++17", "-O2", "-ffunction-sections", "-fdata-sections",
+                    "-Wl,--gc-sections", "-Wl,-z,max-page-size=16384", "-static-libstdc++",
+                    CPP / "tests/native/test_init_guard.cpp", CPP / "utils/vine_utils.cpp",
+                    "-llog", "-o", out / "guard"], check=True)
     subprocess.run([cc, "-O2", "-I", CPP.parents[3] / "tawcroot/include", "-c", CPP / "rootless/ext4_extract.c",
                     "-o", out / "ext4.o"], check=True)
     subprocess.run([str(cc) + "++", "-std=c++17", "-O2", "-I", CPP, Path(__file__).with_suffix(".cpp"),
@@ -62,7 +66,8 @@ def main():
             shell(f"set -e; mkdir -p {instance} {info}; cd {info}; "
                   "uname -r >kernel; uname -v >>kernel; cat /sys/fs/selinux/policyvers >policyvers; "
                   "cat /proc/config.gz >config.gz")
-            subprocess.run([*adb, "push", out / "runner", *out.glob("*.so"), instance + "/"], check=True)
+            subprocess.run([*adb, "push", out / "runner", out / "guard", *out.glob("*.so"), instance + "/"], check=True)
+            shell(f"cd {instance} && ./guard")
             root = instance + "/rootless/rootfs"
             zygote = root + "/system/etc/init/hw/init.zygote64.rc"
             shell(f"set -e; mkdir -p {instance}/rootless/tawcroot {root}; cd {root}; "
@@ -72,7 +77,15 @@ def main():
                   "cp -r /system/apex system/; cp -r /vendor/apex vendor/; "
                   "cp /system/etc/init/apexd.rc system/etc/init/")
             for phase in ["extract", "reuse"]:
+                if phase == "reuse":
+                    shell(f"set -e; cd {root}; mkdir -p apex/com.android.i18n/lib64; "
+                          "echo guest > system/lib64/libfixture.so; cd apex/com.android.i18n/lib64; "
+                          "ln -s /system/lib64/libfixture.so libfixture.so; "
+                          "ln -s /system/lib64/libfixture.so libalias.so")
                 shell(f"{instance}/runner {instance}")
+                if phase == "reuse":
+                    shell(f"set -e; cd {root}/apex/com.android.i18n/lib64; "
+                          "test ! -L libfixture.so; grep -qx guest libfixture.so; test -L libalias.so")
                 if shell(f"grep -c 'libvine_kernel_info.so' {zygote}") != "1":
                     raise RuntimeError(f"{phase}: missing or duplicated kernel reader")
                 shell(f"grep -qx service.sf.prime_shader_cache=false {root}/vendor/waydroid.prop")

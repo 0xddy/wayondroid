@@ -33,6 +33,7 @@ struct PrepOptions {
     bool dma_heap = false;   // host supports allocation and mapping
 };
 
+bool needs_virtual_bpf_abi(const std::string& release);
 bool is_packaged_waydroid(const std::string& rootfs);
 
 // Optional read-only files from the same host kernel, provisioned by adb.

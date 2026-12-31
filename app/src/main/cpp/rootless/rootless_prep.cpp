@@ -154,6 +154,33 @@ bool prepare_waydroid_services(const Layout& l, const PrepOptions& o, std::strin
         symlink("media_codecs_ffmpeg_c2.xml", list.c_str()) && errno != EEXIST)
         return fail_errno(error, "publish FFmpeg Codec2 list");
 
+    // The Android 16 loader selects Vulkan from /data after reading
+    // vendor properties. Only remove the exact entry installed by us.
+    const auto dir = l.data + "/misc";
+    const auto path = dir + "/waydroid_settings";
+    const std::string managed = "# OpenDroid GPU\nro.hardware.vulkan=gfxstream\n";
+    if (o.gpu || path_exists(path)) {
+        if (!mkdirs_or_fail(dir, error)) return false;
+        std::string text;
+        if (path_exists(path)) {
+            struct stat st{};
+            if (lstat(path.c_str(), &st) || !S_ISREG(st.st_mode)) return fail(error, "invalid graphics settings");
+            const auto input = read_file_prefix(path, 65537);
+            if (!input || input->size() > 65536) return fail(error, "cannot load graphics settings");
+            text = *input;
+        }
+        const auto start = text.find(managed);
+        if (o.gpu && start == text.npos) {
+            if (text.find("ro.hardware.vulkan=") != text.npos)
+                return fail(error, "the guest already has a custom Vulkan driver setting");
+            if (!write_mode(path, managed + text, 0600, error)) return false;
+        } else if (!o.gpu && start != text.npos && (!start || text[start - 1] == '\n')) {
+            text.erase(start, managed.size());
+            if (!text.empty()) {
+                if (!write_mode(path, text, 0600, error)) return false;
+            } else if (unlink(path.c_str())) return fail_errno(error, "remove graphics setting");
+        }
+    }
     return prepare_kernel_reader(l, o, error);
 }
 
@@ -524,6 +551,12 @@ bool extract_rootfs(const Layout& l, std::string* error) {
     return prepare_apex(l.rootfs, l.store, error);
 }
 
+bool needs_virtual_bpf_abi(const std::string& release) {
+    unsigned major, minor;
+    if (sscanf(release.c_str(), "%u.%u", &major, &minor) != 2) return false;
+    return (major == 4 && minor >= 19) || (major == 5 && minor < 4);
+}
+
 bool is_packaged_waydroid(const std::string& rootfs) {
     return is_regular_file(rootfs + "/system/etc/init/init.waydroid.rc") && has_packaged_apex(rootfs);
 }
@@ -645,7 +678,12 @@ bool prepare_rootfs(const Layout& l, const PrepOptions& o, std::string* error) {
         if (!drop_32bit_services(R, own_audio_hal ? "android.hardware.audio.service" : "", error)) return false;
     }
     const bool packaged_waydroid = is_packaged_waydroid(R);
-    if (packaged_waydroid && !prepare_waydroid_services(l, o, error)) return false;
+    if (packaged_waydroid) {
+        if (!prepare_waydroid_services(l, o, error)) return false;
+    } else if (is_regular_file(R + "/system/etc/init/init.waydroid.rc") &&
+               !prepare_kernel_reader(l, o, error)) {
+        return false;
+    }
     // waydroid_arm64_only declares the omx HAL but has no service for it:
     // mediaserver then waits for IOmx forever, and with it everything that
     // lists codecs (MediaProvider never comes up, ringtones hang Settings)
@@ -682,10 +720,21 @@ bool prepare_rootfs(const Layout& l, const PrepOptions& o, std::string* error) {
     if (!mkdirs_or_fail(product_init, error) || !write_mode(product_init + "/vine-rootless.rc", rootless_rc(own_audio_hal, o.gpu, o.ram_mb), 0644, error)) return false;
     const bool dma_heap = packaged_waydroid && o.dma_heap;
     auto props = waydroid_prop(o.dpi, o.gpu, dma_heap);
+    // This rootless guest has a file-backed BPF map implementation.
+    // Select the Lineage 25Q2 loader's 5.4 ABI for this subsystem alone.
+    // Run the original loader so it creates the GPU and tethering maps.
+    // uname, VINTF and the host kernel keep their actual versions.
+    struct utsname kernel{};
+    if (packaged_waydroid && uname(&kernel) == 0 && needs_virtual_bpf_abi(kernel.release) &&
+        is_regular_file(R + "/apex/com.android.tethering/etc/netbpfload.35rc") &&
+        read_file(R + "/system/build.prop").value_or("").find("ro.build.version.sdk=36\n") != std::string::npos) {
+        props += "ro.bpf.kver_override=5.4.186\n";
+        fprintf(stderr, "Guest userspace BPF map ABI 5.4.186 (host %s)\n", kernel.release);
+    }
     if (dma_heap && !mkdirs_or_fail(R + "/dev/dma_heap", error)) return false;
-    // With lavapipe, compiling 134 shaders at boot can block the first
+    // Compiling every shader at boot can block the first
     // display query past system_server's pre-watchdog. Compile on demand.
-    if (!o.gpu && has_packaged_apex(R)) props += "service.sf.prime_shader_cache=false\n";
+    if (has_packaged_apex(R)) props += "service.sf.prime_shader_cache=false\n";
     if (!write_mode(R + "/vendor/waydroid.prop", props, 0644, error)) return false;
     if (o.gpu && (!copy_mode(o.lib_dir + "/libvine_vk_gfxstream.so", hw + "/vulkan.gfxstream.so", 0644, error) ||
                   !copy_mode(o.lib_dir + "/libvine_gralloc.so", hw + "/gralloc.vine.so", 0644, error)))
