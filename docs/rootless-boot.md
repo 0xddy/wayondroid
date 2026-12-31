@@ -190,3 +190,41 @@ boot, the dev loop in `boot-init.sh`:
   tawcroot's reserved floor (1000) break `select()` users.
 - statsd and others fail on missing `libstatssocket` (APEX libs not
   reachable in the default namespace) and on iptables.
+
+## Factory APEX preparation
+
+For a ROM containing packaged APEXes the rootless engine builds a guest
+`/apex` tree before boot. It scans system, system_ext, product and vendor,
+including the corresponding subdirectories of system. It reads the name
+and version from the package manifest and checks them against the ext4
+payload and the inner package of a CAPEX. The output includes versioned
+directories, relative module links and `apex-info-list.xml`. Decompressed
+APEX archives stay in the view so modulePath identifies a real APEX.
+Purely flattened images keep their original boot path.
+
+Only factory modules from trusted ROMs are supported. ZIP CRC and manifest
+consistency checks do not authenticate a ROM. The reader accepts stored
+and deflated ZIP32 members, up to 1 GiB per package member and 4 GiB of
+payload images per instance. A failed extraction leaves `apex.pending`
+beside the rootfs for a retry. Existing nonempty foreign APEX trees and
+inconsistent caches produce an error without resetting guest data.
+
+The guest init services use a static shim. Bootstrap checks the prepared
+list. Normal startup publishes `activated` and the subsequent snapshotde
+invocation publishes `ready`. This implements the init status sequence
+only. There is no Binder apexservice, OTA, rollback or data snapshot
+implementation. An end-to-end boot of a packaged ROM still needs testing.
+
+Format references are [APEX](https://source.android.com/docs/core/ota/apex)
+and [ApexManifest](https://android.googlesource.com/platform/system/apex/+/refs/heads/main/proto/apex_manifest.proto).
+To run the host tests use a C++17 compiler, Python 3, zlib and mke2fs.
+The optional emulator test requires a stock Android 16 ARM64 AVD, adb, the
+NDK, a built APK and roughly 1.5 GiB free on the emulator. It works under
+a disposable temporary directory and never starts a guest or writes host
+Android properties.
+
+```sh
+cd app/src/main/cpp/tests/native
+SANITIZE=1 python3 test_apex.py -v
+python3 test_apex_avd.py "$ANDROID_SERIAL" "$APK" --ndk "$ANDROID_NDK_HOME"
+```

@@ -434,6 +434,10 @@ int vine_ext4_extract(const char *image, const char *dest, const char *owners_pa
         fail(&fs, "unsupported ext4 features %#x", incompat & ~INCOMPAT_SUPPORTED);
         goto out;
     }
+    if (le32(sb + 24) > 6 || le32(sb) > fs.image_size / 128 || le32(sb) == UINT32_MAX) {
+        fail(&fs, "implausible ext4 block size or inode count");
+        goto out;
+    }
     fs.block_size = 1024u << le32(sb + 24);
     fs.inodes_count = le32(sb);
     fs.inodes_per_group = le32(sb + 40);

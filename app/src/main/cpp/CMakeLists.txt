@@ -60,6 +60,8 @@ add_library(vine_core STATIC
     qemu_bridge/qemu_launcher.cpp
     rootless/ext4_extract.c
     rootless/rootless_instance.cpp
+    rootless/rootless_apex.cpp
+    rootless/rootless_apex_zip.cpp
     rootless/rootless_prep.cpp
 )
 target_include_directories(vine_core PUBLIC ${CMAKE_CURRENT_SOURCE_DIR})
@@ -99,6 +101,10 @@ target_link_options(vine_wl PRIVATE -pie -static-libstdc++ -Wl,-z,max-page-size=
 add_executable(vine_lmkd rootless/vine_lmkd.c)
 target_link_options(vine_lmkd PRIVATE -static -Wl,-z,max-page-size=16384)
 
+# Runs during guest bootstrap, before the APEX runtime linker is configured.
+add_executable(vine_apexd_shim rootless/apexd_shim.c)
+target_link_options(vine_apexd_shim PRIVATE -static -Wl,-z,max-page-size=16384)
+
 # Rootless guest audio: Waydroid's audio HAL connects to it, AAudio plays and records
 add_executable(vine_pulse
     audio/pulse/vine_pulse_main.cpp
@@ -126,7 +132,7 @@ target_compile_options(vine_vold_shim PRIVATE -fvisibility=hidden)
 target_link_libraries(vine_vold_shim PRIVATE dl)
 target_link_options(vine_vold_shim PRIVATE -Wl,-z,max-page-size=16384)
 
-foreach(tool vine_wl vine_lmkd vine_pulse vine_hal_service)
+foreach(tool vine_wl vine_lmkd vine_apexd_shim vine_pulse vine_hal_service)
     set_target_properties(${tool} PROPERTIES PREFIX "lib" SUFFIX ".so" OUTPUT_NAME "${tool}")
     if(CMAKE_LIBRARY_OUTPUT_DIRECTORY)
         set_target_properties(${tool} PROPERTIES RUNTIME_OUTPUT_DIRECTORY "${CMAKE_LIBRARY_OUTPUT_DIRECTORY}")

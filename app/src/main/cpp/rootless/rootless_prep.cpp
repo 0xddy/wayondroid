@@ -1,4 +1,5 @@
 #include "rootless_prep.h"
+#include "rootless_apex.h"
 #include "ext4_extract.h"
 #include "../utils/vine_utils.h"
 
@@ -7,6 +8,7 @@
 #include <cstdio>
 #include <cstring>
 #include <dirent.h>
+#include <fcntl.h>
 #include <sys/stat.h>
 #include <unistd.h>
 
@@ -389,7 +391,8 @@ std::vector<std::pair<std::string, std::string>> parse_environ_rc(const std::str
 bool extract_rootfs(const Layout& l, std::string* error) {
     const std::string stamp_path = l.work + "/rootfs.stamp";
     const std::string stamp = image_stamp(l);
-    if (is_directory(l.rootfs) && read_file(stamp_path).value_or("") == stamp) return true;
+    if (is_directory(l.rootfs) && read_file(stamp_path).value_or("") == stamp)
+        return prepare_apex(l.rootfs, l.store, error);
     if (!is_regular_file(l.instance + "/system.img")) return fail(error, "this instance has no system.img");
 
     unlink(stamp_path.c_str());
@@ -407,18 +410,28 @@ bool extract_rootfs(const Layout& l, std::string* error) {
         }
     }
     if (!is_regular_file(l.rootfs + "/system/bin/init")) return fail(error, "system.img is not a system-as-root image (no /system/bin/init)");
-    return write_file_atomic(stamp_path, stamp) || fail(error, "could not write " + stamp_path);
+    if (!write_file_atomic(stamp_path, stamp)) return fail(error, "could not write " + stamp_path);
+    return prepare_apex(l.rootfs, l.store, error);
 }
 
 bool prepare_rootfs(const Layout& l, const PrepOptions& o, std::string* error) {
     const std::string& R = l.rootfs;
 
-    // Flattened APEXes, where /apex/<name> is expected
-    if (DIR* d = opendir((R + "/system/apex").c_str())) {
+    if (has_packaged_apex(R)) {
+        const auto rc = R + "/system/etc/init/apexd.rc";
+        const auto original = read_file(rc);
+        if (!original) return fail(error, "packaged APEX requires /system/etc/init/apexd.rc");
+        auto edited = *original;
+        if (!redirect_apexd(&edited, error) ||
+            !copy_mode(o.lib_dir + "/libvine_apexd_shim.so", R + "/system/bin/vine_apexd", 0755, error) ||
+            (edited != *original && !write_mode(rc, edited, 0644, error))) return false;
+    } else if (DIR* d = opendir((R + "/system/apex").c_str())) {
+        // Flattened APEXes, where /apex/<name> is expected
         while (dirent* e = readdir(d)) {
             const std::string n = e->d_name;
             if (n == "." || n == "..") continue;
             struct stat st{};
+            if (fstatat(dirfd(d), n.c_str(), &st, AT_SYMLINK_NOFOLLOW) != 0 || !S_ISDIR(st.st_mode)) continue;
             const std::string link = R + "/apex/" + n;
             if (lstat(link.c_str(), &st) != 0 && symlink(("/system/apex/" + n).c_str(), link.c_str()) != 0) {
                 closedir(d);
