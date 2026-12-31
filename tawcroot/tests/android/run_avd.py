@@ -52,7 +52,7 @@ def main():
             raise RuntimeError("unexpected temporary directory")
         try:
             subprocess.run([*adb, "push", runtime, work + "/"], check=True, stdout=subprocess.DEVNULL)
-            for program in ["maps"]:
+            for program in ["maps", "views"]:
                 guest_test(adb, cc, work, out, program)
         finally:
             shell(f"find {work} -depth -delete >/dev/null")

@@ -293,7 +293,13 @@ static long handle_openat(const tawcroot_syscall_args *args, ucontext_t *uc)
 		if (tawc_streq(path, "/sys/kernel/tracing/trace_marker") ||
 		    tawc_streq(path, "/sys/kernel/debug/tracing/trace_marker"))
 			return TAWC_EACCES;
-		pf = tawcroot_mounts_proc_open(path, flags);
+		const char *mount_path = path;
+		if (dirfd != AT_FDCWD && path[0] != '/' &&
+		    tawcroot_could_be_proc_relative(path) &&
+		    tawcroot_compose_fd_relative(dirfd, path, scratch->buf[1],
+						 TAWCROOT_PATH_SCRATCH_SIZE) > 0)
+			mount_path = scratch->buf[1];
+		pf = tawcroot_mounts_proc_open(mount_path, flags);
 		if (pf != TAWC_ENOSYS) return pf;
 		pf = tawcroot_uts_proc_open(path, flags);
 		if (pf != TAWC_ENOSYS) return pf;
@@ -1018,6 +1024,8 @@ static long handle_readlinkat(const tawcroot_syscall_args *args,
 	    tawcroot_compose_fd_relative(dirfd, path, composed,
 					 TAWCROOT_PATH_SCRATCH_SIZE) > 0)
 		cls = composed;
+	long mnt = tawcroot_mounts_readlink(cls, buf, (size_t)size);
+	if (mnt != TAWC_ENOSYS) return mnt;
 	int link_cls = tawcroot_proc_link_classify(cls);
 	if (link_cls == TAWCROOT_PROC_LINK_EXE_SELF &&
 	    tawcroot_guest_exe_path_len > 0) {

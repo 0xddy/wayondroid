@@ -17,6 +17,8 @@
 #include <asm/unistd.h>
 #include <sys/mman.h>
 #include <sys/mount.h>
+#include <linux/sched.h>
+#include "loader_exec.h"
 #include <sys/stat.h>
 #include "mounts.h"
 #include "cgroup.h"
@@ -60,7 +62,7 @@ static struct table *g_tab;
  * (vfork, posix_spawn) still reads its parent's pid. */
 static volatile long *g_owner;
 static uint32_t g_seen;
-static int g_syncing, g_mounting;
+static int g_syncing;
 
 static int session(void)
 {
@@ -127,10 +129,11 @@ static long map_table(int create)
     if (p < 0 && p >= -4095) return p;
     g_tab = (struct table *)p;
     if (!g_owner) {
-        long m = tawc_mmap(0, 4096, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
+        size_t page = tawcroot_loader_page_size();
+        long m = tawc_mmap(0, page, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
         if (m >= 0 || m < -4095) {
-            if (TAWC_RAW(TAWC_SYS_madvise, m, 4096, MADV_WIPEONFORK_, 0, 0, 0) < 0)
-                tawc_munmap((void *)m, 4096);
+            if (TAWC_RAW(TAWC_SYS_madvise, m, page, MADV_WIPEONFORK_, 0, 0, 0) < 0)
+                tawc_munmap((void *)m, page);
             else
                 g_owner = (volatile long *)m;
         }
@@ -147,7 +150,11 @@ static int own_view(void)
 {
     if (!g_owner) return 0;
     long pid = TAWC_RAW(TAWC_SYS_getpid, 0, 0, 0, 0, 0, 0);
-    if (!*g_owner) *g_owner = pid;
+    if (!*g_owner) {
+        /* The lock holder in the parent does not survive fork. */
+        __atomic_store_n(&g_syncing, 0, __ATOMIC_RELEASE);
+        *g_owner = pid;
+    }
     return *g_owner == pid;
 }
 
@@ -191,6 +198,21 @@ void tawcroot_mounts_attach(void)
     g_seen = 0;
 }
 
+/* flock serializes different processes sharing a table. Also exclude a
+ * simultaneous setns/unshare on another thread of this process: changing
+ * the view while a writer holds the old table's lock would corrupt both
+ * tables. Nested path translations keep the previous mirror. Never wait
+ * on another signal handler in this process. */
+static void release_view(int *held)
+{
+    if (*held) __atomic_store_n(&g_syncing, 0, __ATOMIC_RELEASE);
+}
+
+#define LOCK_VIEW() \
+    int held __attribute__((cleanup(release_view))) = \
+        !__atomic_exchange_n(&g_syncing, 1, __ATOMIC_ACQUIRE); \
+    if (!held) return TAWC_EBUSY
+
 /* The new table starts as a copy, so binds need no re-mirroring. The old
  * mapping stays: other threads may still be reading it. */
 long tawcroot_mounts_unshare(void)
@@ -198,6 +220,7 @@ long tawcroot_mounts_unshare(void)
     if (!g_tab) return TAWC_EPERM;
     if (!own_view()) return TAWC_EINVAL;   /* a CLONE_VM child shares our table */
     tawcroot_mounts_sync();
+    LOCK_VIEW();
     TAWCROOT_PATH_SCRATCH_AUTO(scratch);
     char *path = scratch->buf[1];
     uint32_t ns[2] = { (uint32_t)tawc_getpid(), 0 };
@@ -217,16 +240,155 @@ long tawcroot_mounts_unshare(void)
     }
     struct table *t = (struct table *)p;
     long lk = lock(2 /*LOCK_EX*/);
-    if (lk < 0) return lk;
+    if (lk < 0) {
+        tawc_munmap(t, sizeof *t);
+        (void)TAWC_RAW(TAWC_SYS_unlinkat, AT_FDCWD, (long)path, 0, 0, 0, 0);
+        return lk;
+    }
     for (int i = 0; i < MAX_MOUNTS; ++i)
         if (g_tab->e[i].id) g_tab->e[i].shared = 1;
     memcpy(t, g_tab, sizeof *t);
     tawc_close((int)lk);
     g_tab = t;
-    g_seen = t->gen;
+    g_seen = 0;
     tawcroot_namespace.mnt_ns[0] = ns[0];
     tawcroot_namespace.mnt_ns[1] = ns[1];
     return 0;
+}
+
+/* init keeps /proc/self/ns/mnt descriptors for the bootstrap and default
+ * views. Use O_PATH handles to this session's own tables. A real namespace
+ * fd, a different instance's table or a previous boot's fd cannot select
+ * a view. setns never calls the host kernel's setns. */
+static int mount_link(const char *path)
+{
+    if (!session() || !g_tab || !tawc_starts_with(path, "/proc/")) return 0;
+    const char *p = path + 6;
+    if (tawc_streq(p, "self/ns/mnt") || tawc_streq(p, "thread-self/ns/mnt")) return 1;
+    long pid = 0;
+    while (*p >= '0' && *p <= '9' && pid < INT32_MAX) pid = pid * 10 + *p++ - '0';
+    if (!pid || !tawc_streq(p, "/ns/mnt")) return 0;
+    long self = tawc_getpid();
+    return pid == self || (pid == 1 && self == tawcroot_namespace.init_pid);
+}
+
+static long open_view(int flags)
+{
+    TAWCROOT_PATH_SCRATCH_AUTO(s);
+    long e = table_path(s->buf[0], tawcroot_namespace.mnt_ns);
+    if (e) return e;
+    if (flags & (O_TRUNC | O_CREAT | O_DIRECTORY) || (flags & O_ACCMODE) != O_RDONLY)
+        return TAWC_EINVAL;
+    return tawc_openat(AT_FDCWD, s->buf[0], O_NOFOLLOW | O_PATH | (flags & O_CLOEXEC), 0);
+}
+
+long tawcroot_mounts_readlink(const char *path, char *out, size_t size)
+{
+    if (!mount_link(path)) return TAWC_ENOSYS;
+    long fd = open_view(O_CLOEXEC);
+    if (fd < 0) return fd;
+    struct stat st;
+    long e = TAWC_RAW(TAWC_SYS_fstat, fd, (long)&st, 0, 0, 0, 0);
+    tawc_close((int)fd);
+    if (e) return e;
+    char name[48] = "mnt:[";
+    size_t n = 5;
+    if (tawc_str_append_dec(name, sizeof name, &n, (long)st.st_ino) ||
+        tawc_str_append(name, sizeof name, &n, "]")) return TAWC_EINVAL;
+    if (n > size) n = size;
+    e = tawc_copy_to_guest(out, name, n);
+    return e ? e : (long)n;
+}
+
+static long identify_view(int fd, uint32_t ns[2])
+{
+    TAWCROOT_PATH_SCRATCH_AUTO(s);
+    char *path = s->buf[0], *expected = s->buf[1];
+    if (tawc_fcntl(fd, F_GETFD, 0) < 0) return TAWC_EBADF;
+    if (tawcroot_proc_fd_to_host_path(fd, path, TAWCROOT_PATH_SCRATCH_SIZE) < 0 ||
+        !tawcroot_store_host_path_len || !tawc_starts_with(path, tawcroot_store_host_path))
+        return TAWC_EPERM;
+    const char *p = path + tawcroot_store_host_path_len;
+    if (tawc_starts_with(p, "/mntns/")) {
+        p += 7;
+        for (int k = 0; k < 2; ++k) {
+            uint64_t v = 0;
+            while (*p >= '0' && *p <= '9') {
+                v = v * 10 + *p++ - '0';
+                if (v > INT32_MAX) return TAWC_EINVAL;
+            }
+            if (!v || (!k && *p++ != '.')) return TAWC_EINVAL;
+            ns[k] = (uint32_t)v;
+        }
+    }
+    if (table_path(expected, ns) || !tawc_streq(path, expected)) return TAWC_EPERM;
+    /* The kernel path lookup above includes "(deleted)" for stale fds.
+     * Also check the inode against the live table before mapping it. */
+    long opened = tawc_openat(AT_FDCWD, expected, O_RDWR | O_NOFOLLOW | O_CLOEXEC, 0);
+    if (opened < 0) return opened;
+    struct stat a, b;
+    if (TAWC_RAW(TAWC_SYS_fstat, fd, (long)&a, 0, 0, 0, 0) ||
+        TAWC_RAW(TAWC_SYS_fstat, opened, (long)&b, 0, 0, 0, 0) ||
+        !S_ISREG(a.st_mode) || a.st_dev != b.st_dev || a.st_ino != b.st_ino ||
+        b.st_size != (long)sizeof(struct table)) {
+        tawc_close((int)opened);
+        return TAWC_EINVAL;
+    }
+    return opened;
+}
+
+/* Keep mappings stable while other threads might still read them. Reusing
+ * a view avoids one mmap per init service launch. Fork inherits this cache,
+ * exec rebuilds it from the session's validated descriptor paths. */
+static struct { uint32_t ns[2]; struct table *table; } views[32];
+
+static long switch_view(int fd)
+{
+    uint32_t ns[2] = {0};
+    long opened = identify_view(fd, ns);
+    if (opened < 0) return opened;
+    if (!memcmp(ns, tawcroot_namespace.mnt_ns, sizeof ns)) {
+        tawc_close((int)opened);
+        return 0;
+    }
+    unsigned i = 0;
+    while (i < sizeof views / sizeof views[0] && views[i].table &&
+           memcmp(views[i].ns, ns, sizeof ns)) ++i;
+    if (i == sizeof views / sizeof views[0]) {
+        tawc_close((int)opened);
+        return TAWC_ENOSPC;
+    }
+    if (!views[i].table) {
+        long p = tawc_mmap(0, sizeof(struct table), PROT_READ | PROT_WRITE,
+                           MAP_SHARED, (int)opened, 0);
+        if (p < 0 && p >= -4095) { tawc_close((int)opened); return p; }
+        if (((struct table *)p)->magic != MAGIC) {
+            tawc_munmap((void *)p, sizeof(struct table));
+            tawc_close((int)opened);
+            return TAWC_EINVAL;
+        }
+        memcpy(views[i].ns, ns, sizeof ns);
+        views[i].table = (struct table *)p;
+    }
+    tawc_close((int)opened);
+    memcpy(tawcroot_namespace.mnt_ns, ns, sizeof ns);
+    g_tab = views[i].table;
+    g_seen = 0;
+    return 0;
+}
+
+long tawcroot_mounts_setns(const tawcroot_syscall_args *a, ucontext_t *uc)
+{
+    (void)uc;
+    if (!session() || !g_tab) return TAWC_EPERM;
+    if ((a->b && a->b != CLONE_NEWNS) || !own_view()) return TAWC_EINVAL;
+    long e;
+    {
+        LOCK_VIEW();
+        e = switch_view((int)a->a);
+    }
+    if (!e) tawcroot_mounts_sync();
+    return e;
 }
 
 /* --- mirroring ---------------------------------------------------------- */
@@ -265,9 +427,6 @@ static void add(const struct entry *e)
 void tawcroot_mounts_sync(void)
 {
     if (!g_tab || __atomic_load_n(&g_tab->gen, __ATOMIC_ACQUIRE) == g_seen) return;
-    /* A mount op in flight holds the table lock; its own translations
-     * use the view it synced before taking it. */
-    if (__atomic_load_n(&g_mounting, __ATOMIC_ACQUIRE)) return;
     /* One mirroring thread at a time; the others route through the
      * previous view until it is done. */
     if (!own_view()) return;
@@ -279,7 +438,9 @@ void tawcroot_mounts_sync(void)
             struct tawcroot_bind *b = &tawcroot_binds[i];
             if (!b->mount_id || !b->active) continue;
             const struct entry *e = find_id(b->mount_id);
-            if (!e || !tawc_streq(e->dst, b->dst) || e->ro != (uint32_t)b->read_only) drop(b);
+            /* Ids and destinations can coincide after an unshare. */
+            if (!e || !tawc_streq(e->dst, b->dst) || !tawc_streq(e->src, b->src) ||
+                e->ro != (uint32_t)b->read_only) drop(b);
         }
         for (int i = 0; i < MAX_MOUNTS; ++i) {
             const struct entry *e = &g_tab->e[i];
@@ -442,6 +603,31 @@ static long bind_submounts(const char *gsource, const char *abs, uint32_t first,
     return 0;
 }
 
+static int under(const char *p, size_t pl, const char *c);
+
+/* Validate the entire subtree before changing any destination. */
+static long move_entry(int i, const char *from, const char *to)
+{
+    size_t src = tawc_strlen(from + 1), dst = tawc_strlen(to + 1);
+    if (!dst || under(from + 1, src, to + 1)) return TAWC_EINVAL;
+    if (at(to) >= 0) return TAWC_EBUSY;
+    for (int pass = 0; pass < 2; ++pass) {
+        for (int j = 0; j < MAX_MOUNTS; ++j) {
+            struct entry *m = &g_tab->e[j];
+            if (j != i && (!m->id || !under(from + 1, src, m->dst))) continue;
+            size_t tail = tawc_strlen(m->dst) - src;
+            if (!pass) {
+                if (dst + tail >= sizeof m->dst) return TAWC_ENAMETOOLONG;
+                continue;
+            }
+            memmove(m->dst + dst, m->dst + src, tail + 1);
+            memcpy(m->dst, to + 1, dst);
+        }
+    }
+    bump();
+    return 0;
+}
+
 static long do_mount(const char *gsource, const char *gtarget, const char *gtype,
                      unsigned long flags, const char *gdata, char *abs, char *buf)
 {
@@ -463,11 +649,7 @@ static long do_mount(const char *gsource, const char *gtarget, const char *gtype
         if (i < 0) return TAWC_EINVAL;
         e = guest_target(gtarget, abs, 1);
         if (e) return e;
-        if (!abs[1]) return TAWC_EINVAL;
-        if (tawc_str_copy(g_tab->e[i].dst, sizeof g_tab->e[i].dst, abs + 1) < 0)
-            return TAWC_ENAMETOOLONG;
-        bump();
-        return 0;
+        return move_entry(i, buf, abs);
     }
     if (flags & MS_BIND) {
         long e = host_source(gsource, buf);
@@ -521,13 +703,98 @@ long tawcroot_mounts_mount(const char *gsource, const char *gtarget, const char 
         return 0;
     TAWCROOT_PATH_SCRATCH_AUTO(scratch);
     tawcroot_mounts_sync();
-    __atomic_add_fetch(&g_mounting, 1, __ATOMIC_ACQUIRE);
+    LOCK_VIEW();
     long fd = lock(2 /*LOCK_EX*/);
     long e = fd < 0 ? fd :
         do_mount(gsource, gtarget, gtype, flags, gdata, scratch->buf[2], scratch->buf[3]);
     if (fd >= 0) tawc_close((int)fd);
-    __atomic_sub_fetch(&g_mounting, 1, __ATOMIC_RELEASE);
     if (!e) notify();
+    return e;
+}
+
+/* Linux's fd-based mount API, restricted to the current emulated table.
+ * Detached trees, propagation and attribute bits we cannot enforce fail
+ * explicitly. No mount syscall is forwarded to the host. */
+enum {
+    TREE_CLONE = 1, MOVE_FROM_EMPTY = 4, MOVE_TO_EMPTY = 0x40,
+    ATTR_RDONLY = 1, ATTR_RECURSIVE = 0x8000,
+};
+
+static long mount_target_at(int dir, const char *guest, int empty, char *out)
+{
+    TAWCROOT_PATH_SCRATCH_AUTO(s);
+    char *name = s->buf[0], *base = s->buf[1];
+    const size_t cap = TAWCROOT_PATH_SCRATCH_SIZE;
+    long n = tawc_copy_string_from_guest(name, cap, guest);
+    if (n < 0) return n;
+    if (!n && !empty) return TAWC_ENOENT;
+    if (*name == '/' || dir == AT_FDCWD)
+        return guest_target(n ? name : ".", out, 1);
+    struct stat st;
+    long e = TAWC_RAW(TAWC_SYS_fstat, dir, (long)&st, 0, 0, 0, 0);
+    if (e < 0) return e;
+    if (n && !S_ISDIR(st.st_mode)) return TAWC_ENOTDIR;
+    e = tawcroot_fd_to_guest_abs(dir, base, cap);
+    if (e < 0) return e;
+    size_t len = tawc_strlen(base);
+    if (n && (tawc_str_append(base, cap, &len, "/") ||
+              tawc_str_append(base, cap, &len, name))) return TAWC_ENAMETOOLONG;
+    return guest_target(base, out, 1);
+}
+
+static long set_attributes(int i, const tawcroot_syscall_args *a)
+{
+    struct { uint64_t set, clear, propagation, userns; } attr;
+    if (a->e != sizeof attr) return TAWC_EINVAL;
+    long e = tawc_copy_from_guest(&attr, sizeof attr, (const void *)a->d);
+    if (e) return e;
+    if (attr.set & attr.clear) return TAWC_EINVAL;
+    if (((attr.set | attr.clear) & ~(uint64_t)ATTR_RDONLY) || attr.propagation)
+        return TAWC_EOPNOTSUPP;
+    if (!(attr.set | attr.clear)) return 0;
+    const char *dst = g_tab->e[i].dst;
+    size_t len = tawc_strlen(dst);
+    for (int j = 0; j < MAX_MOUNTS; ++j) {
+        struct entry *m = &g_tab->e[j];
+        if (j == i || (m->id && (a->c & ATTR_RECURSIVE) && under(dst, len, m->dst)))
+            m->ro = !!attr.set;
+    }
+    bump();
+    return 0;
+}
+
+long tawcroot_mounts_modern(const tawcroot_syscall_args *a, ucontext_t *uc)
+{
+    (void)uc;
+    if (!session() || !g_tab) return TAWC_ENOSYS;
+    int empty = a->c & AT_EMPTY_PATH;
+    if (a->nr == TAWC_SYS_open_tree) {
+        if (a->c & TREE_CLONE) return TAWC_ENOSYS;
+        if (a->c & ~(AT_EMPTY_PATH | O_CLOEXEC)) return TAWC_EINVAL;
+    } else if (a->nr == TAWC_SYS_move_mount) {
+        if (a->e & ~(MOVE_FROM_EMPTY | MOVE_TO_EMPTY)) return TAWC_EINVAL;
+        empty = a->e & MOVE_FROM_EMPTY;
+    } else if (a->nr != TAWC_SYS_mount_setattr ||
+               (a->c & ~(AT_EMPTY_PATH | ATTR_RECURSIVE))) return TAWC_EINVAL;
+
+    TAWCROOT_PATH_SCRATCH_AUTO(s);
+    char *from = s->buf[0], *to = s->buf[1];
+    tawcroot_mounts_sync();
+    LOCK_VIEW();
+    long e = mount_target_at((int)a->a, (const char *)a->b, empty, from);
+    if (!e && a->nr == TAWC_SYS_move_mount)
+        e = mount_target_at((int)a->c, (const char *)a->d, a->e & MOVE_TO_EMPTY, to);
+    if (e) return e;
+    long fd = lock(2 /*LOCK_EX*/);
+    if (fd < 0) return fd;
+    int i = at(from);
+    if (i < 0) e = TAWC_EINVAL;
+    else if (a->nr == TAWC_SYS_open_tree)
+        e = tawc_openat(AT_FDCWD, g_tab->e[i].src, O_PATH | O_NOFOLLOW | (a->c & O_CLOEXEC), 0);
+    else if (a->nr == TAWC_SYS_move_mount) e = move_entry(i, from, to);
+    else e = set_attributes(i, a);
+    tawc_close((int)fd);
+    if (!e && a->nr != TAWC_SYS_open_tree) notify();
     return e;
 }
 
@@ -538,6 +805,7 @@ long tawcroot_mounts_umount(const char *gtarget, int flags)
     TAWCROOT_PATH_SCRATCH_AUTO(scratch);
     char *abs = scratch->buf[2], *dead = scratch->buf[3];
     tawcroot_mounts_sync();
+    LOCK_VIEW();
     long e = guest_target(gtarget, abs, 1);
     if (e) return e == TAWC_ENOENT ? e : TAWC_ENOSYS;
     long fd = lock(2 /*LOCK_EX*/);
@@ -820,6 +1088,7 @@ static long render(int out, int info)
 
 long tawcroot_mounts_proc_open(const char *path, int flags)
 {
+    if (mount_link(path)) return open_view(flags);
     if (!session() || !tawc_starts_with(path, "/proc/") || (flags & O_ACCMODE) != O_RDONLY ||
         (flags & (O_PATH | O_DIRECTORY)))
         return TAWC_ENOSYS;

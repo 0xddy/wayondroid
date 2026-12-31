@@ -29,7 +29,7 @@ int tawcroot_could_be_proc_relative(const char *p)
 	static const char *const leaves[] = {
 		"maps", "stat", "version", "uptime", "loadavg", "devices",
 		"tcp", "tcp6", "overflowuid", "overflowgid",
-		"exe", "cwd", "root",
+		"exe", "cwd", "root", "mnt", "mountinfo", "mounts",
 	};
 	const char *leaf = p;
 	for (const char *q = p; *q; q++)

@@ -13,6 +13,9 @@ void tawcroot_mounts_sync(void);
 /* unshare(CLONE_NEWNS): this process (and later forks and execs) moves
  * to a private copy of its mount table. 0 or -errno. */
 long tawcroot_mounts_unshare(void);
+long tawcroot_mounts_modern(const tawcroot_syscall_args *a, ucontext_t *uc);
+long tawcroot_mounts_setns(const tawcroot_syscall_args *a, ucontext_t *uc);
+long tawcroot_mounts_readlink(const char *path, char *out, size_t size);
 
 /* mount(2)/umount2(2) in an init session. Guest pointers. */
 long tawcroot_mounts_mount(const char *source, const char *target,

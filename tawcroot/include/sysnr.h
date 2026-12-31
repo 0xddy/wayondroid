@@ -8,6 +8,11 @@
 
 #pragma once
 
+/* Shared Linux numbers on both supported architectures. */
+#define TAWC_SYS_open_tree     428
+#define TAWC_SYS_move_mount    429
+#define TAWC_SYS_mount_setattr 442
+
 #if defined(__aarch64__)
 # define TAWC_SYS_read           63
 # define TAWC_SYS_write          64

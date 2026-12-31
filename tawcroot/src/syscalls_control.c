@@ -409,10 +409,13 @@ void tawcroot_control_register(void)
 	if (TAWC_RAW(TAWC_SYS_waitid, 3 /* P_PIDFD */, -1, 0,
 	             5 /* WEXITED | WNOHANG */, 0, 0) == TAWC_EINVAL)
 		tawcroot_dispatch_install(TAWC_SYS_pidfd_open, tawcroot_deny_enosys);
-	/* The new mount API and statmount/listmount would act on host
+	tawcroot_dispatch_install(TAWC_SYS_open_tree,     tawcroot_mounts_modern);
+	tawcroot_dispatch_install(TAWC_SYS_move_mount,    tawcroot_mounts_modern);
+	tawcroot_dispatch_install(TAWC_SYS_mount_setattr, tawcroot_mounts_modern);
+	/* The remaining new mount API and statmount/listmount would act on host
 	 * paths and mounts; ENOSYS sends callers (systemd, libmount) back
 	 * to mount(2) and /proc/self/mountinfo, which we emulate. */
-	static const int new_mount_api[] = { 428, 429, 430, 431, 432, 433, 442, 457, 458 };
+	static const int new_mount_api[] = { 430, 431, 432, 433, 457, 458 };
 	for (size_t i = 0; i < sizeof new_mount_api / sizeof new_mount_api[0]; i++)
 		tawcroot_dispatch_install(new_mount_api[i], tawcroot_deny_enosys);
 	tawcroot_dispatch_install(TAWC_SYS_seccomp,         handle_seccomp);
@@ -461,21 +464,10 @@ void tawcroot_control_register(void)
 	tawcroot_dispatch_install(TAWC_SYS_alarm,           handle_alarm);
 #endif
 
-	/* Defense-in-depth denials. Trapped so the guest can't mutate kernel
-	 * state our path-translation layer assumes is fixed: pivot_root would
-	 * desync our root-relative bookkeeping (we don't model mounts, so the
-	 * "pivot the rootfs onto a sibling mount" semantics have nothing to
-	 * pivot to); kernel mount/umount2 would tear down our setup binds (/dev/shm,
-	 * /proc, libhybris stage); unshare/setns would hand the guest a
-	 * namespace where our fd-relative /proc walks no longer name what we
-	 * think they name. Lying with -EPERM is the same posture proot takes.
-	 *
-	 * chroot is NOT in this list — it has its own handler in chroot.c
-	 * that swaps the root-view bookkeeping. mount only accepts the bounded
-	 * process-local bind operation; real mounts stay denied, except that an
-	 * --init session's mount/umount2 succeed as no-ops (handle_mount). */
+	/* Kernel mounts and real namespace changes stay forbidden. Init
+	 * sessions can switch between their own emulated mount tables. */
 	tawcroot_dispatch_install(TAWC_SYS_pivot_root,      tawcroot_deny_eperm);
 	tawcroot_dispatch_install(TAWC_SYS_mount,           handle_mount);
 	tawcroot_dispatch_install(TAWC_SYS_umount2,         handle_umount);
-	tawcroot_dispatch_install(TAWC_SYS_setns,           tawcroot_deny_eperm);
+	tawcroot_dispatch_install(TAWC_SYS_setns,           tawcroot_mounts_setns);
 }
