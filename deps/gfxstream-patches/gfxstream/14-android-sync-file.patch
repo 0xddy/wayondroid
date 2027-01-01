@@ -1,0 +1,125 @@
+--- a/host/virtio_gpu_gfxstream_renderer.cpp
++++ b/host/virtio_gpu_gfxstream_renderer.cpp
+@@ -68,15 +68,9 @@
+         &features, EglOnEgl,
+         rendererFlags & STREAM_RENDERER_FLAGS_USE_EGL_BIT ||
+         gfxstream::base::getEnvironmentVariable("ANDROID_EGL_ON_EGL") == "1");
+-    // The bundled Android Kumquat transport cannot carry every SYNC_FD
+-    // payload (in particular the already-signalled -1 sentinel). Use the
+-    // virtio timeline end to end, including the guest capability query.
+-#ifdef __ANDROID__
+-    GFXSTREAM_SET_BOOL_FEATURE_ON_CONDITION(&features, VulkanExternalSync, false);
+-#else
++    // Android negotiates each SYNC_FD export before queue submission.
+     GFXSTREAM_SET_BOOL_FEATURE_ON_CONDITION(&features, VulkanExternalSync,
+                                        rendererFlags & STREAM_RENDERER_FLAGS_VULKAN_EXTERNAL_SYNC);
+-#endif
+     GFXSTREAM_SET_BOOL_FEATURE_ON_CONDITION(
+         &features, GlAsyncSwap, false);
+     GFXSTREAM_SET_BOOL_FEATURE_ON_CONDITION(
+--- a/host/vulkan/vk_decoder_internal_structs.h
++++ b/host/vulkan/vk_decoder_internal_structs.h
+@@ -484,6 +484,7 @@
+     bool isSignaled{false};        // only valid for binary semaphore
+     uint64_t lastSignalValue = 0;  // Only valid when the virtual queue feature is enabled
+     bool isTimelineSemaphore = false;
++    bool exportsSyncFd = false;
+
+     void onQueueSubmissionSignal() {
+         // From
+--- a/host/vulkan/vk_decoder_global_state.cpp
++++ b/host/vulkan/vk_decoder_global_state.cpp
+@@ -3588,7 +3588,15 @@
+          *  We just don't support this here since neither Android or Zink use this feature
+          *  with timeline semaphores yet.
+          */
+-        if (m_vkEmulation->getFeatures().VulkanExternalSync.enabled() && !timelineSemaphore) {
++        bool exportRequested = true;
++#ifdef __ANDROID__
++        // Avoid creating exportable semaphores for internal GPU dependencies.
++        const auto* exportInfo = vk_find_struct<VkExportSemaphoreCreateInfo>(pCreateInfo);
++        exportRequested = exportInfo &&
++            (exportInfo->handleTypes & VK_EXTERNAL_SEMAPHORE_HANDLE_TYPE_SYNC_FD_BIT);
++#endif
++        if (exportRequested && m_vkEmulation->getFeatures().VulkanExternalSync.enabled() &&
++            !timelineSemaphore) {
+             localExportSemaphoreCi.sType = VK_STRUCTURE_TYPE_EXPORT_SEMAPHORE_CREATE_INFO;
+             localExportSemaphoreCi.pNext = nullptr;
+
+@@ -3615,6 +3623,11 @@
+                 }
+             }
+
++#ifdef __ANDROID__
++            // Opaque descriptors are not Android sync files.
++            if (localExportSemaphoreCi.handleTypes != VK_EXTERNAL_SEMAPHORE_HANDLE_TYPE_SYNC_FD_BIT)
++                localExportSemaphoreCi.handleTypes = 0;
++#endif
+             if (localExportSemaphoreCi.handleTypes)
+                 vk_append_struct(&structChainIter, &localExportSemaphoreCi);
+         }
+@@ -3629,6 +3642,8 @@
+         auto& semaphoreInfo = mSemaphoreInfo[*pSemaphore];
+         semaphoreInfo.device = device;
+         semaphoreInfo.isTimelineSemaphore = timelineSemaphore;
++        semaphoreInfo.exportsSyncFd =
++            localExportSemaphoreCi.handleTypes == VK_EXTERNAL_SEMAPHORE_HANDLE_TYPE_SYNC_FD_BIT;
+         semaphoreInfo.lastSignalValue = initialValue;
+
+         *pSemaphore = new_boxed_non_dispatchable_VkSemaphore(*pSemaphore);
+@@ -3983,6 +3998,18 @@
+                 flagBits = VK_EXTERNAL_SEMAPHORE_HANDLE_TYPE_OPAQUE_FD_BIT;
+             }
+
++#ifdef __ANDROID__
++            // UINT64_MAX is outside the guest's 32-bit sync ID space. Check
++            // the actual device and the specific semaphore once at creation,
++            // before any submission. This query never consumes a payload.
++            auto* info = gfxstream::base::find(mSemaphoreInfo, semaphore);
++            if (!info || info->device != device || !info->exportsSyncFd ||
++                flagBits != VK_EXTERNAL_SEMAPHORE_HANDLE_TYPE_SYNC_FD_BIT ||
++                !deviceInfo->virtioGpuContextId || !vk->vkGetSemaphoreFdKHR ||
++                !hasDeviceExtension(device, VK_KHR_EXTERNAL_SEMAPHORE_FD_EXTENSION_NAME))
++                return VK_ERROR_FEATURE_NOT_PRESENT;
++            if (syncId == UINT64_MAX) return VK_SUCCESS;
++#endif
+             if (!deviceInfo->virtioGpuContextId) {
+                 GFXSTREAM_ERROR("VkDevice:%p is missing virtio gpu context id.", device);
+                 return VK_ERROR_OUT_OF_HOST_MEMORY;
+@@ -3998,6 +4025,17 @@
+             return result;
+         }
+
++#ifdef __ANDROID__
++        // SYNC_FD export consumes the binary signal. Never put a negative
++        // descriptor into a Rust OwnedDescriptor or an SCM_RIGHTS message.
++        {
++            std::lock_guard<std::mutex> lock(mMutex);
++            if (auto* info = gfxstream::base::find(mSemaphoreInfo, semaphore))
++                info->onQueueSubmissionWait();
++        }
++        if (handle == -1) return VK_EVENT_SET;
++        if (handle < 0) return VK_ERROR_INVALID_EXTERNAL_HANDLE;
++#endif
+         ManagedDescriptor descriptor(handle);
+         if (!ExternalObjectManager::get()->addSyncDescriptorInfo(
+                 virtioGpuContextId, syncId, std::move(descriptor), /*streamHandleType*/ 0))
+@@ -7954,8 +7992,9 @@
+         }
+
+         if (m_vkEmulation->getFeatures().VulkanExternalSync.enabled()) {
+-            // Cannot forward this call to driver because nVidia linux driver crahses on it.
++            // Android negotiates only SYNC_FD; do not advertise opaque handles.
+             switch (pExternalSemaphoreInfo->handleType) {
++#ifndef __ANDROID__
+                 case VK_EXTERNAL_SEMAPHORE_HANDLE_TYPE_OPAQUE_FD_BIT:
+                     pExternalSemaphoreProperties->exportFromImportedHandleTypes =
+                         VK_EXTERNAL_SEMAPHORE_HANDLE_TYPE_OPAQUE_FD_BIT;
+@@ -7965,6 +8004,7 @@
+                         VK_EXTERNAL_SEMAPHORE_FEATURE_EXPORTABLE_BIT |
+                         VK_EXTERNAL_SEMAPHORE_FEATURE_IMPORTABLE_BIT;
+                     return;
++#endif
+                 case VK_EXTERNAL_SEMAPHORE_HANDLE_TYPE_SYNC_FD_BIT:
+                     pExternalSemaphoreProperties->exportFromImportedHandleTypes =
+                         VK_EXTERNAL_SEMAPHORE_HANDLE_TYPE_SYNC_FD_BIT;

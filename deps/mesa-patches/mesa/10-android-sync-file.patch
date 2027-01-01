@@ -1,0 +1,169 @@
+--- a/src/gfxstream/guest/vulkan_enc/ResourceTracker.h
++++ b/src/gfxstream/guest/vulkan_enc/ResourceTracker.h
+@@ -790,6 +790,7 @@
+
+     struct VkSemaphore_Info {
+         VkDevice device;
++        bool exportsSyncFd = false;
+         zx_handle_t eventHandle = ZX_HANDLE_INVALID;
+         zx_koid_t eventKoid = ZX_KOID_INVALID;
+         std::optional<int> syncFd = {};
+--- a/src/gfxstream/guest/vulkan_enc/ResourceTracker.cpp
++++ b/src/gfxstream/guest/vulkan_enc/ResourceTracker.cpp
+@@ -5809,7 +5809,9 @@
+     bool exportSyncFd = exportSemaphoreInfoPtr && (exportSemaphoreInfoPtr->handleTypes &
+                                                    VK_EXTERNAL_SEMAPHORE_HANDLE_TYPE_SYNC_FD_BIT);
+
+-    if (exportSyncFd) {
++    const bool requestSyncFd = exportSyncFd && mCaps.params[kParamFencePassing] &&
++                               mCaps.vulkanCapset.externalSync;
++    if (exportSyncFd && !requestSyncFd) {
+         finalCreateInfo.pNext = nullptr;
+         // If we have timeline semaphores externally, leave it there.
+         const VkSemaphoreTypeCreateInfo* typeCi =
+@@ -5819,6 +5821,23 @@
+ #endif
+     input_result = enc->vkCreateSemaphore(device, &finalCreateInfo, pAllocator, pSemaphore,
+                                           true /* do lock */);
++    if (input_result != VK_SUCCESS) return input_result;
++
++#if defined(VK_USE_PLATFORM_ANDROID_KHR) || DETECT_OS_LINUX
++    // Reserve the out-of-band 64-bit ID for capability negotiation. Never
++    // switch transports after submission, which could consume a signal twice.
++    bool exportsSyncFd = false;
++    if (requestSyncFd) {
++        VkResult capability = enc->vkGetSemaphoreGOOGLE(device, *pSemaphore, UINT64_MAX, true);
++        if (capability == VK_SUCCESS) {
++            exportsSyncFd = true;
++        } else if (capability != VK_ERROR_FEATURE_NOT_PRESENT) {
++            enc->vkDestroySemaphore(device, *pSemaphore, pAllocator, true);
++            *pSemaphore = VK_NULL_HANDLE;
++            return capability;
++        }
++    }
++#endif
+
+     zx_handle_t event_handle = ZX_HANDLE_INVALID;
+
+@@ -5843,8 +5862,11 @@
+
+ #if defined(VK_USE_PLATFORM_ANDROID_KHR) || DETECT_OS_LINUX
+     if (exportSyncFd) {
+-        if (mFeatureInfo.hasVirtioGpuNativeSync &&
+-            !(mCaps.params[kParamFencePassing] && mCaps.vulkanCapset.externalSync)) {
++        info.exportsSyncFd = exportsSyncFd;
++        // The host will signal this binary semaphore itself. Leaving syncFd
++        // empty keeps it in QueueSubmit and avoids the emulated post-wait.
++        if (exportsSyncFd) return VK_SUCCESS;
++        if (mFeatureInfo.hasVirtioGpuNativeSync) {
+             VkResult result;
+             int64_t osHandle;
+             uint64_t hostFenceHandle = get_host_u64_VkSemaphore(*pSemaphore);
+@@ -5892,12 +5914,24 @@
+     bool getSyncFd = pGetFdInfo->handleType & VK_EXTERNAL_SEMAPHORE_HANDLE_TYPE_SYNC_FD_BIT;
+
+     if (getSyncFd) {
+-        if (mCaps.params[kParamFencePassing] && mCaps.vulkanCapset.externalSync) {
++        bool nativeExport;
++        {
++            std::lock_guard<std::recursive_mutex> lock(mLock);
++            auto it = info_VkSemaphore.find(pGetFdInfo->semaphore);
++            if (it == info_VkSemaphore.end()) return VK_ERROR_INVALID_EXTERNAL_HANDLE;
++            nativeExport = it->second.exportsSyncFd && !it->second.syncFd;
++        }
++        if (nativeExport) {
+             uint64_t syncId = ++mAtomicId;
+             int64_t osHandle = -1;
+
+             VkResult result = enc->vkGetSemaphoreGOOGLE(device, pGetFdInfo->semaphore, syncId,
+                                                         true /* do lock */);
++            if (result == VK_EVENT_SET) {
++                // The host driver returned a signalled SYNC_FD (-1).
++                *pFd = -1;
++                return VK_SUCCESS;
++            }
+             if (result != VK_SUCCESS) {
+                 mesa_loge("unable to get the semaphore");
+                 return result;
+@@ -5909,6 +5943,7 @@
+                 return result;
+             }
+
++            if (osHandle < 0) return VK_ERROR_INVALID_EXTERNAL_HANDLE;
+             *pFd = (int)osHandle;
+             return VK_SUCCESS;
+         } else {
+@@ -6480,7 +6515,7 @@
+         // https://registry.khronos.org/vulkan/specs/1.3-extensions/man/html/VkImportSemaphoreFdInfoKHR.html
+         // fd == -1 is treated as already signaled
+         if (fd != -1) {
+-            mSyncHelper->wait(fd, 3000);
++            if (mSyncHelper->wait(fd, 3000) != 0) return VK_ERROR_DEVICE_LOST;
+ #if GFXSTREAM_SYNC_DEBUG
+             mSyncHelper->debugPrint(fd);
+ #endif
+--- a/src/gfxstream/guest/platform/kumquat/VirtGpuKumquatSync.cpp
++++ b/src/gfxstream/guest/platform/kumquat/VirtGpuKumquatSync.cpp
+@@ -5,6 +5,9 @@
+
+ #include "VirtGpuKumquatSync.h"
+
++#include <errno.h>
++#include <poll.h>
++#include <chrono>
+ #include <unistd.h>
+
+ namespace gfxstream {
+@@ -12,24 +15,36 @@
+ VirtGpuKumquatSyncHelper::VirtGpuKumquatSyncHelper() {}
+
+ int VirtGpuKumquatSyncHelper::wait(int syncFd, int timeoutMilliseconds) {
+-    (void)timeoutMilliseconds;
+-    // So far, syncfds are EventFd in the Kumquat layer. This may change
+-    uint64_t count = 1;
+-    ssize_t bytes_read = read(syncFd, &count, sizeof(count));
+-
+-    if (bytes_read < 0) {
+-        return bytes_read;
++    // A Linux sync_file is pollable but not readable. Observing readiness
++    // without consuming an eventfd also preserves the signal for all dup()s.
++    if (syncFd < 0) {
++        errno = EBADF;
++        return -1;
+     }
+-
+-    // A successful read decrements the eventfd's counter to zero.  In
+-    // case the eventfd is waited on again, or a dup is waited on, we
+-    // have to write to the eventfd for the next read.
+-    ssize_t bytes_written = write(syncFd, &count, sizeof(count));
+-    if (bytes_written < 0) {
+-        return bytes_written;
++    using namespace std::chrono;
++    const auto deadline = steady_clock::now() + milliseconds(timeoutMilliseconds);
++    int remaining = timeoutMilliseconds;
++    pollfd fd{syncFd, POLLIN, 0};
++    for (;;) {
++        const int rc = poll(&fd, 1, remaining);
++        if (rc > 0) {
++            if ((fd.revents & (POLLERR | POLLNVAL)) == 0 && (fd.revents & POLLIN)) return 0;
++            errno = (fd.revents & POLLNVAL) ? EBADF : EIO;
++            return -1;
++        }
++        if (rc == 0) {
++            errno = ETIMEDOUT;
++            return -1;
++        }
++        if (errno != EINTR) return -1;
++        if (timeoutMilliseconds < 0) continue;
++        const auto left = deadline - steady_clock::now();
++        if (left <= steady_clock::duration::zero()) {
++            errno = ETIMEDOUT;
++            return -1;
++        }
++        remaining = static_cast<int>(ceil<milliseconds>(left).count());
+     }
+-
+-    return 0;
+ }
+
+ int VirtGpuKumquatSyncHelper::dup(int syncFd) { return ::dup(syncFd); }
