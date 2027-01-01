@@ -117,6 +117,24 @@
      }
 --- a/host/frame_buffer.cpp
 +++ b/host/frame_buffer.cpp
+@@ -2251,7 +2251,7 @@
+         markOpened(&c->second);
+     }
+
+-    uint64_t puid = tInfo ? tInfo->m_puid : 0;
++    uint64_t puid = tInfo ? tInfo->m_puid.load() : 0;
+     if (puid) {
+         m_procOwnedColorBuffers[puid].insert(p_colorbuffer);
+     }
+@@ -2270,7 +2270,7 @@
+     std::vector<HandleType> toCleanup;
+
+     AutoLock mutex(m_lock);
+-    uint64_t puid = tInfo ? tInfo->m_puid : 0;
++    uint64_t puid = tInfo ? tInfo->m_puid.load() : 0;
+     if (puid) {
+         auto ite = m_procOwnedColorBuffers.find(puid);
+         if (ite != m_procOwnedColorBuffers.end()) {
 @@ -2429,22 +2429,7 @@
  }
 
