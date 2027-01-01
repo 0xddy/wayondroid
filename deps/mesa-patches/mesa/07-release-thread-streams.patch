@@ -1,0 +1,64 @@
+From: OpenDroid
+Origin: own
+
+Release the per-thread stream without invalidating outstanding queue encoders.
+
+diff --git a/src/gfxstream/guest/connection-manager/GfxStreamConnectionManager.cpp b/src/gfxstream/guest/connection-manager/GfxStreamConnectionManager.cpp
+--- a/src/gfxstream/guest/connection-manager/GfxStreamConnectionManager.cpp
++++ b/src/gfxstream/guest/connection-manager/GfxStreamConnectionManager.cpp
+@@ -86,7 +86,12 @@
+                                                        VirtGpuCapset capset)
+     : mTransportType(type), mCapset(capset) {}
+
+-GfxStreamConnectionManager::~GfxStreamConnectionManager() {}
++GfxStreamConnectionManager::~GfxStreamConnectionManager() {
++    // The manager owns the initial stream reference. Tear down connections
++    // first so that their encoders can finish using the stream.
++    mConnections.clear();
++    if (mStream) mStream->decRef();
++}
+
+ bool GfxStreamConnectionManager::initialize() {
+     switch (mTransportType) {
+diff --git a/src/gfxstream/guest/vulkan_enc/GfxStreamVulkanConnection.cpp b/src/gfxstream/guest/vulkan_enc/GfxStreamVulkanConnection.cpp
+--- a/src/gfxstream/guest/vulkan_enc/GfxStreamVulkanConnection.cpp
++++ b/src/gfxstream/guest/vulkan_enc/GfxStreamVulkanConnection.cpp
+@@ -9,6 +9,10 @@
+     mVkEnc = std::make_unique<gfxstream::vk::VkEncoder>(stream);
+ }
+
+-GfxStreamVulkanConnection::~GfxStreamVulkanConnection() {}
++GfxStreamVulkanConnection::~GfxStreamVulkanConnection() {
++    // A queue or command buffer can outlive the thread which created it.
++    // Drop our reference instead of unconditionally deleting its encoder.
++    if (auto* encoder = mVkEnc.release()) encoder->decRef();
++}
+
+ void* GfxStreamVulkanConnection::getEncoder() { return mVkEnc.get(); }
+diff --git a/src/gfxstream/guest/vulkan_enc/ResourceTracker.cpp b/src/gfxstream/guest/vulkan_enc/ResourceTracker.cpp
+--- a/src/gfxstream/guest/vulkan_enc/ResourceTracker.cpp
++++ b/src/gfxstream/guest/vulkan_enc/ResourceTracker.cpp
+@@ -1022,9 +1022,8 @@
+     currentEncoder->vkCommandBufferHostSyncGOOGLE(commandBuffer, true, oldSeq + 2,
+                                                   true /* do lock */);
+
+-    if (lastEncoder->decRef()) {
+-        cb->lastUsedEncoder = nullptr;
+-    }
++    // lastUsedEncoder already holds the new encoder.
++    lastEncoder->decRef();
+     return 0;
+ }
+
+@@ -6126,9 +6125,8 @@
+     lastEncoder->flush();
+     currentEncoder->vkQueueHostSyncGOOGLE(queue, true, oldSeq + 2, true /* do lock */);
+
+-    if (lastEncoder->decRef()) {
+-        q->lastUsedEncoder = nullptr;
+-    }
++    // lastUsedEncoder already holds the new encoder.
++    lastEncoder->decRef();
+
+     return 0;
+ }
