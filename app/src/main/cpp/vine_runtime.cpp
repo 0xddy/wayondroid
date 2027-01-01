@@ -19,7 +19,7 @@
 namespace {
 
 std::mutex g_mutex;
-std::unordered_map<jlong, std::unique_ptr<vine::display::DisplayBridge>> g_displays;
+std::unordered_map<jlong, std::shared_ptr<vine::display::DisplayBridge>> g_displays;
 jlong g_next_display = 1;
 
 std::string j2s(JNIEnv* env, jstring js) {
@@ -32,13 +32,47 @@ std::string j2s(JNIEnv* env, jstring js) {
 
 jstring s2j(JNIEnv* env, const std::string& s) { return env->NewStringUTF(s.c_str()); }
 
-// Looks up a display and runs fn on it while the registry lock is held, so closeDisplay can't free it mid-call
+// Only registry operations take the global lock. Each in-flight call owns its display.
 template <typename Fn>
 auto with_display(jlong handle, Fn fn, decltype(fn(std::declval<vine::display::DisplayBridge&>())) fallback) {
-    std::lock_guard<std::mutex> lock(g_mutex);
-    auto it = g_displays.find(handle);
-    return it == g_displays.end() ? fallback : fn(*it->second);
+    std::shared_ptr<vine::display::DisplayBridge> display;
+    {
+        std::lock_guard<std::mutex> lock(g_mutex);
+        auto it = g_displays.find(handle);
+        if (it == g_displays.end()) return fallback;
+        display = it->second;
+    }
+    return fn(*display);
 }
+
+// Retain only a one-shot Runnable. Release its global reference on both
+// delivery and cancellation, including when detached from a native thread.
+struct Callback {
+    JavaVM* vm;
+    jobject target;
+    jmethodID run;
+    Callback(JNIEnv* env, jobject task) : target(env->NewGlobalRef(task)) {
+        env->GetJavaVM(&vm);
+        run = env->GetMethodID(env->GetObjectClass(task), "run", "()V");
+    }
+    void finish(bool invoke) {
+        if (!target) return;
+        JNIEnv* env = nullptr;
+        bool attach = vm->GetEnv(reinterpret_cast<void**>(&env), JNI_VERSION_1_6) == JNI_EDETACHED;
+        if (attach && vm->AttachCurrentThread(&env, nullptr) != JNI_OK) return;
+        if (invoke) {
+            env->CallVoidMethod(target, run);
+            if (env->ExceptionCheck()) {
+                env->ExceptionDescribe();
+                env->ExceptionClear();
+            }
+        }
+        env->DeleteGlobalRef(target);
+        target = nullptr;
+        if (attach) vm->DetachCurrentThread();
+    }
+    ~Callback() { finish(false); }
+};
 
 } // namespace
 
@@ -66,7 +100,7 @@ Java_com_hexadecinull_vineos_native_VineRuntime_verifyQemu(JNIEnv* env, jobject,
 
 JNIEXPORT jlong JNICALL
 Java_com_hexadecinull_vineos_native_VineRuntime_openDisplay(JNIEnv* env, jobject, jstring j_path) {
-    auto display = std::make_unique<vine::display::DisplayBridge>();
+    auto display = std::make_shared<vine::display::DisplayBridge>();
     std::string error;
     if (!display->open(j2s(env, j_path), &error)) {
         VINE_LOGW("openDisplay: %s", error.c_str());
@@ -80,7 +114,7 @@ Java_com_hexadecinull_vineos_native_VineRuntime_openDisplay(JNIEnv* env, jobject
 
 JNIEXPORT void JNICALL
 Java_com_hexadecinull_vineos_native_VineRuntime_closeDisplay(JNIEnv*, jobject, jlong handle) {
-    std::unique_ptr<vine::display::DisplayBridge> doomed;
+    std::shared_ptr<vine::display::DisplayBridge> doomed;
     {
         std::lock_guard<std::mutex> lock(g_mutex);
         auto it = g_displays.find(handle);
@@ -88,7 +122,17 @@ Java_com_hexadecinull_vineos_native_VineRuntime_closeDisplay(JNIEnv*, jobject, j
         doomed = std::move(it->second);
         g_displays.erase(it);
     }
-    doomed->close(); // joins the render thread outside the lock
+    // Destruction joins the render thread when the last in-flight call returns.
+}
+
+JNIEXPORT void JNICALL
+Java_com_hexadecinull_vineos_native_VineRuntime_onDisplayFrames(JNIEnv* env, jobject, jlong handle,
+                                                               jobject available, jobject submitted) {
+    with_display(handle, [&](vine::display::DisplayBridge& d) {
+        d.on_frames([task = std::make_shared<Callback>(env, available)] { task->finish(true); },
+                    [task = std::make_shared<Callback>(env, submitted)] { task->finish(true); });
+        return 0;
+    }, 0);
 }
 
 JNIEXPORT void JNICALL

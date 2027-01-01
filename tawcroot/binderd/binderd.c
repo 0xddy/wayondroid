@@ -1501,6 +1501,19 @@ static int do_ioctl(struct thread *th, const struct bw_request *rq, struct bw_re
 
 /* ---- connections -------------------------------------------------------- */
 
+/* A transaction can tear down another connection in the same batch.
+ * Invalidate queued pointers before free or fd transfer, even when malloc
+ * reuses the address in the next handler. Only this event loop owns them. */
+static struct epoll_event ready_events[32];
+static int next_event, event_count;
+
+static void epoll_remove(struct conn *c)
+{
+	for (int i = next_event; i < event_count; ++i)
+		if (ready_events[i].data.ptr == c) ready_events[i].data.ptr = NULL;
+	epoll_ctl(g_epoll, EPOLL_CTL_DEL, c->fd, NULL);
+}
+
 static void epoll_add(struct conn *c)
 {
 	struct epoll_event ev = { .events = EPOLLIN, .data.ptr = c };
@@ -1510,7 +1523,7 @@ static void epoll_add(struct conn *c)
 static void conn_close(struct conn *c)
 {
 	if (c->fd < 0) return;
-	epoll_ctl(g_epoll, EPOLL_CTL_DEL, c->fd, NULL);
+	epoll_remove(c);
 	close(c->fd);
 	c->fd = -1;
 }
@@ -1698,7 +1711,7 @@ static void on_hello(struct conn *c)
 	list_init(&p->delivered_death);
 	list_add_tail(&g_procs, &p->entry);
 	/* Reuse the accepted socket as the process connection. */
-	epoll_ctl(g_epoll, EPOLL_CTL_DEL, c->fd, NULL);
+	epoll_remove(c);
 	p->conn.kind = C_PROC;
 	p->conn.fd = c->fd;
 	p->conn.obj = p;
@@ -1961,18 +1974,17 @@ int main(int argc, char **argv)
 	if (rf) fclose(rf);
 
 	while (!g_stop) {
-		/* One at a time: a handler may free connections a later
-		 * event in the same batch would name. */
-		struct epoll_event ev[1];
-		int n = epoll_wait(g_epoll, ev, 1, -1);
+		int n = epoll_wait(g_epoll, ready_events, sizeof(ready_events) / sizeof(ready_events[0]), -1);
 		if (g_dump) { g_dump = 0; dump_state(); }
 		if (n < 0) {
 			if (errno == EINTR) continue;
 			LOG("epoll_wait: %s", strerror(errno));
 			return 1;
 		}
-		for (int i = 0; i < n; i++) {
-			struct conn *c = ev[i].data.ptr;
+		event_count = n;
+		for (next_event = 0; next_event < event_count;) {
+			struct conn *c = ready_events[next_event++].data.ptr;
+			if (!c) continue;
 			switch (c->kind) {
 			case C_LISTEN: on_listen(c->obj); break;
 			case C_HELLO:  on_hello(c); break;

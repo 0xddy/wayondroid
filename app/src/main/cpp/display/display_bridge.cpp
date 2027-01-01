@@ -2,6 +2,14 @@
 #include "../utils/vine_log.h"
 
 #include <cstring>
+#include <cerrno>
+#include <cstdio>
+#include <fcntl.h>
+#include <poll.h>
+#include <pthread.h>
+#include <sys/eventfd.h>
+#include <sys/socket.h>
+#include <sys/un.h>
 #include <ctime>
 #include <dlfcn.h>
 #include <unistd.h>
@@ -10,15 +18,23 @@ namespace vine::display {
 
 namespace {
 constexpr int kWindowFormatRgba8888 = 1;
-constexpr int kPollMs = 2;          // how often a new frame is looked for
-constexpr int kIdlePollMs = 40;     // the same once the screen stood still
-constexpr int64_t kIdleAfterMs = 750;
-constexpr int64_t kReplaceCheckMs = 500;
-
-int64_t now_ms() {
-    timespec ts{};
-    clock_gettime(CLOCK_MONOTONIC, &ts);
-    return (int64_t)ts.tv_sec * 1000 + ts.tv_nsec / 1000000;
+// Use the private per-instance Wayland input listener for a separate
+// full-duplex frame subscription. A new server means a new vinefb inode.
+int subscribe(const std::string& path) {
+    const auto slash = path.rfind('/');
+    if (slash == std::string::npos) return -1;
+    const auto dir = path.substr(0, slash) + "/../rootless";
+    const int base = ::open(dir.c_str(), O_DIRECTORY | O_CLOEXEC | O_RDONLY);
+    if (base < 0) return -1;
+    sockaddr_un sa{};
+    sa.sun_family = AF_UNIX;
+    snprintf(sa.sun_path, sizeof sa.sun_path, "/proc/self/fd/%d/input", base);
+    const int fd = socket(AF_UNIX, SOCK_STREAM | SOCK_NONBLOCK | SOCK_CLOEXEC, 0);
+    const bool ok = fd >= 0 && connect(fd, reinterpret_cast<sockaddr*>(&sa), sizeof sa) == 0 &&
+                    send(fd, "watch\n", 6, MSG_NOSIGNAL) == 6;
+    ::close(base);
+    if (fd >= 0 && !ok) ::close(fd);
+    return ok ? fd : -1;
 }
 
 // API 30, looked up at run time: minSdk is lower
@@ -32,9 +48,19 @@ SetFrameRate window_set_frame_rate() {
 }
 }
 
-DisplayBridge::~DisplayBridge() { close(); }
+DisplayBridge::~DisplayBridge() {
+    close();
+    if (wake_ >= 0) ::close(wake_);
+}
+
+void DisplayBridge::wake() {
+    const uint64_t one = 1;
+    if (wake_ >= 0) (void)!write(wake_, &one, sizeof one);
+}
 
 bool DisplayBridge::open(const std::string& vinefb_path, std::string* error) {
+    if (wake_ < 0) wake_ = eventfd(0, EFD_NONBLOCK | EFD_CLOEXEC);
+    if (wake_ < 0) return false;
     gpu_.set_vinefb(vinefb_path);
     return reader_.open(vinefb_path, error);
 }
@@ -42,6 +68,7 @@ bool DisplayBridge::open(const std::string& vinefb_path, std::string* error) {
 void DisplayBridge::close() {
     stop();
     set_surface(nullptr);
+    std::lock_guard<std::mutex> lock(mapping_);
     reader_.close();
 }
 
@@ -53,6 +80,7 @@ void DisplayBridge::set_surface(ANativeWindow* window) {
     force_redraw_.store(true);
     if (window_) ANativeWindow_acquire(window_);
     gpu_.set_window(window_);
+    wake();
     apply_frame_rate();
 }
 
@@ -68,7 +96,7 @@ void DisplayBridge::apply_frame_rate() {
 }
 
 DisplayBridge::Info DisplayBridge::info() const {
-    std::lock_guard<std::mutex> lock(window_mutex_);
+    std::lock_guard<std::mutex> lock(mapping_);
     Info i;
     i.open = reader_.is_open();
     i.rendering = running_.load();
@@ -82,7 +110,15 @@ DisplayBridge::Info DisplayBridge::info() const {
     return i;
 }
 
+void DisplayBridge::on_frames(std::function<void()> available, std::function<void()> submitted) {
+    std::lock_guard<std::mutex> lock(lifecycle_);
+    if (running_) return;
+    available_ = std::move(available);
+    submitted_ = std::move(submitted);
+}
+
 bool DisplayBridge::start() {
+    std::lock_guard<std::mutex> lock(lifecycle_);
     if (running_.load()) return true;
     if (!reader_.is_open()) return false;
     running_.store(true);
@@ -91,32 +127,73 @@ bool DisplayBridge::start() {
 }
 
 void DisplayBridge::stop() {
+    std::lock_guard<std::mutex> lock(lifecycle_);
     if (!running_.exchange(false)) return;
+    wake();
     if (thread_.joinable()) thread_.join();
 }
 
 void DisplayBridge::loop() {
-    int64_t checked = now_ms();
-    int64_t last_frame = 0;
+#ifdef __ANDROID__
+    pthread_setname_np(pthread_self(), "VineDisplay");
+#endif
+    int frames = -1;
     while (running_.load()) {
-        if (now_ms() - checked >= kReplaceCheckMs) {
-            // The guest restarted and its display server made a new file
-            checked = now_ms();
-            std::lock_guard<std::mutex> lock(window_mutex_);
+        if (frames < 0) {
+            frames = subscribe(reader_.path());
             if (reader_.replaced()) {
-                const std::string path = reader_.path();
+                std::lock_guard<std::mutex> lock(mapping_);
+                const auto path = reader_.path();
                 if (reader_.open(path, nullptr)) {
                     last_seq_ = 0;
                     force_redraw_.store(true);
                     gpu_.reset();
+                } else if (frames >= 0) {
+                    ::close(frames);
+                    frames = -1;
                 }
             }
+            gpu_.set_notifications(frames);
         }
-        // A frame goes out as soon as it is seen. Waiting for the
-        // display's vsync (Choreographer) showed torn frames.
-        if (draw_if_changed()) last_frame = now_ms();
-        usleep((now_ms() - last_frame < kIdleAfterMs ? kPollMs : kIdlePollMs) * 1000);
+        if (frames >= 0 && available_) {
+            FrameInfo frame;
+            if (reader_.header(&frame) && frame.frame_count && !(frame.frame_seq & 1)) {
+                auto callback = std::move(available_);
+                callback();
+            }
+        }
+        if (draw_if_changed() && submitted_) {
+            auto callback = std::move(submitted_);
+            callback();
+        }
+        pollfd fds[] = {{wake_, POLLIN, 0}, {frames, POLLIN, 0}, {gpu_.pending_fd(), POLLIN, 0}};
+        int timeout = gpu_.timeout_ms();
+        // Only retry while the display server is starting or disconnected.
+        if (frames < 0 && (timeout < 0 || timeout > 200)) timeout = 200;
+        if (poll(fds, 3, timeout) < 0) {
+            if (errno == EINTR) continue;
+            break;
+        }
+        if (fds[0].revents) {
+            uint64_t count;
+            (void)!read(wake_, &count, sizeof count);
+        }
+        if (!running_.load()) break;
+        if (fds[1].revents) {
+            char buf[4096];
+            ssize_t n;
+            do { n = read(frames, buf, sizeof buf); } while (n > 0 || (n < 0 && errno == EINTR));
+            if (!n || errno != EAGAIN) {
+                gpu_.set_notifications(-1);
+                ::close(frames);
+                frames = -1;
+            }
+        }
+        gpu_.advance(fds[2].revents);
     }
+    gpu_.cancel_pending();
+    gpu_.set_notifications(-1);
+    if (frames >= 0) ::close(frames);
 }
 
 bool DisplayBridge::draw_if_changed() {

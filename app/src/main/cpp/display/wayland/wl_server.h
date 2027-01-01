@@ -51,6 +51,7 @@ class Client;
 struct InputConn {
     int fd = -1;
     std::string buf;
+    bool watch = false;
 };
 
 class Server {
@@ -86,6 +87,7 @@ private:
     friend class Client;
     void accept_client();
     void accept_input();
+    void frame_ready();
     // false: drop the connection
     bool read_input(InputConn& c);
     Client* focus() const;

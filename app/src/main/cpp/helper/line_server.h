@@ -1,6 +1,9 @@
 #pragma once
 
+#include <cstdint>
+#include <poll.h>
 #include <string>
+#include <deque>
 #include <vector>
 
 namespace vine {
@@ -22,7 +25,9 @@ public:
 
 protected:
     virtual void dispatch(const std::string& id, const std::string& cmd, const std::vector<std::string>& args) = 0;
-    // Called at least every 200 ms
+    // Return the next deadline (-1 to sleep until a descriptor is ready).
+    virtual int prepare_wait(std::vector<pollfd>&) { return 200; }
+    virtual void disconnected(const std::string&) {}
     virtual void tick() {}
     virtual void shutdown() {}
 
@@ -33,14 +38,24 @@ protected:
 private:
     void handle_line(const std::string& line);
     void write_out(const std::string& line);
-    void serve_debug();
+    struct Peer {
+        int fd;
+        int64_t deadline;
+        std::string token, original, input, output;
+        size_t sent = 0;
+    };
+    void serve_debug(Peer& peer, short events);
+    void drain_out();
+    std::vector<Peer> peers_;
+    uint64_t serial_ = 0;
+    std::deque<std::string> output_;
+    size_t offset_ = 0, queued_ = 0;
 
     int in_fd_;
     int out_fd_;
     std::string inbox_;
     bool quit_ = false;
     int debug_fd_ = -1;
-    bool in_debug_ = false;
 };
 
 // Sends one request line to a server's debug socket and prints the reply

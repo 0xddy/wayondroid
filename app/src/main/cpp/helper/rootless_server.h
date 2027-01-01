@@ -3,6 +3,7 @@
 #include "line_server.h"
 #include "../rootless/rootless_instance.h"
 
+#include <functional>
 #include <memory>
 #include <string>
 #include <unordered_map>
@@ -25,7 +26,20 @@ public:
 
 private:
     void dispatch(const std::string& id, const std::string& cmd, const std::vector<std::string>& args) override;
+    int prepare_wait(std::vector<pollfd>& fds) override;
+    void disconnected(const std::string& id) override;
     void tick() override;
+    using Completion = std::function<void(const rootless::ExecJob&)>;
+    struct Pending {
+        std::string instance;
+        rootless::ExecJob job;
+        Completion complete;
+    };
+    void submit(const std::string& id, rootless::Instance* in, const std::vector<std::string>& args,
+                int timeout, Completion complete);
+    void cancel_for(const std::string& name);
+    std::unordered_map<std::string, Pending> jobs_;
+    std::unordered_map<std::string, std::vector<std::string>> stops_;
     void shutdown() override;
 
     void cmd_start(const std::string& id, const std::vector<std::string>& args);

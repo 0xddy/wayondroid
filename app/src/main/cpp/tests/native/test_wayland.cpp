@@ -17,6 +17,7 @@
 #include <cstdlib>
 #include <cstring>
 #include <fcntl.h>
+#include <poll.h>
 #include <string>
 #include <sys/mman.h>
 #include <sys/socket.h>
@@ -389,7 +390,21 @@ void test_wlegl(const std::string& dir) {
     vine::wl::Server server(&sink, nullptr);
     std::string err;
     CHECK(server.listen(dir + "/wayland-1", &err), "listen: %s", err.c_str());
+    const std::string path = dir + "/gpu-events";
+    CHECK(server.listen_input(path, &err), "frame events: %s", err.c_str());
     std::thread th([&] { server.run(); });
+    const int watcher = socket(AF_UNIX, SOCK_STREAM | SOCK_CLOEXEC, 0);
+    sockaddr_un sa{};
+    sa.sun_family = AF_UNIX;
+    snprintf(sa.sun_path, sizeof sa.sun_path, "%s", path.c_str());
+    CHECK(connect(watcher, reinterpret_cast<sockaddr*>(&sa), sizeof sa) == 0, "connect subscription");
+    CHECK(write(watcher, "watch\n", 6) == 6, "subscribe");
+    auto notified = [&] {
+        pollfd p{watcher, POLLIN, 0};
+        char c;
+        return poll(&p, 1, 500) == 1 && read(watcher, &c, 1) == 1 && c == 'F';
+    };
+    CHECK(notified(), "subscription sees current frame");
     setenv("XDG_RUNTIME_DIR", dir.c_str(), 1);
     Client c;
     c.display = wl_display_connect("wayland-1");
@@ -425,6 +440,7 @@ void test_wlegl(const std::string& dir) {
     wl_surface_attach(surf, b, 0, 0);
     wl_surface_commit(surf);
     wl_display_roundtrip(c.display);
+    CHECK(notified() && notified(), "both commits signal the display");
     CHECK(sink.gpu_count == 2 && sink.gpu_resource == 43, "second GPU frame (resource %u)", sink.gpu_resource);
     CHECK(c.releases == 1, "previous buffer released (%d)", c.releases);
 
@@ -437,6 +453,10 @@ void test_wlegl(const std::string& dir) {
     wl_display_roundtrip(c.display);
     CHECK(c.releases == 1, "replaced buffer kept until the host shows a later frame (%d)", c.releases);
     sink.shown = sink.gpu_seq();
+    CHECK(write(watcher, "a\n", 2) == 2, "host acknowledgment");
+    pollfd ready{wl_display_get_fd(c.display), POLLIN, 0};
+    CHECK(poll(&ready, 1, 50) == 1, "ACK releases buffer without a client round trip before expiry");
+    close(watcher);
     pump(c.display, [&] { return c.releases == 2; });
     CHECK(c.releases == 2, "released once the host shows a later frame (%d)", c.releases);
     // No word from the host: it still goes back, later

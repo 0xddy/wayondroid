@@ -8,6 +8,10 @@
 #include <cstdio>
 #include <cstdlib>
 #include <set>
+#include <cerrno>
+#include <csignal>
+#include <sys/eventfd.h>
+#include <sys/wait.h>
 #include <sys/stat.h>
 #include <unistd.h>
 
@@ -16,6 +20,16 @@ namespace vine {
 namespace {
 
 using rootless::Instance;
+
+// Only one helper runs in this process. Never reap from a signal handler:
+// each pid belongs to exactly one job, service or keeper.
+volatile sig_atomic_t child_event = -1;
+void child_exited(int) {
+    const int saved = errno;
+    const uint64_t one = 1;
+    if (child_event >= 0) (void)!write(child_event, &one, sizeof one);
+    errno = saved;
+}
 
 bool valid_name(const std::string& s, size_t max_len) {
     if (s.empty() || s.size() > max_len) return false;
@@ -66,9 +80,23 @@ const char* const kLaunchScript =
 } // namespace
 
 RootlessServer::RootlessServer(int in_fd, int out_fd, RootlessOptions options)
-    : LineServer(in_fd, out_fd), options_(std::move(options)) {}
+    : LineServer(in_fd, out_fd), options_(std::move(options)) {
+    child_event = eventfd(0, EFD_NONBLOCK | EFD_CLOEXEC);
+    struct sigaction action{};
+    action.sa_handler = child_exited;
+    action.sa_flags = SA_NOCLDSTOP | SA_RESTART;
+    sigemptyset(&action.sa_mask);
+    if (sigaction(SIGCHLD, &action, nullptr) != 0 && child_event >= 0) {
+        close(child_event);
+        child_event = -1;
+    }
+}
 
-RootlessServer::~RootlessServer() = default;
+RootlessServer::~RootlessServer() {
+    signal(SIGCHLD, SIG_DFL);
+    if (child_event >= 0) close(child_event);
+    child_event = -1;
+}
 
 bool RootlessServer::path_allowed(const std::string& path) const {
     return !options_.base_dir.empty() && path.size() > options_.base_dir.size() && path[0] == '/' &&
@@ -83,16 +111,71 @@ Instance* RootlessServer::find(const std::string& instance) {
 // The instance named by args[0] if it is up, otherwise replies with an error
 Instance* RootlessServer::running(const std::string& id, const std::vector<std::string>& args) {
     Instance* in = args.empty() ? nullptr : find(args[0]);
-    if (!in || !in->active()) {
+    if (!in || !in->active() || in->stopping()) {
         reply(id, false, "instance is not running");
         return nullptr;
     }
     return in;
 }
 
+int RootlessServer::prepare_wait(std::vector<pollfd>& fds) {
+    int wait = child_event < 0 ? 200 : -1;
+    if (child_event >= 0) fds.push_back({child_event, POLLIN, 0});
+    auto shorten = [&](int ms) {
+        if (ms >= 0 && (wait < 0 || ms < wait)) wait = ms;
+    };
+    for (const auto& entry : instances_) shorten(entry.second->prepare_wait(fds));
+    const auto now = monotonic_ms();
+    for (const auto& entry : jobs_) {
+        const auto& job = entry.second.job;
+        if (job.fd >= 0) fds.push_back({job.fd, POLLIN, 0});
+        if (job.deadline >= 0) shorten((int)std::max<int64_t>(0, job.deadline - now));
+    }
+    return wait;
+}
+
+void RootlessServer::submit(const std::string& id, Instance* in, const std::vector<std::string>& args,
+                            int timeout, Completion complete) {
+    if (id == "-" || jobs_.count(id) || jobs_.size() >= 16) return reply(id, false, "guest command queue busy");
+    auto job = in->submit(args, timeout);
+    if (job.pid < 0) return reply(id, false, job.error);
+    jobs_.emplace(id, Pending{in->config().id, std::move(job), std::move(complete)});
+}
+
+void RootlessServer::disconnected(const std::string& id) {
+    auto it = jobs_.find(id);
+    if (it == jobs_.end()) return;
+    it->second.complete = {};
+    it->second.job.cancel();
+}
+
+void RootlessServer::cancel_for(const std::string& name) {
+    for (auto& [id, p] : jobs_) {
+        if (p.instance != name || !p.complete) continue;
+        p.complete = {};
+        p.job.cancel();
+        reply(id, false, "instance stopped");
+    }
+}
+
 void RootlessServer::tick() {
+    uint64_t count;
+    if (child_event >= 0) (void)!read(child_event, &count, sizeof count);
+    for (auto it = jobs_.begin(); it != jobs_.end();) {
+        auto& p = it->second;
+        if (!p.job.advance()) { ++it; continue; }
+        if (p.complete) p.complete(p.job);
+        it = jobs_.erase(it);
+    }
     for (auto& [name, in] : instances_) {
         in->poll();
+        if (in->stopping() || !in->active()) cancel_for(name);
+        if (in->stopping()) continue;
+        auto stop = stops_.find(name);
+        if (stop != stops_.end()) {
+            for (const auto& id : stop->second) reply(id, true, rootless::state_name(in->state()));
+            stops_.erase(stop);
+        }
         const std::string now = rootless::state_name(in->state());
         std::string& last = last_state_[name];
         if (now != last) {
@@ -103,7 +186,17 @@ void RootlessServer::tick() {
 }
 
 void RootlessServer::shutdown() {
+    for (auto& [id, p] : jobs_) p.job.cancel();
     for (auto& [name, in] : instances_) in->stop();
+    for (;;) {
+        bool busy = !jobs_.empty();
+        for (const auto& entry : instances_) busy |= entry.second->stopping();
+        if (!busy) break;
+        std::vector<pollfd> fds;
+        const int timeout = prepare_wait(fds);
+        ::poll(fds.data(), fds.size(), timeout);
+        tick();
+    }
 }
 
 void RootlessServer::dispatch(const std::string& id, const std::string& cmd, const std::vector<std::string>& args) {
@@ -117,9 +210,12 @@ void RootlessServer::dispatch(const std::string& id, const std::string& cmd, con
     } else if (cmd == "stop" || cmd == "kill") {
         Instance* in = args.empty() ? nullptr : find(args[0]);
         if (!in) return reply(id, true, "not running");
+        cancel_for(args[0]);
+        stops_[args[0]].push_back(id);
         in->stop();
-        tick();
-        reply(id, true, rootless::state_name(in->state()));
+    } else if (cmd == "cancel") {
+        if (args.size() == 1 && !args[0].empty() && args[0][0] != '#') disconnected(args[0]);
+        reply(id, true, "");
     } else if (cmd == "pause" || cmd == "resume") {
         Instance* in = args.empty() ? nullptr : find(args[0]);
         if (!in) return reply(id, false, "unknown instance");
@@ -138,7 +234,13 @@ void RootlessServer::dispatch(const std::string& id, const std::string& cmd, con
         reply(id, true, out);
     } else if (cmd == "diag") {
         Instance* in = args.empty() ? nullptr : find(args[0]);
-        reply(id, in != nullptr, in ? in->diagnostics() : "unknown instance");
+        if (!in) return reply(id, false, "unknown instance");
+        auto text = in->diagnostics();
+        if (!in->booted() || in->state() != Instance::State::Running || in->stopping()) return reply(id, true, text);
+        submit(id, in, {"logcat", "-d", "-t", "80", "-v", "brief"}, 8000,
+               [this, id, text = std::move(text)](const auto& r) {
+                   reply(id, true, r.output.empty() ? text : text + "\n--- logcat\n" + r.output);
+               });
     } else if (cmd == "exec") {
         cmd_exec(id, args);
     } else if (cmd == "agent" || cmd == "agent_send") {
@@ -170,7 +272,7 @@ void RootlessServer::cmd_start(const std::string& id, const std::vector<std::str
     if (!valid_name(name, 64)) return reply(id, false, "invalid instance id");
     if (!path_allowed(path)) return reply(id, false, "instance path is outside the instances directory");
     if (Instance* old = find(name)) {
-        if (old->active()) return reply(id, false, "instance is already running");
+        if (old->active() || old->stopping()) return reply(id, false, "instance is already running");
         instances_.erase(name);
     }
 
@@ -213,12 +315,14 @@ void RootlessServer::cmd_exec(const std::string& id, const std::vector<std::stri
     if (args.size() < 3) return reply(id, false, "usage: exec <instance> <timeout_ms> <program> [args...]");
     Instance* in = running(id, args);
     if (!in) return;
-    const auto r = in->exec(std::vector<std::string>(args.begin() + 2, args.end()), std::max(100, to_int(args[1], 10000)));
-    if (!r.error.empty()) return reply(id, false, r.error);
-    // A killed child and a deadline both used to be exit=-1. Only the
-    // latter means a guest command actually exceeded its execution budget.
-    if (r.timed_out) return reply(id, true, "exit=timeout\n" + r.output);
-    reply(id, true, "exit=" + std::to_string(r.exit_code) + "\n" + r.output);
+    submit(id, in, std::vector<std::string>(args.begin() + 2, args.end()), std::max(100, to_int(args[1], 10000)),
+           [this, id](const auto& r) {
+        if (!r.error.empty()) return reply(id, false, r.error);
+        // A killed child and a deadline both used to be exit=-1. Only the
+        // latter means a guest command actually exceeded its execution budget.
+        if (r.timed_out) return reply(id, true, "exit=timeout\n" + r.output);
+        reply(id, true, "exit=" + std::to_string(r.exit_code) + "\n" + r.output);
+    });
 }
 
 // There is no guest agent: input goes to vine_wl, "ping" says input works
@@ -244,18 +348,19 @@ void RootlessServer::cmd_agent(const std::string& id, const std::vector<std::str
 void RootlessServer::cmd_apps(const std::string& id, const std::vector<std::string>& args) {
     Instance* in = running(id, args);
     if (!in) return;
-    const auto r = in->exec({"cmd", "package", "query-activities", "--brief", "--components", "-a", "android.intent.action.MAIN",
-                             "-c", "android.intent.category.LAUNCHER"},
-                            30000);
-    if (!r.error.empty()) return reply(id, false, r.error);
-    if (r.exit_code != 0) return reply(id, false, "cmd package failed: " + r.output.substr(0, 200));
-    std::set<std::string> seen;
-    std::string out;
-    for (const auto& c : components(r.output)) {
-        const std::string pkg = c.substr(0, c.find('/'));
-        if (valid_package(pkg) && seen.insert(pkg).second) out += pkg + "\t" + pkg + "\n";
-    }
-    reply(id, true, out);
+    submit(id, in, {"cmd", "package", "query-activities", "--brief", "--components", "-a", "android.intent.action.MAIN",
+                    "-c", "android.intent.category.LAUNCHER"}, 30000,
+           [this, id](const auto& r) {
+        if (!r.error.empty()) return reply(id, false, r.error);
+        if (r.exit_code != 0) return reply(id, false, "cmd package failed: " + r.output.substr(0, 200));
+        std::set<std::string> seen;
+        std::string out;
+        for (const auto& c : components(r.output)) {
+            const std::string pkg = c.substr(0, c.find('/'));
+            if (valid_package(pkg) && seen.insert(pkg).second) out += pkg + "\t" + pkg + "\n";
+        }
+        reply(id, true, out);
+    });
 }
 
 void RootlessServer::cmd_launch(const std::string& id, const std::vector<std::string>& args) {
@@ -263,9 +368,11 @@ void RootlessServer::cmd_launch(const std::string& id, const std::vector<std::st
     Instance* in = running(id, args);
     if (!in) return;
     if (!valid_package(args[1])) return reply(id, false, "invalid package name");
-    const auto r = in->exec({"sh", "-c", kLaunchScript, "sh", args[1]}, 15000);
-    if (!r.error.empty()) return reply(id, false, r.error);
-    reply(id, r.exit_code == 0, r.exit_code == 0 ? "" : "could not launch " + args[1]);
+    submit(id, in, {"sh", "-c", kLaunchScript, "sh", args[1]}, 15000,
+           [this, id, pkg = args[1]](const auto& r) {
+        if (!r.error.empty()) return reply(id, false, r.error);
+        reply(id, r.exit_code == 0, r.exit_code == 0 ? "" : "could not launch " + pkg);
+    });
 }
 
 void RootlessServer::cmd_rmtree(const std::string& id, const std::vector<std::string>& args) {

@@ -6,6 +6,7 @@
 #include <android/native_window.h>
 #include <atomic>
 #include <mutex>
+#include <functional>
 #include <string>
 #include <thread>
 
@@ -38,6 +39,8 @@ public:
     // The guest's frame rate, which the phone's display is asked to match
     void set_frame_rate(int refresh_hz);
 
+    // Register before starting. The callbacks run once, on the display thread.
+    void on_frames(std::function<void()> available, std::function<void()> submitted);
     bool start();
     void stop();
 
@@ -48,6 +51,11 @@ private:
     bool draw_if_changed();
     void apply_frame_rate(); // under window_mutex_
 
+    std::mutex lifecycle_;
+    mutable std::mutex mapping_;
+    std::function<void()> available_, submitted_;
+    int wake_ = -1;
+    void wake();
     VineFbReader reader_;
     GpuPresenter gpu_; // under window_mutex_
     mutable std::mutex window_mutex_;

@@ -373,6 +373,30 @@ def main():
     check(ok and text == "exit=0\na b c\n", "exec: " + repr(text))
     ok, text = h.call("exec", name, "5000", "sh", "-c", "exit 7")
     check(ok and text.startswith("exit=7"), "exec exit code: " + repr(text))
+    print("[asynchronous completion, EOF and cancellation]")
+    # Keep a partial debug request open, submit an exec on the real stdin,
+    # then require an unrelated request to finish before the slow child.
+    with socket.socket(socket.AF_UNIX) as partial:
+        partial.connect(sock)
+        partial.sendall(b"d\tstat")
+        h.p.stdin.write(f"slow\texec\t{name}\t4000\tsleep\t1\n")
+        h.p.stdin.flush()
+        ok, text = h.call("agent", name, "1500", "ping", timeout=0.7)
+        check(ok and text == "ok" and "slow" not in h.replies, "ping bypasses slow exec and incomplete line")
+        h.fire("cancel", "slow")
+    ok, text = h.call("exec", name, "200", "sh", "-c", "exec >&- 2>&-; exec sleep 4", timeout=1.5)
+    check(ok and text.startswith("exit=timeout\n"), "early pipe EOF cannot bypass deadline")
+    ok, text = h.call("exec", name, "3000", "sh", "-c", "head -c 1100000 /dev/zero | tr '\\0' x")
+    check(ok and text == "exit=0\n" + "x" * (1 << 20), "large output bounded and fully drained")
+    check("slow" not in h.replies, "cancelled command has no stale completion")
+    # --send uses the same external id for every socket. Results must
+    # remain paired to their own connections even in reverse order.
+    peers = [subprocess.Popen([helper_bin, "--send", sock, "exec", name, "3000",
+                               "sh", "-c", f"sleep 0.{5-i}; echo peer-{i}"],
+                              stdout=subprocess.PIPE, text=True) for i in range(4)]
+    for i, peer in enumerate(peers):
+        body, _ = peer.communicate(timeout=5)
+        check(peer.returncode == 0 and body == f"exit=0\npeer-{i}\n", "debug completion routing")
     ok, text = h.call("exec", name, "300", "sleep", "5")
     check(ok and text.startswith("exit=timeout\n"), "exec timeout: " + repr(text))
     ok, text = h.call("apps", name)

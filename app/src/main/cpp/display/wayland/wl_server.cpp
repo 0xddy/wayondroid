@@ -39,7 +39,6 @@ constexpr size_t kMaxFds = 28;
 // A replaced GPU buffer goes back after this long even if the host never
 // said it moved on (no display attached)
 constexpr uint32_t kHoldMaxMs = 100;
-constexpr int kHoldPollMs = 2;
 
 uint32_t now_ms() {
     timespec ts{};
@@ -204,7 +203,7 @@ public:
     }
 
     uint32_t next_serial() { return ++server_->serial_; }
-    void count_frame() { server_->frames_++; }
+    void count_frame() { server_->frame_ready(); }
 
     // false: drop the client
     bool on_readable();
@@ -223,7 +222,7 @@ public:
     void supersede(uint32_t surface);
     void drop_held(uint32_t buffer);
     // Releases the buffers the host is done with; true while some wait
-    bool release_held(uint32_t now);
+    int release_held(uint32_t now);
 
     // The mapped toplevel's surface id, 0 if none
     uint32_t toplevel_surface() const;
@@ -281,20 +280,23 @@ void Client::drop_held(uint32_t buffer) {
     }
 }
 
-bool Client::release_held(uint32_t now) {
+int Client::release_held(uint32_t now) {
     const FrameSink* sink = server_->sink();
-    bool waiting = false;
+    int wait = -1;
     for (size_t i = 0; i < held_.size();) {
         const Held& h = held_[i];
         if (!h.newest && (sink->gpu_shown_after(h.seq) || now - h.since_ms >= kHoldMaxMs)) {
             event(h.buffer, 0);
             held_.erase(held_.begin() + (ptrdiff_t)i);
         } else {
-            waiting |= !h.newest;
+            if (!h.newest) {
+                const int left = kHoldMaxMs - (now - h.since_ms);
+                if (wait < 0 || left < wait) wait = left;
+            }
             ++i;
         }
     }
-    return waiting;
+    return wait;
 }
 
 int Msg::fd() {
@@ -950,6 +952,19 @@ void Server::accept_input() {
     if (fd >= 0) inputs_.push_back({fd, {}});
 }
 
+// The payload is just a doorbell. The release-published vinefb sequence
+// (and host_shown_seq on the way back) remains the source of truth. A
+// full socket already contains a wakeup, so bursts can safely coalesce.
+static void notify_frame(int fd) {
+    ssize_t n;
+    do { n = send(fd, "F", 1, MSG_DONTWAIT | MSG_NOSIGNAL); } while (n < 0 && errno == EINTR);
+}
+
+void Server::frame_ready() {
+    ++frames_;
+    for (const auto& c : inputs_) if (c.watch) notify_frame(c.fd);
+}
+
 bool Server::read_input(InputConn& c) {
     char buf[4096];
     const ssize_t n = read(c.fd, buf, sizeof buf);
@@ -958,6 +973,12 @@ bool Server::read_input(InputConn& c) {
     c.buf.append(buf, (size_t)n);
     size_t start = 0;
     for (size_t nl; (nl = c.buf.find('\n', start)) != std::string::npos; start = nl + 1) {
+        if (c.buf.compare(start, nl - start, "watch") == 0) {
+            c.watch = true;
+            notify_frame(c.fd); // cover commits between open and subscribe
+            continue;
+        }
+        if (c.watch) continue; // ACK wakes poll, release_held rechecks the mapped sequence
         std::vector<InputEvent> evs;
         std::string error;
         if (!parse_input_line(c.buf.substr(start, nl - start), &evs, &error)) {
@@ -985,18 +1006,22 @@ bool Server::inject(const InputEvent& e) {
 }
 
 bool Server::run() {
+    std::vector<pollfd> pfds;
     for (;;) {
-        bool holding = false;
+        int timeout = -1;
         const uint32_t now = now_ms();
-        for (auto& c : clients_) holding |= c->release_held(now);
-        std::vector<pollfd> pfds;
+        for (auto& c : clients_) {
+            const int left = c->release_held(now);
+            if (left >= 0 && (timeout < 0 || left < timeout)) timeout = left;
+        }
+        pfds.clear();
         pfds.push_back({wake_[0], POLLIN, 0});
         pfds.push_back({listen_fd_, POLLIN, 0});
         pfds.push_back({input_fd_, POLLIN, 0});
         for (auto& in : inputs_) pfds.push_back({in.fd, POLLIN, 0});
         const size_t first_client = pfds.size();
         for (auto& c : clients_) pfds.push_back({c->fd(), (short)(POLLIN | (c->wants_write() ? POLLOUT : 0)), 0});
-        if (poll(pfds.data(), pfds.size(), holding ? kHoldPollMs : -1) < 0) {
+        if (poll(pfds.data(), pfds.size(), timeout) < 0) {
             if (errno == EINTR) continue;
             return false;
         }

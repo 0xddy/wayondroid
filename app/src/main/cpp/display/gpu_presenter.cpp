@@ -9,6 +9,9 @@
 #include <dlfcn.h>
 #include <fcntl.h>
 #include <mutex>
+#include <algorithm>
+#include <poll.h>
+#include <cerrno>
 #include <sys/socket.h>
 #include <sys/un.h>
 #include <type_traits>
@@ -79,18 +82,26 @@ public:
     explicit ShownAck(const std::string& path) : fd_(open(path.c_str(), O_WRONLY | O_CLOEXEC)) {}
     ~ShownAck() {
         if (fd_ >= 0) close(fd_);
+        if (notify_ >= 0) close(notify_);
+    }
+    void set_notifications(int fd) {
+        std::lock_guard<std::mutex> lock(mu_);
+        if (notify_ >= 0) close(notify_);
+        notify_ = fd < 0 ? -1 : fcntl(fd, F_DUPFD_CLOEXEC, 0);
     }
     void shown(uint32_t seq) {
         std::lock_guard<std::mutex> lock(mu_);
         if (fd_ < 0 || (have_ && (int32_t)(seq - last_) <= 0)) return;
         have_ = true;
         last_ = seq;
-        (void)!pwrite(fd_, &seq, sizeof seq, offsetof(VineFbHeader, host_shown_seq));
+        if (pwrite(fd_, &seq, sizeof seq, offsetof(VineFbHeader, host_shown_seq)) == sizeof seq && notify_ >= 0)
+            (void)!send(notify_, "a\n", 2, MSG_NOSIGNAL | MSG_DONTWAIT);
     }
 
 private:
     std::mutex mu_;
     int fd_;
+    int notify_ = -1;
     bool have_ = false;
     uint32_t last_ = 0;
 };
@@ -110,6 +121,10 @@ void on_complete(void* data, ASurfaceTransactionStats*) {
 void GpuPresenter::set_vinefb(const std::string& path) {
     vinefb_path_ = path;
     ack_ = std::make_shared<ShownAck>(path);
+}
+
+void GpuPresenter::set_notifications(int fd) {
+    if (ack_) ack_->set_notifications(fd);
 }
 
 GpuPresenter::~GpuPresenter() {
@@ -179,24 +194,63 @@ AHardwareBuffer* GpuPresenter::buffer(uint32_t resource) {
         buffers_.push_back(hit);
         return hit.second;
     }
-    if (!connect()) return nullptr;
-    uint32_t status = 1;
-    AHardwareBuffer* ahb = nullptr;
-    if (send(sock_, &resource, 4, MSG_NOSIGNAL) != 4 || recv(sock_, &status, 4, 0) != 4) {
+    if (requested_ || now_ms() < retry_after_ms_ || !connect()) return nullptr;
+    if (send(sock_, &resource, sizeof resource, MSG_NOSIGNAL) != sizeof resource) {
         disconnect();
+        retry_after_ms_ = now_ms() + kRetryMs;
         return nullptr;
     }
-    if (status != 0) return nullptr; // not a ColorBuffer (yet)
+    requested_ = resource;
+    deadline_ = now_ms() + 1000;
+    return nullptr;
+}
+
+int GpuPresenter::timeout_ms() const {
+    const auto when = requested_ ? deadline_ : retry_after_ms_;
+    return when ? (int)std::max<int64_t>(0, when - now_ms()) : -1;
+}
+
+void GpuPresenter::cancel_pending() {
+    if (requested_) disconnect();
+    retry_after_ms_ = 0;
+}
+
+void GpuPresenter::advance(short events) {
+    if (retry_after_ms_ && now_ms() >= retry_after_ms_) retry_after_ms_ = 0;
+    if (!requested_) return;
+    if ((events & (POLLERR | POLLHUP | POLLNVAL)) || now_ms() >= deadline_) {
+        disconnect();
+        retry_after_ms_ = now_ms() + kRetryMs;
+        return;
+    }
+    if (!(events & POLLIN)) return;
+    // Two distinct SEQPACKET records. Never wait for a handle after
+    // receiving the status: return to the display's poll set first.
+    if (!awaiting_handle_) {
+        uint32_t status;
+        const auto n = recv(sock_, &status, sizeof status, 0);
+        if (n < 0 && (errno == EAGAIN || errno == EINTR)) return;
+        if (n != sizeof status) disconnect();
+        else if (status) {
+            requested_ = 0;
+            retry_after_ms_ = now_ms() + 16;
+        } else awaiting_handle_ = true;
+        return;
+    }
+    AHardwareBuffer* ahb = nullptr;
     if (AHardwareBuffer_recvHandleFromUnixSocket(sock_, &ahb) != 0 || !ahb) {
         disconnect();
-        return nullptr;
+        retry_after_ms_ = now_ms() + kRetryMs;
+        return;
     }
+    const auto resource = requested_;
+    requested_ = 0;
+    awaiting_handle_ = false;
     if (buffers_.size() >= kMaxBuffers) {
         AHardwareBuffer_release(buffers_.front().second);
         buffers_.erase(buffers_.begin());
     }
     buffers_.emplace_back(resource, ahb);
-    return ahb;
 }
 
 bool GpuPresenter::connect() {
@@ -208,14 +262,13 @@ bool GpuPresenter::connect() {
     sa.sun_family = AF_UNIX;
     if (name.empty() || name.size() + 1 > sizeof sa.sun_path) return false;
     memcpy(sa.sun_path + 1, name.data(), name.size()); // abstract
-    const int fd = socket(AF_UNIX, SOCK_SEQPACKET | SOCK_CLOEXEC, 0);
+    const int fd = socket(AF_UNIX, SOCK_SEQPACKET | SOCK_CLOEXEC | SOCK_NONBLOCK, 0);
     if (fd < 0) return false;
-    const timeval tv{1, 0};
-    setsockopt(fd, SOL_SOCKET, SO_RCVTIMEO, &tv, sizeof tv);
     if (::connect(fd, reinterpret_cast<sockaddr*>(&sa), (socklen_t)(offsetof(sockaddr_un, sun_path) + 1 + name.size())) != 0) {
         close(fd);
         return false;
     }
+    retry_after_ms_ = 0;
     sock_ = fd;
     return true;
 }
@@ -228,6 +281,9 @@ void GpuPresenter::reset() {
 void GpuPresenter::disconnect() {
     if (sock_ >= 0) close(sock_);
     sock_ = -1;
+    requested_ = 0;
+    retry_after_ms_ = 0;
+    awaiting_handle_ = false;
     // A new GPU server (a guest restart) has other buffers
     drop_buffers();
 }

@@ -1,0 +1,114 @@
+--- a/host/common/include/gfxstream/host/process_resources.h
++++ b/host/common/include/gfxstream/host/process_resources.h
+@@ -19,7 +19,8 @@
+ #include <atomic>
+ #include <chrono>
+ #include <cstdint>
+-#include <thread>
++#include <mutex>
++#include <condition_variable>
+ #include <memory>
+ #include "gfxstream/Compiler.h"
+
+@@ -36,37 +37,69 @@
+     DISALLOW_COPY_ASSIGN_AND_MOVE(ProcessResources);
+
+     ~ProcessResources() = default;
+-    std::atomic<uint32_t>* getSequenceNumberPtr() const { return &mSequenceNumber; }
++    // All decoder increments, including generated entry points, publish here.
++    // Sequentially consistent registration + recheck closes the race with a
++    // publisher which sees zero waiters and therefore skips the mutex.
++    class Sequence {
++       public:
++        uint32_t load() const { return value.load(); }
++        operator uint32_t() const { return load(); }
++        void store(uint32_t n) { value.store(n); notify(); }
++        void fetch_add(uint32_t n, std::memory_order order) {
++            value.fetch_add(n, order);
++            notify();
++        }
++        void notify() {
++            if (!waiters.load()) return;
++            std::lock_guard<std::mutex> guard(lock);
++            changed.notify_all();
++        }
++       private:
++        friend class ProcessResources;
++        std::atomic<uint32_t> value{0};
++        std::atomic<unsigned> waiters{0};
++        std::mutex lock;
++        std::condition_variable changed;
++    };
+
+-    void beginTeardown() const { mClosing.store(true, std::memory_order_release); }
++    Sequence* getSequenceNumberPtr() const { return &mSequenceNumber; }
+
+-    // A lost command is not permission to execute its successors. Keep the
+-    // ordered fast path to a single load, and only cancel on actual teardown.
++    void beginTeardown() const {
++        mClosing.store(true);
++        mSequenceNumber.notify();
++    }
++
+     template <typename Report>
+     bool waitForSequence(uint32_t next, const std::atomic_bool& exiting, Report report) const {
+-        constexpr unsigned kSpin = 64;
+-        constexpr unsigned kShortWait = kSpin + 64;
+-        constexpr unsigned kReport = kShortWait + 500;
+-        unsigned waits = 0;
++        auto& seq = mSequenceNumber;
++        if (next - seq.load() == 1u) return true;
++        const auto warn = std::chrono::steady_clock::now() + std::chrono::milliseconds(500);
++        bool warned = false;
++        std::unique_lock<std::mutex> guard(seq.lock);
++        ++seq.waiters;
++        bool ready = false;
+         for (;;) {
+-            const uint32_t done = mSequenceNumber.load(std::memory_order_seq_cst);
+-            if (next - done == 1u) return true;  // Includes UINT32_MAX -> 0.
+-            if (exiting.load(std::memory_order_relaxed) ||
+-                mClosing.load(std::memory_order_acquire)) return false;
+-
+-            if (waits < kReport && ++waits == kReport) report(done);
+-            if (waits <= kSpin) continue;
+-            if (waits <= kShortWait) {
+-                std::this_thread::sleep_for(std::chrono::microseconds(50));
+-            } else {
+-                std::this_thread::sleep_for(std::chrono::milliseconds(1));
++            const uint32_t done = seq.load();
++            if (next - done == 1u) { ready = true; break; }
++            if (exiting.load() || mClosing.load()) break;
++            if (!warned && std::chrono::steady_clock::now() >= warn) {
++                warned = true;
++                guard.unlock();
++                report(done);
++                guard.lock();
++                continue;
+             }
++            // The independent render-thread exit flag has no notification.
++            // The guard only bounds cancellation, it never advances a gap.
++            seq.changed.wait_for(guard, std::chrono::milliseconds(100));
+         }
++        --seq.waiters;
++        return ready;
+     }
+
+    private:
+-    ProcessResources() : mSequenceNumber(0) {}
+-    mutable std::atomic<uint32_t> mSequenceNumber;
++    ProcessResources() = default;
++    mutable Sequence mSequenceNumber;
+     mutable std::atomic_bool mClosing{false};
+ };
+
+--- a/host/vulkan/vk_decoder.cpp
++++ b/host/vulkan/vk_decoder.cpp
+@@ -145,7 +145,7 @@
+         uint8_t** readStreamPtrPtr = &readStreamPtr;
+         vkReadStream->setHandleMapping(&m_boxedHandleUnwrapMapping);
+
+-        std::atomic<uint32_t>* seqnoPtr =
++        auto* seqnoPtr =
+             processResources ? processResources->getSequenceNumberPtr() : nullptr;
+
+         if (m_queueSubmitWithCommandsEnabled &&

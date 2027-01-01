@@ -18,6 +18,7 @@
 #include <sys/ioctl.h>
 #include <sys/mman.h>
 #endif
+#include <sys/inotify.h>
 #include <sys/prctl.h>
 #include <sys/socket.h>
 #include <sys/stat.h>
@@ -104,6 +105,7 @@ std::vector<char*> cstrings(const std::vector<std::string>& v) {
 // Every fd but 0-2 and `keep`, for a forked child that is not about to exec
 // (and before exec too: the helper's pipes must not leak into guests)
 void close_other_fds(int keep = -1) {
+    signal(SIGCHLD, SIG_DFL); // the helper's wake fd is about to be closed
     std::vector<int> fds;
     if (DIR* d = opendir("/proc/self/fd")) {
         while (dirent* e = readdir(d)) {
@@ -206,7 +208,11 @@ void kill_own_tree() {
             if (waitpid(-1, nullptr, WNOHANG) < 0 && errno == ECHILD) return;
         }
         for (pid_t k : kids) kill(k, SIGKILL);
-        usleep(10000);
+        sigset_t children;
+        sigemptyset(&children);
+        sigaddset(&children, SIGCHLD);
+        const timespec guard{0, 100000000};
+        sigtimedwait(&children, nullptr, &guard);
     }
 }
 
@@ -282,24 +288,6 @@ bool init_storm(pid_t init) {
     }
 }
 
-// Waits up to timeout_ms for pid, SIGKILLs it after that
-void reap(pid_t& pid, int signal_first, int timeout_ms) {
-    if (pid <= 0) return;
-    if (signal_first) kill(pid, signal_first);
-    const int64_t deadline = monotonic_ms() + timeout_ms;
-    for (;;) {
-        const pid_t w = waitpid(pid, nullptr, WNOHANG);
-        if (w == pid || (w < 0 && errno == ECHILD)) break;
-        if (monotonic_ms() >= deadline) {
-            kill(pid, SIGKILL);
-            waitpid(pid, nullptr, 0);
-            break;
-        }
-        usleep(20000);
-    }
-    pid = -1;
-}
-
 // True once pid has exited (reaped), with its exit code
 bool exited(pid_t pid, int* code) {
     if (pid <= 0) return false;
@@ -336,7 +324,23 @@ const char* state_name(Instance::State s) { return kStateNames[(int)s]; }
 
 Instance::Instance(InstanceConfig cfg) : cfg_(std::move(cfg)), layout_(layout_for(cfg_.path)) {}
 
-Instance::~Instance() { teardown(); }
+Instance::~Instance() {
+    // The server normally drains all children before releasing this object.
+    if (active() || stopping()) {
+        sigset_t mask, old;
+        sigemptyset(&mask);
+        sigaddset(&mask, SIGCHLD);
+        sigprocmask(SIG_BLOCK, &mask, &old);
+        stop();
+        while (stopping()) {
+            const auto ms = std::max<int64_t>(0, stop_deadline_ - monotonic_ms());
+            const timespec timeout{ms / 1000, (ms % 1000) * 1000000};
+            sigtimedwait(&mask, nullptr, &timeout);
+            finish_stop();
+        }
+        sigprocmask(SIG_SETMASK, &old, nullptr);
+    }
+}
 
 bool Instance::start(std::string* error) {
     if (active()) {
@@ -482,7 +486,7 @@ bool Instance::launch_init(std::string* error) {
     const auto env = guest_env();
 
     int report[2];
-    if (pipe2(report, O_CLOEXEC) != 0) {
+    if (pipe2(report, O_CLOEXEC | O_NONBLOCK) != 0) {
         if (error) *error = std::string("pipe: ") + strerror(errno);
         return false;
     }
@@ -499,14 +503,44 @@ bool Instance::launch_init(std::string* error) {
         if (error) *error = std::string("fork: ") + strerror(errno);
         return false;
     }
-    pid_t init = -1;
-    const bool got = read(report[0], &init, sizeof init) == (ssize_t)sizeof init;
-    close(report[0]);
-    init_pid_ = got ? init : -1;
+    report_fd_ = report[0];
     return true;
 }
 
+int Instance::prepare_wait(std::vector<pollfd>& fds) const {
+    if (report_fd_ >= 0) fds.push_back({report_fd_, POLLIN, 0});
+    if (watch_fd_ >= 0) fds.push_back({watch_fd_, POLLIN, 0});
+    if (input_fd_ >= 0 && !pending_input_.empty()) fds.push_back({input_fd_, POLLOUT, 0});
+    int64_t deadline;
+    if (stopping()) deadline = stop_deadline_;
+    else if (phase_ == Phase::WaitBinderd) deadline = phase_since_ms_ + kBinderdStartMs;
+    else if (phase_ == Phase::Booting) deadline = phase_since_ms_ + int64_t(cfg_.boot_timeout_s) * 1000;
+    else return -1;
+    const auto left = std::clamp<int64_t>(deadline - monotonic_ms(), 0, INT32_MAX);
+    return !stopping() && watch_fd_ < 0 ? std::min<int64_t>(left, 200) : left;
+}
+
+void Instance::close_watchers() {
+    if (watch_fd_ >= 0) close(watch_fd_);
+    watch_fd_ = -1;
+}
+
 void Instance::poll() {
+    if (stopping()) return finish_stop();
+    if (report_fd_ >= 0) {
+        pid_t init;
+        auto n = read(report_fd_, &init, sizeof init);
+        if (n == (ssize_t)sizeof init) init_pid_ = init;
+        if (n >= 0 || (errno != EAGAIN && errno != EINTR)) {
+            close(report_fd_);
+            report_fd_ = -1;
+        }
+    }
+    if (watch_fd_ >= 0) {
+        alignas(inotify_event) char buf[4096];
+        while (read(watch_fd_, buf, sizeof buf) > 0) {}
+    }
+    flush_input();
     for (auto it = detached_.begin(); it != detached_.end();) {
         if (exited(*it, nullptr)) it = detached_.erase(it);
         else ++it;
@@ -522,6 +556,14 @@ void Instance::poll() {
             const std::string msg = tail_file(layout_.logs + "/prepare.log", 1);
             return fail("Preparing the rootfs failed: " + (msg.empty() ? "exit " + std::to_string(code) : msg.substr(0, msg.size() - 1)));
         }
+        // Arm before starting writers. Always check file state after arming.
+        watch_fd_ = inotify_init1(IN_NONBLOCK | IN_CLOEXEC);
+        for (const auto& dir : {layout_.binderfs, layout_.run, layout_.rootfs + "/dev/input"}) {
+            if (watch_fd_ < 0 || inotify_add_watch(watch_fd_, dir.c_str(), IN_CREATE | IN_MOVED_TO) < 0) {
+                close_watchers();
+                break;
+            }
+        }
         if (!launch_services(&why)) return fail(why);
         phase_ = Phase::WaitBinderd;
         phase_since_ms_ = monotonic_ms();
@@ -532,7 +574,7 @@ void Instance::poll() {
             return fail("binderd exited (" + std::to_string(code) + ")");
         }
         if (!path_exists(layout_.binderfs + "/ready")) {
-            if (monotonic_ms() - phase_since_ms_ > kBinderdStartMs) fail("binderd did not start");
+            if (monotonic_ms() - phase_since_ms_ >= kBinderdStartMs) fail("binderd did not start");
             return;
         }
         if (!launch_init(&why)) return fail(why);
@@ -542,6 +584,7 @@ void Instance::poll() {
     case Phase::Booting:
     case Phase::Up:
         break;
+    case Phase::Stopping:
     case Phase::Idle:
         return;
     }
@@ -576,49 +619,85 @@ void Instance::poll() {
                 input_peers_[i] = open(path.c_str(), O_RDWR | O_NONBLOCK | O_NOFOLLOW | O_CLOEXEC);
         }
         if (path_exists(layout_.run + "/boot_completed")) {
+            close_watchers();
             booted_ = true;
             phase_ = Phase::Up;
             if (state_ == State::Booting) state_ = State::Running;
-        } else if (monotonic_ms() - phase_since_ms_ > (int64_t)cfg_.boot_timeout_s * 1000) {
+        } else if (monotonic_ms() - phase_since_ms_ >= (int64_t)cfg_.boot_timeout_s * 1000) {
             fail("Android did not finish booting in " + std::to_string(cfg_.boot_timeout_s) + " s");
         }
     }
 }
 
 void Instance::fail(const std::string& why) {
-    teardown();
     error_ = why;
-    state_ = State::Error;
+    begin_stop();
 }
 
-void Instance::teardown() {
+void Instance::begin_stop() {
+    if (stopping()) return;
+    close_watchers();
+    if (report_fd_ >= 0) close(report_fd_);
+    report_fd_ = -1;
     for (int& fd : input_peers_) {
         if (fd >= 0) close(fd);
         fd = -1;
     }
-    if (state_ == State::Paused) resume();
-    reap(prep_pid_, SIGKILL, 1000);
-    reap(keeper_pid_, SIGTERM, 8000);
-    reap(binderd_pid_, SIGTERM, 2000);
-    reap(kumquat_pid_, SIGTERM, 2000);
-    reap(wl_pid_, SIGTERM, 2000);
-    reap(pulse_pid_, SIGTERM, 2000);
-    for (pid_t& p : detached_) reap(p, SIGKILL, 1000);
-    detached_.clear();
     if (input_fd_ >= 0) close(input_fd_);
     input_fd_ = -1;
+    pending_input_.clear();
+    if (state_ == State::Paused) resume();
+    phase_ = Phase::Stopping;
+    if (prep_pid_ > 0) kill(prep_pid_, SIGKILL);
+    if (keeper_pid_ > 0) kill(keeper_pid_, SIGTERM);
+    for (auto p : detached_) kill(p, SIGKILL);
+    services_stopping_ = false;
+    stop_deadline_ = monotonic_ms() + 8000;
+    finish_stop();
+}
+
+void Instance::finish_stop() {
+    const auto now = monotonic_ms();
+    auto done = [&](pid_t& pid) {
+        if (pid <= 0) return true;
+        const auto w = waitpid(pid, nullptr, WNOHANG);
+        if (w == pid || (w < 0 && errno == ECHILD)) {
+            pid = -1;
+            return true;
+        }
+        if (now >= stop_deadline_) kill(pid, SIGKILL);
+        return false;
+    };
+    bool waiting = !done(prep_pid_);
+    waiting |= !done(keeper_pid_);
+    for (auto& p : detached_) waiting |= !done(p);
+    if (!waiting) {
+        // Services must outlive init, but can exit concurrently after it.
+        if (!services_stopping_) {
+            for (pid_t p : {binderd_pid_, kumquat_pid_, wl_pid_, pulse_pid_})
+                if (p > 0) kill(p, SIGTERM);
+            services_stopping_ = true;
+            stop_deadline_ = now + 2000;
+        }
+        for (auto p : {&binderd_pid_, &kumquat_pid_, &wl_pid_, &pulse_pid_}) waiting |= !done(*p);
+    }
+    if (waiting) {
+        if (now >= stop_deadline_) stop_deadline_ = now + 1000;
+        return;
+    }
+    detached_.clear();
     init_pid_ = -1;
     phase_ = Phase::Idle;
+    state_ = error_.empty() ? State::Stopped : State::Error;
 }
 
 void Instance::stop() {
-    teardown();
     error_.clear();
-    state_ = State::Stopped;
+    begin_stop();
 }
 
 bool Instance::pause() {
-    if (state_ != State::Running || keeper_pid_ <= 0) return false;
+    if (stopping() || state_ != State::Running || keeper_pid_ <= 0) return false;
     // Twice: a process forked during the first pass is caught by the second
     for (int pass = 0; pass < 2; ++pass)
         for (pid_t p : descendants_of(keeper_pid_)) kill(p, SIGSTOP);
@@ -642,8 +721,8 @@ std::vector<std::string> Instance::exec_argv(const std::vector<std::string>& arg
     return out;
 }
 
-ExecResult Instance::exec(const std::vector<std::string>& argv, int timeout_ms) const {
-    ExecResult r;
+ExecJob Instance::submit(const std::vector<std::string>& argv, int timeout_ms) const {
+    ExecJob r;
     if (phase_ != Phase::Booting && phase_ != Phase::Up) {
         r.error = "instance is not running";
         return r;
@@ -672,30 +751,50 @@ ExecResult Instance::exec(const std::vector<std::string>& argv, int timeout_ms) 
         r.error = std::string("fork: ") + strerror(errno);
         return r;
     }
-    const int64_t deadline = monotonic_ms() + timeout_ms;
-    char buf[4096];
-    for (;;) {
-        const int64_t left = deadline - monotonic_ms();
-        if (left <= 0) {
-            r.timed_out = true;
+    r.pid = pid;
+    r.fd = out[0];
+    r.deadline = monotonic_ms() + timeout_ms;
+    if (fcntl(r.fd, F_SETFL, O_NONBLOCK) < 0) {
+        r.error = "cannot monitor guest output";
+        r.cancel();
+    }
+    return r;
+}
+
+void ExecJob::cancel() {
+    if (fd >= 0) close(fd);
+    fd = -1;
+    if (pid > 0) kill(pid, SIGKILL);
+    deadline = -1;
+}
+
+bool ExecJob::advance() {
+    // Bounded drain: a chatty process cannot starve input or other jobs.
+    char buf[16384];
+    for (int i = 0; fd >= 0 && i < 8; ++i) {
+        const auto n = read(fd, buf, sizeof buf);
+        if (n < 0 && (errno == EAGAIN || errno == EINTR)) break;
+        if (n <= 0) {
+            close(fd);
+            fd = -1;
             break;
         }
-        pollfd p{out[0], POLLIN, 0};
-        const int pr = ::poll(&p, 1, (int)std::min<int64_t>(left, 1000));
-        if (pr < 0 && errno != EINTR) break;
-        if (pr <= 0) continue;
-        const ssize_t n = read(out[0], buf, sizeof buf);
-        if (n < 0 && errno == EINTR) continue;
-        if (n <= 0) break;
-        if (r.output.size() < (1u << 20)) r.output.append(buf, (size_t)n);
+        output.append(buf, std::min<size_t>(n, (1u << 20) - output.size()));
     }
-    close(out[0]);
-    if (r.timed_out) kill(pid, SIGKILL);
-    int st = 0;
-    while (waitpid(pid, &st, 0) < 0 && errno == EINTR) {
+    if (pid > 0) {
+        int st;
+        const auto w = waitpid(pid, &st, WNOHANG);
+        if (w == pid || (w < 0 && errno == ECHILD)) {
+            if (w == pid && WIFEXITED(st)) exit_code = WEXITSTATUS(st);
+            pid = -1;
+        }
     }
-    r.exit_code = r.timed_out ? -1 : (WIFEXITED(st) ? WEXITSTATUS(st) : -1);
-    return r;
+    // EOF and child exit can arrive in either order.
+    if ((pid > 0 || fd >= 0) && deadline >= 0 && monotonic_ms() >= deadline) {
+        timed_out = true;
+        cancel();
+    }
+    return pid < 0 && fd < 0;
 }
 
 void Instance::exec_detached(const std::vector<std::string>& argv) {
@@ -723,31 +822,42 @@ void Instance::exec_detached(const std::vector<std::string>& argv) {
 
 bool Instance::send_input(const std::string& line) {
     if (phase_ != Phase::Booting && phase_ != Phase::Up) return false;
-    const std::string msg = line + "\n";
+    if (pending_input_.size() + line.size() > 65536) return false;
+    pending_input_ += line + "\n";
+    flush_input();
+    return input_fd_ >= 0;
+}
+
+void Instance::flush_input() {
+    if (pending_input_.empty()) return;
     for (int attempt = 0; attempt < 2; ++attempt) {
         if (input_fd_ < 0) {
             // Through a dir fd: the socket's full path does not fit in sun_path
             const int dir = open(layout_.work.c_str(), O_PATH | O_DIRECTORY | O_CLOEXEC);
-            if (dir < 0) return false;
+            if (dir < 0) { pending_input_.clear(); return; }
             sockaddr_un sa{};
             sa.sun_family = AF_UNIX;
             snprintf(sa.sun_path, sizeof sa.sun_path, "/proc/self/fd/%d/input", dir);
-            const int fd = socket(AF_UNIX, SOCK_STREAM | SOCK_CLOEXEC, 0);
+            const int fd = socket(AF_UNIX, SOCK_STREAM | SOCK_CLOEXEC | SOCK_NONBLOCK, 0);
             const bool ok = fd >= 0 && connect(fd, reinterpret_cast<sockaddr*>(&sa), sizeof sa) == 0;
             close(dir);
             if (!ok) {
                 if (fd >= 0) close(fd);
-                return false;
+                pending_input_.clear();
+                return;
             }
-            timeval tv{0, 200000};
-            setsockopt(fd, SOL_SOCKET, SO_SNDTIMEO, &tv, sizeof tv);
             input_fd_ = fd;
         }
-        if (send(input_fd_, msg.data(), msg.size(), MSG_NOSIGNAL) == (ssize_t)msg.size()) return true;
+        const auto n = send(input_fd_, pending_input_.data(), pending_input_.size(), MSG_NOSIGNAL);
+        if (n < 0 && (errno == EAGAIN || errno == EINTR)) return;
+        if (n > 0) {
+            pending_input_.erase(0, n);
+            return;
+        }
         close(input_fd_);
         input_fd_ = -1;
     }
-    return false;
+    pending_input_.clear();
 }
 
 std::string Instance::diagnostics() const {
@@ -762,10 +872,6 @@ std::string Instance::diagnostics() const {
     }
     const std::string kmsg = tail_file(layout_.rootfs + "/dev/kmsg", 40);
     if (!kmsg.empty()) out += "\n--- kmsg\n" + kmsg;
-    if (booted_ && state_ == State::Running) {
-        const ExecResult r = exec({"logcat", "-d", "-t", "80", "-v", "brief"}, 8000);
-        if (!r.output.empty()) out += "\n--- logcat\n" + r.output;
-    }
     return out;
 }
 

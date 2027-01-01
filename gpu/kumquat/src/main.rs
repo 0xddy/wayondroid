@@ -64,38 +64,66 @@ fn ahb_export(ahb: i64) -> Result<i32, ()> {
     if dup < 0 { Err(()) } else { Ok(dup) }
 }
 
-/// Answers one app connection on the AHB socket until it closes
-fn serve_ahb(fd: c_int, send: SendHandle, release: Release) {
+// Service one request per ready peer. The two records form one reply:
+// if the client cannot take both, drop the connection rather than leaving
+// an ambiguous status in front of the next reply.
+fn serve_ahb(fd: c_int, send: SendHandle, release: Release) -> bool {
+    let mut id = [0u8; 4];
+    let n = unsafe { libc::recv(fd, id.as_mut_ptr().cast(), 4, 0) };
+    if n < 0 {
+        return matches!(std::io::Error::last_os_error().raw_os_error(), Some(libc::EINTR | libc::EAGAIN));
+    }
+    if n != 4 { return false; }
+    let ahb = unsafe { tawc_gfxstream_lookup_ahb(u32::from_le_bytes(id)) };
+    let status: u32 = if ahb.is_null() { 1 } else { 0 };
+    let sent = unsafe { libc::send(fd, status.to_le_bytes().as_ptr().cast(), 4, libc::MSG_NOSIGNAL) } == 4
+        && (ahb.is_null() || unsafe { send(ahb, fd) } == 0);
+    if !ahb.is_null() {
+        unsafe { release(ahb) };
+    }
+    sent
+}
+
+fn run_ahb(listener: c_int, send: SendHandle, release: Release) {
+    const FLAGS: c_int = libc::SOCK_CLOEXEC | libc::SOCK_NONBLOCK;
+    let watch = |fd| libc::pollfd { fd, events: libc::POLLIN, revents: 0 };
+    let mut peers = vec![watch(listener)];
     loop {
-        let mut id = [0u8; 4];
-        let n = unsafe { libc::recv(fd, id.as_mut_ptr().cast(), 4, 0) };
-        if n != 4 {
+        if unsafe { libc::poll(peers.as_mut_ptr(), peers.len() as _, -1) } < 0 {
+            if std::io::Error::last_os_error().kind() == std::io::ErrorKind::Interrupted { continue; }
             break;
         }
-        let ahb = unsafe { tawc_gfxstream_lookup_ahb(u32::from_le_bytes(id)) };
-        let status: u32 = if ahb.is_null() { 1 } else { 0 };
-        let sent = unsafe { libc::send(fd, status.to_le_bytes().as_ptr().cast(), 4, libc::MSG_NOSIGNAL) } == 4
-            && (ahb.is_null() || unsafe { send(ahb, fd) } == 0);
-        if !ahb.is_null() {
-            unsafe { release(ahb) };
+        for i in (1..peers.len()).rev() {
+            let p = &peers[i];
+            if p.revents == 0 { continue; }
+            if p.revents & libc::POLLIN == 0 || !serve_ahb(p.fd, send, release) {
+                unsafe { libc::close(peers.swap_remove(i).fd) };
+            }
         }
-        if !sent {
+        if peers[0].revents & libc::POLLIN != 0 {
+            let fd = unsafe { libc::accept4(listener, std::ptr::null_mut(), std::ptr::null_mut(), FLAGS) };
+            if fd >= 0 {
+                if peers.len() <= 16 { peers.push(watch(fd)); }
+                else { unsafe { libc::close(fd) }; }
+            }
+        } else if peers[0].revents != 0 {
             break;
         }
     }
-    unsafe { libc::close(fd) };
+    for p in peers { unsafe { libc::close(p.fd) }; }
+    eprintln!("vine_kumquat: AHB listener stopped");
 }
 
 fn listen_ahb(name: &str) {
     let send = nativewindow(c"AHardwareBuffer_sendHandleToUnixSocket");
     let release = nativewindow(c"AHardwareBuffer_release");
     if send.is_null() || release.is_null() {
-        eprintln!("vine_kumquat: no AHardwareBuffer socket API, frames go through the CPU");
+        eprintln!("vine_kumquat: no AHardwareBuffer socket API");
         return;
     }
     let send = unsafe { std::mem::transmute::<*mut libc::c_void, SendHandle>(send) };
     let release = unsafe { std::mem::transmute::<*mut libc::c_void, Release>(release) };
-    let fd = unsafe { libc::socket(libc::AF_UNIX, libc::SOCK_SEQPACKET | libc::SOCK_CLOEXEC, 0) };
+    let fd = unsafe { libc::socket(libc::AF_UNIX, libc::SOCK_SEQPACKET | libc::SOCK_NONBLOCK | libc::SOCK_CLOEXEC, 0) };
     let mut sa: libc::sockaddr_un = unsafe { std::mem::zeroed() };
     sa.sun_family = libc::AF_UNIX as libc::sa_family_t;
     let bytes = name.as_bytes();
@@ -115,15 +143,7 @@ fn listen_ahb(name: &str) {
         unsafe { libc::close(fd) };
         return;
     }
-    std::thread::spawn(move || loop {
-        let c = unsafe { libc::accept4(fd, std::ptr::null_mut(), std::ptr::null_mut(), libc::SOCK_CLOEXEC) };
-        if c >= 0 {
-            std::thread::spawn(move || serve_ahb(c, send, release));
-        } else if std::io::Error::last_os_error().raw_os_error() != Some(libc::EINTR) {
-            eprintln!("vine_kumquat: AHB socket accept: {}", std::io::Error::last_os_error());
-            return;
-        }
-    });
+    std::thread::spawn(move || run_ahb(fd, send, release));
 }
 
 /// kumquat and rutabaga log through `log`; send it to our log file

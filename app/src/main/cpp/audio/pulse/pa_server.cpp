@@ -77,29 +77,45 @@ void now_timeval(uint32_t* sec, uint32_t* usec) {
     *usec = (uint32_t)tv.tv_usec;
 }
 
-// Front-trimmed byte queue
+// Allocate once when the stream is negotiated. Overflow discards the
+// oldest bytes and returns their count for Pulse's credit accounting.
 struct ByteQueue {
-    std::vector<uint8_t> d;
-    size_t head = 0;
-    size_t size() const { return d.size() - head; }
-    void push(const uint8_t* p, size_t n) {
-        if (head > 65536 && head * 2 > d.size()) {
-            d.erase(d.begin(), d.begin() + (ptrdiff_t)head);
-            head = 0;
+    std::unique_ptr<uint8_t[]> data;
+    size_t capacity = 0, head = 0, used = 0;
+
+    void init(size_t limit) {
+        data.reset(new uint8_t[limit]);
+        capacity = limit;
+    }
+    size_t size() const { return used; }
+    void clear() { head = used = 0; }
+    size_t push(const uint8_t* p, size_t n) {
+        const size_t drop = n > capacity - used ? n - (capacity - used) : 0;
+        if (n >= capacity) {
+            clear();
+            if (p) p += n - capacity;
+            n = capacity;
+        } else if (drop) pop(nullptr, drop);
+        const size_t tail = (head + used) % capacity;
+        const size_t first = std::min(n, capacity - tail);
+        if (p) {
+            memcpy(data.get() + tail, p, first);
+            if (n > first) memcpy(data.get(), p + first, n - first);
+        } else {
+            memset(data.get() + tail, 0, first);
+            if (n > first) memset(data.get(), 0, n - first);
         }
-        d.insert(d.end(), p, p + n);
+        used += n;
+        return drop;
     }
     void pop(uint8_t* out, size_t n) {
-        if (out) memcpy(out, d.data() + head, n);
-        head += n;
-        if (head == d.size()) {
-            d.clear();
-            head = 0;
+        if (out) {
+            const size_t first = std::min(n, capacity - head);
+            memcpy(out, data.get() + head, first);
+            if (n > first) memcpy(out + first, data.get(), n - first);
         }
-    }
-    void clear() {
-        d.clear();
-        head = 0;
+        head = (head + n) % capacity;
+        used -= n;
     }
 };
 
@@ -133,7 +149,11 @@ struct Playback {
     std::unique_ptr<Device> device; // last: stopped before the rest goes
 
     void pull(uint8_t* dst, size_t bytes) {
-        std::lock_guard<std::mutex> lock(mu);
+        std::unique_lock<std::mutex> lock(mu, std::try_to_lock);
+        if (!lock) {
+            memset(dst, ss.format == kU8 ? 0x80 : 0, bytes);
+            return;
+        }
         size_t got = 0;
         if (!corked) {
             if (prebuffering && queue.size() >= std::max<size_t>(prebuf, 1)) {
@@ -175,15 +195,10 @@ struct Record {
     std::unique_ptr<Device> device;
 
     void push(const uint8_t* src, size_t bytes) {
-        std::lock_guard<std::mutex> lock(mu);
-        if (corked) return;
-        queue.push(src, bytes);
+        std::unique_lock<std::mutex> lock(mu, std::try_to_lock);
+        if (!lock || corked) return;
+        read_index += (int64_t)queue.push(src, bytes);
         write_index += (int64_t)bytes;
-        if (queue.size() > maxlength) {
-            const size_t drop = queue.size() - maxlength;
-            queue.pop(nullptr, drop);
-            read_index += (int64_t)drop;
-        }
     }
 };
 
@@ -314,31 +329,24 @@ bool Connection::flush() {
 void Connection::memblock(const Descriptor& d, const uint8_t* p) {
     Playback* s = playback(d.channel);
     if (!s || !d.length) return;
-    {
-        std::lock_guard<std::mutex> lock(s->mu);
-        // Relative seeks forward leave a gap of silence; backwards ones
-        // (rewriting queued audio) are not supported and append.
-        if ((d.flags & 0xff) == 0 && d.offset > 0) {
-            const std::vector<uint8_t> gap((size_t)std::min<int64_t>(d.offset, kMaxQueue), 0);
-            s->queue.push(gap.data(), gap.size());
-            s->write_index += (int64_t)gap.size();
-        }
-        s->queue.push(p, d.length);
-        s->write_index += d.length;
-        s->received += d.length;
-        if (s->ss.format == kS16le) {
-            for (size_t i = 0; i + 1 < d.length; i += 2) {
-                const int v = std::abs((int)(int16_t)(p[i] | p[i + 1] << 8));
-                if (v > s->peak) s->peak = v;
-            }
-        }
-        if (s->queue.size() > s->maxlength) {
-            const size_t drop = s->queue.size() - s->maxlength;
-            s->queue.pop(nullptr, drop);
-            s->read_index += (int64_t)drop;
-            s->missing += (int64_t)drop;
+    s->received += d.length;
+    if (s->ss.format == kS16le) {
+        for (size_t i = 0; i + 1 < d.length; i += 2) {
+            const int v = std::abs((int)(int16_t)(p[i] | p[i + 1] << 8));
+            if (v > s->peak) s->peak = v;
         }
     }
+    std::lock_guard<std::mutex> lock(s->mu);
+    size_t drop = 0;
+    if ((d.flags & 0xff) == 0 && d.offset > 0) {
+        const size_t gap = std::min<int64_t>(d.offset, kMaxQueue);
+        drop += s->queue.push(nullptr, gap);
+        s->write_index += (int64_t)gap;
+    }
+    drop += s->queue.push(p, d.length);
+    s->write_index += d.length;
+    s->read_index += (int64_t)drop;
+    s->missing += (int64_t)drop;
 }
 
 void Connection::service() {
@@ -423,6 +431,7 @@ void Connection::create_playback(uint32_t tag, TagReader& r) {
     const size_t fs = frame_size(s->ss);
     if (s->maxlength == kInvalidIndex || s->maxlength > kMaxQueue) s->maxlength = kMaxQueue;
     s->maxlength = std::max<uint32_t>(round_down(s->maxlength, fs), (uint32_t)fs);
+    s->queue.init(s->maxlength);
     if (s->tlength == kInvalidIndex) s->tlength = usec_to_bytes(kTlengthUsec, s->ss);
     s->tlength = std::min(std::max<uint32_t>(round_down(s->tlength, fs), (uint32_t)fs), s->maxlength);
     if (s->minreq == kInvalidIndex)
@@ -479,6 +488,7 @@ void Connection::create_record(uint32_t tag, TagReader& r) {
     const size_t fs = frame_size(s->ss);
     if (s->maxlength == kInvalidIndex || s->maxlength > kMaxQueue) s->maxlength = kMaxQueue;
     s->maxlength = std::max<uint32_t>(round_down(s->maxlength, fs), (uint32_t)fs);
+    s->queue.init(s->maxlength);
     if (s->fragsize == kInvalidIndex) s->fragsize = usec_to_bytes(kFragsizeUsec, s->ss);
     s->fragsize = std::min(std::max<uint32_t>(round_down(s->fragsize, fs), (uint32_t)fs), s->maxlength);
     s->corked = corked;

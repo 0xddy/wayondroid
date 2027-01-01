@@ -41,6 +41,11 @@ public:
     void set_frame_rate(float hz);
     // The guest restarted: its GPU server and resource ids are new
     void reset();
+    void set_notifications(int fd);
+    int pending_fd() const { return requested_ ? sock_ : -1; }
+    int timeout_ms() const;
+    void advance(short events);
+    void cancel_pending();
 
 private:
     AHardwareBuffer* buffer(uint32_t resource);
@@ -56,6 +61,9 @@ private:
     float frame_rate_ = 0;
     bool rate_dirty_ = false;
     int sock_ = -1;
+    uint32_t requested_ = 0;
+    bool awaiting_handle_ = false;
+    int64_t deadline_ = 0;
     int64_t retry_after_ms_ = 0;
     // Newest last; resource ids are never reused, so entries stay valid
     std::vector<std::pair<uint32_t, AHardwareBuffer*>> buffers_;

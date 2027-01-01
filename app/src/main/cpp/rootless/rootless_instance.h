@@ -3,6 +3,7 @@
 #include "rootless_prep.h"
 
 #include <cstdint>
+#include <poll.h>
 #include <string>
 #include <vector>
 #include <sys/types.h>
@@ -23,7 +24,13 @@ struct InstanceConfig {
     bool gpu = false;            // graphics=gfxstream: vine_kumquat on the host GPU
 };
 
-struct ExecResult {
+struct ExecJob {
+    pid_t pid = -1;
+    int fd = -1;
+    int64_t deadline = 0;
+    void cancel();
+    bool advance();
+
     int exit_code = -1;          // -1 when killed on timeout or not started
     bool timed_out = false;
     std::string output;          // stdout and stderr together
@@ -47,6 +54,8 @@ public:
     // Advances the boot and notices exits; never blocks
     void poll();
     void stop();
+    bool stopping() const { return phase_ == Phase::Stopping; }
+    int prepare_wait(std::vector<pollfd>& fds) const;
     bool pause();
     bool resume();
 
@@ -59,7 +68,7 @@ public:
     const Layout& layout() const { return layout_; }
 
     // Runs a command in the guest as root, through the guest's sh and PATH
-    ExecResult exec(const std::vector<std::string>& argv, int timeout_ms) const;
+    ExecJob submit(const std::vector<std::string>& argv, int timeout_ms) const;
     // The same without waiting; its output is dropped
     void exec_detached(const std::vector<std::string>& argv);
     // One input line for vine_wl (input_lines.h)
@@ -67,10 +76,13 @@ public:
     std::string diagnostics() const;
 
 private:
-    enum class Phase { Idle, Preparing, WaitBinderd, Booting, Up };
+    enum class Phase { Idle, Preparing, WaitBinderd, Booting, Up, Stopping };
 
     void fail(const std::string& why);
-    void teardown();
+    void begin_stop();
+    void finish_stop();
+    void flush_input();
+    void close_watchers();
     bool launch_services(std::string* error);
     bool launch_init(std::string* error);
     std::vector<std::string> exec_argv(const std::vector<std::string>& argv) const;
@@ -88,6 +100,10 @@ private:
     pid_t prep_pid_ = -1, binderd_pid_ = -1, wl_pid_ = -1, pulse_pid_ = -1, kumquat_pid_ = -1, keeper_pid_ = -1, init_pid_ = -1;
     std::vector<pid_t> detached_;
     int input_fd_ = -1;
+    int watch_fd_ = -1, report_fd_ = -1;
+    int64_t stop_deadline_ = 0;
+    bool services_stopping_ = false;
+    std::string pending_input_;
 };
 
 const char* state_name(Instance::State s);
