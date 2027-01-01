@@ -1,0 +1,141 @@
+diff --git a/host/common/include/gfxstream/host/process_resources.h b/host/common/include/gfxstream/host/process_resources.h
+--- a/host/common/include/gfxstream/host/process_resources.h
++++ b/host/common/include/gfxstream/host/process_resources.h
+@@ -17,6 +17,9 @@
+ #define _PROCESS_RESOURCES_H
+
+ #include <atomic>
++#include <chrono>
++#include <cstdint>
++#include <thread>
+ #include <memory>
+ #include "gfxstream/Compiler.h"
+
+@@ -35,9 +38,36 @@
+     ~ProcessResources() = default;
+     std::atomic<uint32_t>* getSequenceNumberPtr() const { return &mSequenceNumber; }
+
++    void beginTeardown() const { mClosing.store(true, std::memory_order_release); }
++
++    // A lost command is not permission to execute its successors. Keep the
++    // ordered fast path to a single load, and only cancel on actual teardown.
++    template <typename Report>
++    bool waitForSequence(uint32_t next, const std::atomic_bool& exiting, Report report) const {
++        constexpr unsigned kSpin = 64;
++        constexpr unsigned kShortWait = kSpin + 64;
++        constexpr unsigned kReport = kShortWait + 500;
++        unsigned waits = 0;
++        for (;;) {
++            const uint32_t done = mSequenceNumber.load(std::memory_order_seq_cst);
++            if (next - done == 1u) return true;  // Includes UINT32_MAX -> 0.
++            if (exiting.load(std::memory_order_relaxed) ||
++                mClosing.load(std::memory_order_acquire)) return false;
++
++            if (waits < kReport && ++waits == kReport) report(done);
++            if (waits <= kSpin) continue;
++            if (waits <= kShortWait) {
++                std::this_thread::sleep_for(std::chrono::microseconds(50));
++            } else {
++                std::this_thread::sleep_for(std::chrono::milliseconds(1));
++            }
++        }
++    }
++
+    private:
+     ProcessResources() : mSequenceNumber(0) {}
+     mutable std::atomic<uint32_t> mSequenceNumber;
++    mutable std::atomic_bool mClosing{false};
+ };
+
+ }  // namespace host
+diff --git a/host/virtio_gpu_context.cpp b/host/virtio_gpu_context.cpp
+--- a/host/virtio_gpu_context.cpp
++++ b/host/virtio_gpu_context.cpp
+@@ -13,6 +13,7 @@
+ // limitations under the License.
+
+ #include "virtio_gpu_context.h"
++#include "frame_buffer.h"
+
+ #include "gfxstream/common/logging.h"
+
+@@ -37,9 +38,13 @@
+ }
+
+ int VirtioGpuContext::Destroy(const address_space_device_control_ops& asgOps) {
++    // destroy_handle joins render threads. A decoder waiting for another
++    // stream from the dead context cannot wait for cleanupProcGLObjects,
++    // which runs only AFTER the joins. Keep the resources alive until then.
++    if (auto* fb = FrameBuffer::getFB()) {
++        if (auto* resources = fb->getProcessResources(mId)) resources->beginTeardown();
++    }
+     for (const auto& [_, handle] : mAddressSpaceHandles) {
+-        // Note: this can hang as is but this has only been observed to
+-        // happen during shutdown. See b/329287602#comment8.
+         asgOps.destroy_handle(handle);
+     }
+
+diff --git a/host/vulkan/vk_decoder.cpp b/host/vulkan/vk_decoder.cpp
+--- a/host/vulkan/vk_decoder.cpp
++++ b/host/vulkan/vk_decoder.cpp
+@@ -116,7 +116,6 @@
+ size_t VkDecoder::Impl::decode(void* buf, size_t len, IOStream* ioStream,
+                                const ProcessResources* processResources,
+                                const VkDecoderContext& context) {
+-    const char* processName = context.processName;
+     auto& gfx_logger = *context.gfxApiLogger;
+     auto& shouldExit = *context.shouldExit;
+     if (len < 8) return 0;
+@@ -162,23 +161,14 @@
+                     seqno, gfxstream::base::getCurrentThreadId());
+             }
+             if (seqnoPtr && !m_forSnapshotLoad) {
+-                {
+-                    while ((seqno - seqnoPtr->load(std::memory_order_seq_cst) != 1)) {
+-                        if (shouldExit.load(std::memory_order_relaxed)) {
+-                            GFXSTREAM_WARNING(
+-                                "Process=%s is exitting. Skip processing seqno=%d on thread=0x%x.",
+-                                processName ? processName : "null", seqno,
+-                                gfxstream::base::getCurrentThreadId());
+-                            return 0;
+-                        }
+-#if (defined(_MSC_VER) && (defined(_M_IX86) || defined(_M_X64)))
+-                        _mm_pause();
+-#elif (defined(__GNUC__) && (defined(__i386__) || defined(__x86_64__)))
+-                        __asm__ __volatile__("pause;");
+-#endif
+-                    }
+-                    m_prevSeqno = seqno;
+-                }
++                if (!processResources->waitForSequence(seqno, shouldExit, [&](uint32_t done) {
++                        GFXSTREAM_WARNING("Vulkan sequence stalled: opcode=%u done=%u waiting=%u",
++                                          opcode, done, seqno);
++                    })) {
++                    shouldExit.store(true, std::memory_order_relaxed);
++                    return 0;
++                }
++                m_prevSeqno = seqno;
+             }
+         }
+
+diff --git a/host/render_thread.cpp b/host/render_thread.cpp
+--- a/host/render_thread.cpp
++++ b/host/render_thread.cpp
+@@ -348,7 +348,7 @@
+
+     const ProcessResources* processResources = nullptr;
+     bool anyProgress = false;
+-    while (true) {
++    while (!tInfo->m_shouldExit.load(std::memory_order_relaxed)) {
+         // Let's make sure we read enough data for at least some processing.
+         uint32_t packetSize;
+         if (readBuf.validData() >= 8) {
+@@ -447,6 +447,8 @@
+                 };
+                 last = tInfo->m_vkInfo->m_vkDec.decode(readBuf.buf(), readBuf.validData(), ioStream,
+                                                       processResources, context);
++                // Do not retry a cancelled Vulkan packet with the GL decoders.
++                if (!last && tInfo->m_shouldExit.load(std::memory_order_relaxed)) break;
+                 if (last > 0) {
+                     if (!processResources) {
+                         GFXSTREAM_ERROR(
