@@ -734,7 +734,10 @@ bool prepare_rootfs(const Layout& l, const PrepOptions& o, std::string* error) {
     // Waydroid advertises PC features. Let fullscreen games request landscape
     // instead of compositing a letterboxed portrait display. An explicit
     // user rotation policy still takes precedence in DisplayRotation.
-    if (packaged_waydroid) props += "config.override_forced_orient=true\n";
+    // The Android 13 image ships flattened APEXes, so checking only
+    // is_packaged_waydroid() would miss it.
+    if (is_regular_file(R + "/system/etc/init/init.waydroid.rc"))
+        props += "config.override_forced_orient=true\n";
     // This rootless guest has a file-backed BPF map implementation.
     // Select the Lineage 25Q2 loader's 5.4 ABI for this subsystem alone.
     // Run the original loader so it creates the GPU and tethering maps.

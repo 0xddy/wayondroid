@@ -44,7 +44,8 @@ public:
     };
 
     bool valid() const { return signal_->fd >= 0; }
-    bool full() const { return pending_.size() >= 3; }
+    static constexpr size_t kCapacity = 3;
+    bool full() const { return pending_.size() >= kCapacity; }
     void clear() { pending_.clear(); }
     std::shared_ptr<Frame> submit(uint32_t seq) {
         auto frame = std::make_shared<Frame>(seq, signal_);
@@ -52,15 +53,17 @@ public:
         return frame;
     }
 
-    // Only the oldest transaction can move the release watermark. Register
-    // its fences together with the notification for the next callback.
+    // The whole queue fits in six sync_file descriptors. Pick up fences
+    // signalled by the same refresh in a single pass through the port.
     void arm(std::vector<pollfd>& fds) const {
         if (pending_.empty()) return;
         fds.push_back({signal_->fd, POLLIN, 0});
-        const auto& f = *pending_.front();
-        if (!f.ready.load(std::memory_order_acquire)) return;
-        if (f.present >= 0 && !f.presented) fds.push_back({f.present, POLLIN, 0});
-        if (f.release >= 0 && !f.released) fds.push_back({f.release, POLLIN, 0});
+        for (const auto& frame : pending_) {
+            const auto& f = *frame;
+            if (!f.ready.load(std::memory_order_acquire)) continue;
+            if (f.present >= 0 && !f.presented) fds.push_back({f.present, POLLIN, 0});
+            if (f.release >= 0 && !f.released) fds.push_back({f.release, POLLIN, 0});
+        }
     }
 
     template<class Finish>
@@ -70,15 +73,21 @@ public:
             uint64_t n;
             while (read(signal_->fd, &n, sizeof n) < 0 && errno == EINTR) {}
         }
-        while (!pending_.empty()) {
-            auto& f = *pending_.front();
-            if (!f.ready.load(std::memory_order_acquire)) break;
+        for (const auto& frame : pending_) {
+            auto& f = *frame;
+            if (!f.ready.load(std::memory_order_acquire)) continue;
             for (size_t i = start + 1; i < fds.size(); ++i) {
                 if (!fds[i].revents) continue;
                 if (fds[i].fd == f.present) f.presented = true;
                 if (fds[i].fd == f.release) f.released = true;
             }
-            if ((f.present >= 0 && !f.presented) || (f.release >= 0 && !f.released)) break;
+        }
+        // Never arm a signalled fd again, even when it must wait behind
+        // another frame. Only the continuous completed prefix can retire.
+        while (!pending_.empty()) {
+            auto& f = *pending_.front();
+            if (!f.ready.load(std::memory_order_acquire) ||
+                (f.present >= 0 && !f.presented) || (f.release >= 0 && !f.released)) break;
             finish(f.seq, f.present);
             pending_.pop_front();
         }

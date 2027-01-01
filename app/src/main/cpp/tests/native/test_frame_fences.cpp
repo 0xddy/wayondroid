@@ -59,4 +59,22 @@ int main() {
     queue.submit(0)->complete(eventfd(1, EFD_CLOEXEC), eventfd(1, EFD_CLOEXEC));
     drain();
     assert(ack.back() == 0);
+
+    // Two later frames signal in the same batch, ahead of the first
+    // callback. No wake loop on already-readable fds or premature reuse.
+    const int first = eventfd(0, EFD_CLOEXEC);
+    auto head = queue.submit(12);
+    queue.submit(14)->complete(eventfd(1, EFD_CLOEXEC), eventfd(1, EFD_CLOEXEC));
+    queue.submit(16)->complete(-1, eventfd(1, EFD_CLOEXEC));
+    drain();
+    std::vector<pollfd> waiting;
+    queue.arm(waiting);
+    assert(queue.full() && waiting.size() == 1 && ack.back() == 0);
+    head->complete(first, -1);
+    drain();
+    assert(ack.back() == 0);
+    assert(write(first, &one, sizeof one) == sizeof one);
+    const auto before = ack.size();
+    drain();
+    assert(ack.size() == before + 3 && ack[before] == 12 && ack[before+1] == 14 && ack.back() == 16);
 }
