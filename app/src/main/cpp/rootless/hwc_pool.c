@@ -251,6 +251,7 @@ static int (*g_real_set)(vine_hwc_composer_device_1_t*, size_t,
 static int (*g_real_close)(vine_hw_device_t*) = NULL;
 
 static uint32_t g_prev_device_resource = 0;
+static uint32_t g_prev2_device_resource = 0;
 static bool g_prev_was_passthrough = false;
 static handle_entry_t g_handle_cache[HANDLE_CACHE_CAP];
 static size_t g_handle_cache_count = 0;
@@ -326,8 +327,9 @@ static int vine_hwc_set(vine_hwc_composer_device_1_t* dev, size_t numDisplays,
         bool forced_geom = false;
         pthread_mutex_lock(&g_hwc_lock);
         if (g_prev_was_passthrough) {
-            wait_prev = g_prev_device_resource;
+            wait_prev = g_prev2_device_resource;
             g_prev_device_resource = 0;
+            g_prev2_device_resource = 0;
             g_prev_was_passthrough = false;
             clear_handle_cache();
             if (d0) {
@@ -355,10 +357,8 @@ static int vine_hwc_set(vine_hwc_composer_device_1_t* dev, size_t numDisplays,
 
     // 2. Track pointer reuse & mode transitions so hwcomposer.waydroid.so clears
     //    its pointer-keyed wl_buffer map whenever a handle address is recycled.
-    uint32_t prev_resource = 0;
     bool need_geom_clear = false;
     pthread_mutex_lock(&g_hwc_lock);
-    prev_resource = g_prev_device_resource;
     if (!g_prev_was_passthrough || (d0->flags & VINE_HWC_GEOMETRY_CHANGED)) {
         clear_handle_cache();
         need_geom_clear = true;
@@ -370,10 +370,13 @@ static int vine_hwc_set(vine_hwc_composer_device_1_t* dev, size_t numDisplays,
 
     // 3. Temporarily present layer 0 through HWC_FRAMEBUFFER_TARGET so
     //    hwcomposer.waydroid.so reuses its existing Wayland/android_wlegl/
-    //    wp_presentation path untouched.
+    //    wp_presentation path untouched. HWC2On1Adapter::Display::set()
+    //    unconditionally dups mClientTarget.acquireFence into hwLayers[1] even
+    //    in DEVICE mode; close it here so no eventfd leaks.
     const vine_hwc_layer_1_t saved_layer0 = d0->hwLayers[0];
     const vine_hwc_layer_1_t saved_target = d0->hwLayers[1];
     const uint32_t saved_flags = d0->flags;
+    if (saved_target.acquireFenceFd >= 0) close(saved_target.acquireFenceFd);
 
     if (need_geom_clear) d0->flags |= VINE_HWC_GEOMETRY_CHANGED;
     d0->hwLayers[1].handle = saved_layer0.handle;
@@ -397,18 +400,18 @@ static int vine_hwc_set(vine_hwc_composer_device_1_t* dev, size_t numDisplays,
     d0->hwLayers[1].acquireFenceFd = -1;
     d0->hwLayers[1].releaseFenceFd = -1;
 
-    // 4. Release barrier: ensure the PREVIOUS game buffer is no longer scanning
-    //    out on the host display (host presentFence + previousReleaseFence both
-    //    signaled) before returning to SurfaceFlinger, which releases prev back
-    //    to the game's swapchain.
-    if (prev_resource != 0 && prev_resource != gpu_info.host_handle) {
-        wait_host_release(prev_resource, 25);
-    }
-
+    // 4. Pipelined release barrier: wait on frame N-2 (or N-1 on a 2-buffer
+    //    swapchain) so triple-buffered 60 FPS games never stall for host VSync
+    //    N+1 while still bounding host backpressure with zero tearing.
     pthread_mutex_lock(&g_hwc_lock);
-    g_prev_device_resource = gpu_info.host_handle;
+    const uint32_t wait_res = vine_hwc_select_release_wait(
+        gpu_info.host_handle, &g_prev_device_resource, &g_prev2_device_resource);
     g_prev_was_passthrough = true;
     pthread_mutex_unlock(&g_hwc_lock);
+
+    if (wait_res != 0) {
+        wait_host_release(wait_res, 25);
+    }
     return rc;
 }
 
@@ -422,6 +425,7 @@ static int vine_hwc_close(vine_hw_device_t* device) {
         g_real_set = NULL;
         g_real_close = NULL;
         g_prev_device_resource = 0;
+        g_prev2_device_resource = 0;
         g_prev_was_passthrough = false;
         clear_handle_cache();
         sync_disconnect();
@@ -449,6 +453,7 @@ static int wrapped_hwc_open(const vine_hw_module_t* module, const char* id,
         g_real_set = hwc->set;
         g_real_close = hwc->common.close;
         g_prev_device_resource = 0;
+        g_prev2_device_resource = 0;
         g_prev_was_passthrough = false;
         clear_handle_cache();
         hwc->prepare = vine_hwc_prepare;
