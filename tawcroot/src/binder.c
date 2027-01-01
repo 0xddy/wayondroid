@@ -92,6 +92,8 @@ struct k_pollfd { int fd; short events, revents; };
 
 struct k_sockaddr_un { unsigned short family; char path[108]; };
 
+#include "binder_fda.h"
+
 struct binder_slot {
 	int fd;               /* guest binder fd = process connection; 0 = free */
 	int buf_fd;           /* reserved: the receive buffer memfd */
@@ -99,6 +101,7 @@ struct binder_slot {
 	long owner;           /* host pid that opened it */
 	uint64_t map_base, map_size;
 	uint8_t *alias;       /* our RW view of the buffer */
+	struct fda_table borrowed;
 };
 
 struct thread_slot {
@@ -469,6 +472,7 @@ void tawcroot_binder_close(int fd)
 	lock();
 	for (int i = 0; i < MAX_THREADS; i++)
 		if (g_threads[i].binder == index) free_thread_locked(&g_threads[i]);
+	fda_destroy(&s->borrowed);
 	if (s->alias) tawc_munmap(s->alias, BW_BUFFER_SIZE);
 	unreserve(s->buf_fd);
 	s->alias = 0;
@@ -676,13 +680,16 @@ static long write_read(struct binder_slot *s, struct thread_slot *t, long arg, u
 
 	/* Stage each transaction's payload after the BC bytes. */
 	int nsend = 0;
+	uint64_t release_through = 0;
 	const uint8_t *bc = stage + sizeof *rq;
 	for (uint64_t at = 0; rq->write_size - at >= 4;) {
 		uint32_t cmd;
 		memcpy(&cmd, bc + at, 4);
 		uint64_t len = _IOC_SIZE(cmd);
 		if (rq->write_size - at - 4 < len) break;
-		if (cmd == BC_TRANSACTION || cmd == BC_REPLY ||
+		if (cmd == BC_FREE_BUFFER) {
+			release_through = fda_snapshot(&s->borrowed);
+		} else if (cmd == BC_TRANSACTION || cmd == BC_REPLY ||
 		    cmd == BC_TRANSACTION_SG || cmd == BC_REPLY_SG) {
 			struct binder_transaction_data_sg tsg = {0};
 			memcpy(&tsg, bc + at + 4, len < sizeof tsg ? len : sizeof tsg);
@@ -700,21 +707,54 @@ static long write_read(struct binder_slot *s, struct thread_slot *t, long arg, u
 	const int *fds = (const int *)(stage + SCRATCH_FDS);
 
 	const struct bw_response *r = (const struct bw_response *)(stage + BW_STAGE_REQ);
+	uint64_t consumed = r->write_consumed <= rq->write_size ? r->write_consumed : 0;
+	if (release_through && consumed) {
+		lock();
+		fda_free_consumed(&s->borrowed, bc, consumed, release_through);
+		unlock();
+	}
+	long status = r->status;
+	if (r->read_len > rq->read_size || r->nfixups != (uint32_t)nfds ||
+	    r->read_len > BW_STAGE_RESP - sizeof *r - sizeof(struct bw_fixup) * BW_MAX_FDS)
+		goto invalid_response;
 	const uint8_t *br = stage + BW_STAGE_REQ + sizeof *r;
 	const struct bw_fixup *fx = (const struct bw_fixup *)(br + BW_ALIGN8(r->read_len));
-	for (uint32_t i = 0; i < r->nfixups && i < BW_MAX_FDS; i++) {
-		if (fx[i].fd_index >= (uint32_t)nfds || fx[i].offset > BW_BUFFER_SIZE - 4) continue;
+	uint32_t owner = 0;
+	for (int i = 0; i < nfds; i++) {
+		if (fx[i].fd_index != (uint32_t)i || fx[i].offset > BW_BUFFER_SIZE - 4 ||
+		    !s->alias) goto invalid_response;
+		if (fx[i].fda_owner) {
+			/* binderd ends a BR stream at the first transaction. */
+			if ((owner && owner != fx[i].fda_owner) ||
+			    fx[i].fda_owner > s->map_size) goto invalid_response;
+			owner = fx[i].fda_owner;
+		}
+	}
+	for (int i = 0; i < nfds; i++) {
 		uint32_t fd = (uint32_t)fds[fx[i].fd_index];
 		memcpy(s->alias + fx[i].offset, &fd, 4);
 	}
-	long status = r->status;
-	uint64_t read_len = r->read_len <= rq->read_size ? r->read_len : 0;
-	if (read_len && tawc_copy_to_guest((void *)(uintptr_t)(bwr.read_buffer + bwr.read_consumed), br, read_len))
-		status = TAWC_EFAULT;
-	bwr.write_consumed += r->write_consumed <= rq->write_size ? r->write_consumed : rq->write_size;
-	bwr.read_consumed += read_len;
-	if (tawc_copy_to_guest((void *)arg, &bwr, sizeof bwr)) return TAWC_EFAULT;
+	if (r->read_len && tawc_copy_to_guest((void *)(uintptr_t)(bwr.read_buffer + bwr.read_consumed), br, r->read_len))
+		goto copy_error;
+	bwr.write_consumed += consumed;
+	bwr.read_consumed += r->read_len;
+	if (tawc_copy_to_guest((void *)arg, &bwr, sizeof bwr)) goto copy_error;
+	if (owner) {
+		lock();
+		rv = fda_save(&s->borrowed, s->map_base + owner - 1, fx, fds, nfds);
+		unlock();
+		if (rv) goto discard;
+	}
 	return status;
+
+invalid_response:
+	rv = TAWC_EIO;
+	goto discard;
+copy_error:
+	rv = TAWC_EFAULT;
+discard:
+	for (int i = 0; i < nfds; i++) tawc_close(fds[i]);
+	return rv;
 }
 
 static long plain_ioctl(struct binder_slot *s, struct thread_slot *t, unsigned int cmd, long arg)

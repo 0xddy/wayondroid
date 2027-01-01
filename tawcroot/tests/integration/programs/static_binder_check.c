@@ -509,9 +509,13 @@ int main(int argc, char **argv)
 			uint32_t fd;
 			memcpy(&fd, sgp, 4);
 			if (write((int)fd, "sg", 3) != 3) FAIL(15);
-			close((int)fd);
+			int saved = dup((int)fd);
+			if (saved < 0) FAIL(15);
 			free_buf(&c, tr->data.ptr.buffer);
 			talk(&c, 0, 16);
+			if (fcntl((int)fd, F_GETFD) != -1 || errno != EBADF) FAIL(16);
+			if (fcntl(saved, F_GETFD) < 0) FAIL(16);
+			close(saved);
 			saw_oneway = 1;
 			continue;
 		}
@@ -523,7 +527,6 @@ int main(int argc, char **argv)
 		memcpy(&fdo, data + offs[1], sizeof fdo);
 		if (fo.hdr.type != BINDER_TYPE_HANDLE || fo.handle == 0 || fdo.hdr.type != BINDER_TYPE_FD) FAIL(19);
 		if (write((int)fdo.fd, "hello", 6) != 6) FAIL(35);
-		close((int)fdo.fd);
 		handle = fo.handle;
 		put32(&c, BC_ACQUIRE);
 		put32(&c, handle);
@@ -545,6 +548,9 @@ int main(int argc, char **argv)
 		free_buf(&c, tr->data.ptr.buffer);
 		send_txn(&c, BC_REPLY, 0, 0, 0, "pong", 5, NULL, 0, 0);
 		talk(&c, 0, 38);
+		/* Unlike FDA elements, a standalone FD belongs to the receiver. */
+		if (fcntl((int)fdo.fd, F_GETFD) < 0) FAIL(38);
+		close((int)fdo.fd);
 		break;
 	}
 

@@ -27,7 +27,7 @@
 #include <stdint.h>
 
 #define BW_MAGIC   0x56424e44u  /* 'VBND' */
-#define BW_VERSION 1
+#define BW_VERSION 2
 
 /* The receive buffer the guest mmaps. The kernel caps it at 4 MiB too. */
 #define BW_BUFFER_SIZE (4u << 20)
@@ -118,7 +118,9 @@ struct bw_response {
 struct bw_fixup {
 	uint64_t offset;
 	uint32_t fd_index;
-	uint32_t pad;
+	/* Zero for recipient-owned BINDER_TYPE_FD. FDA descriptors are
+	 * borrowed until the buffer at this offset (plus one) is freed. */
+	uint32_t fda_owner;
 };
 
 #define BW_ALIGN8(x) (((x) + 7u) & ~(uint64_t)7u)

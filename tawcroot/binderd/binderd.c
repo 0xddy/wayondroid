@@ -246,6 +246,7 @@ struct txn {
 	int nfds;
 	int fds[BW_MAX_FDS];
 	uint64_t fd_off[BW_MAX_FDS];
+	bool fd_array[BW_MAX_FDS];
 };
 
 static struct ctx g_ctx[] = {
@@ -771,6 +772,7 @@ static uint32_t translate(struct thread *sender, struct proc *tp, struct txn *t,
 					break;
 				}
 				t->fds[t->nfds] = fd;
+				t->fd_array[t->nfds] = true;
 				t->fd_off[t->nfds++] = slots[fa.parent].off + fa.parent_offset + k * 4;
 			}
 			if (err) break;
@@ -1256,6 +1258,7 @@ static bool put_txn(struct out *o, struct thread *th, struct txn *t)
 		o->fds[o->nfds] = t->fds[i];
 		o->fixups[o->nfds].offset = t->fd_off[i];
 		o->fixups[o->nfds].fd_index = (uint32_t)o->nfds;
+		o->fixups[o->nfds].fda_owner = t->fd_array[i] ? (uint32_t)b->off + 1 : 0;
 		o->nfds++;
 	}
 	t->nfds = 0;
