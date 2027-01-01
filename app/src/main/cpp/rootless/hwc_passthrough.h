@@ -218,32 +218,6 @@ static inline bool vine_hwc_can_passthrough(const vine_hwc_display_contents_1_t*
     return true;
 }
 
-// Pipelined 2-slot history for the DEVICE passthrough release barrier.
-// On a standard 3+ buffer swapchain (A -> B -> C -> A), frame N-2 (prev2) was
-// already retired by the host display at host VSync N, so waiting on prev2
-// enforces host backpressure without stalling frame N for host VSync N+1.
-// If a 2-buffer swapchain is detected (curr == prev2 && prev != curr), wait on
-// prev (N-1) instead so the app never overwrites the buffer currently scanning out.
-static inline uint32_t vine_hwc_select_release_wait(uint32_t curr,
-                                                    uint32_t* prev,
-                                                    uint32_t* prev2) {
-    if (!curr || !prev || !prev2) return 0u;
-    const uint32_t p1 = *prev;
-    const uint32_t p2 = *prev2;
-    if (curr == p1) return 0u; // same buffer re-presented; preserve history
-    uint32_t wait_res = 0u;
-    if (p2 != 0u) {
-        if (curr == p2 && p1 != 0u) {
-            wait_res = p1; // 2-buffer swapchain detected
-        } else if (p2 != p1) {
-            wait_res = p2; // 3+ buffer pipelined swapchain: wait on N-2
-        }
-    }
-    *prev2 = p1;
-    *prev = curr;
-    return wait_res;
-}
-
 #ifdef __cplusplus
 }
 #endif

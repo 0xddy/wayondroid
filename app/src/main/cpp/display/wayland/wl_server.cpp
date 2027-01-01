@@ -48,6 +48,15 @@ uint32_t now_ms() {
     return (uint32_t)(ts.tv_sec * 1000 + ts.tv_nsec / 1000000);
 }
 
+// Signals a non-consumable eventfd release fence (poll(POLLIN) becomes true
+// for all dup()s) and closes our descriptor.
+void signal_and_close_fence(int fd) {
+    if (fd < 0) return;
+    const uint64_t one = 1;
+    (void)!write(fd, &one, sizeof one);
+    close(fd);
+}
+
 } // namespace
 
 class Client;
@@ -123,6 +132,10 @@ public:
     CompletionPort::Key socket_key = 0, release_key = 0;
     ~Client() {
         objects_.clear();
+        for (Held& h : held_) {
+            for (int f : h.release_fds) signal_and_close_fence(f);
+        }
+        held_.clear();
         for (int f : in_fds_) close(f);
         for (int f : out_fds_) close(f);
         if (fd_ >= 0) close(fd_);
@@ -225,6 +238,7 @@ public:
     void supersede(uint32_t surface);
     void drop_held(uint32_t buffer);
     bool is_resource_held(uint32_t resource) const;
+    bool attach_release_fence(uint32_t resource, int fd);
     // Releases the buffers the host is done with; true while some wait
     int release_held(uint32_t now);
     void feedback(uint32_t id, uint32_t seq);
@@ -258,6 +272,7 @@ private:
         uint32_t surface, buffer, resource, seq;
         bool newest;       // the surface's current buffer, never released early
         uint32_t since_ms; // when it stopped being the newest
+        std::vector<int> release_fds; // eventfd release fences signaled on retirement
     };
     std::vector<Held> held_;
     struct Request { uint32_t id, seq; };
@@ -271,7 +286,9 @@ private:
 void Client::hold(uint32_t surface, uint32_t buffer, uint32_t resource, uint32_t seq) {
     supersede(surface);
     drop_held(buffer); // committed again
-    held_.push_back({surface, buffer, resource, seq, true, 0});
+    Held h{surface, buffer, resource, seq, true, 0, {}};
+    server_->take_pending_fences(resource, &h.release_fds);
+    held_.push_back(std::move(h));
 }
 
 void Client::supersede(uint32_t surface) {
@@ -287,6 +304,7 @@ void Client::supersede(uint32_t surface) {
 void Client::drop_held(uint32_t buffer) {
     for (size_t i = 0; i < held_.size(); ++i) {
         if (held_[i].buffer == buffer) {
+            for (int f : held_[i].release_fds) signal_and_close_fence(f);
             held_.erase(held_.begin() + (ptrdiff_t)i);
             return;
         }
@@ -297,6 +315,19 @@ bool Client::is_resource_held(uint32_t resource) const {
     if (!resource) return false;
     for (const Held& h : held_) {
         if (h.resource == resource) return true;
+    }
+    return false;
+}
+
+bool Client::attach_release_fence(uint32_t resource, int fd) {
+    if (!resource || fd < 0) return false;
+    // Prefer the newest held entry for this resource (just committed by the
+    // current frame). Scan back-to-front so the latest commit wins.
+    for (auto it = held_.rbegin(); it != held_.rend(); ++it) {
+        if (it->resource == resource && it->newest) {
+            it->release_fds.push_back(fd);
+            return true;
+        }
     }
     return false;
 }
@@ -345,6 +376,7 @@ int Client::release_held(uint32_t now) {
         const Held& h = held_[i];
         if (!h.newest && (sink->gpu_shown_after(h.seq) || (detached && now - h.since_ms >= kHoldMaxMs))) {
             event(h.buffer, 0);
+            for (int f : h.release_fds) signal_and_close_fence(f);
             held_.erase(held_.begin() + (ptrdiff_t)i);
         } else {
             if (detached && !h.newest) {
@@ -983,6 +1015,8 @@ Server::Server(FrameSink* sink, Log log) : sink_(sink), log_(std::move(log)) {
 }
 
 Server::~Server() {
+    for (auto& pf : pending_fences_) signal_and_close_fence(pf.fd);
+    pending_fences_.clear();
     clients_.clear();
     for (auto& s : syncs_) close(s.fd);
     if (sync_fd_ >= 0) {
@@ -1102,8 +1136,71 @@ static bool reply_sync_resource(int fd, uint32_t resource) {
     return n == (ssize_t)sizeof resource;
 }
 
+void Server::register_release_fence(uint32_t resource, int fd) {
+    if (fd < 0) return;
+    if (!resource || !watching()) {
+        signal_and_close_fence(fd);
+        return;
+    }
+    for (auto it = clients_.rbegin(); it != clients_.rend(); ++it) {
+        if ((*it)->attach_release_fence(resource, fd)) return;
+    }
+    // wayland-0.sync arrived slightly ahead of wayland-0's wl_surface.commit;
+    // hold briefly until Client::hold() adopts it (bounded by kHoldMaxMs).
+    if (pending_fences_.size() >= 16) {
+        signal_and_close_fence(pending_fences_.front().fd);
+        pending_fences_.erase(pending_fences_.begin());
+    }
+    pending_fences_.push_back({resource, fd, now_ms()});
+    if (!pending_fence_key_) {
+        pending_fence_key_ = port_.at(CompletionPort::now() + kHoldMaxMs, [this] {
+            pending_fence_key_ = 0;
+            service_sync_waiters();
+        });
+    }
+}
+
+void Server::take_pending_fences(uint32_t resource, std::vector<int>* out) {
+    if (!resource || !out || pending_fences_.empty()) return;
+    for (size_t i = 0; i < pending_fences_.size();) {
+        if (pending_fences_[i].resource == resource) {
+            out->push_back(pending_fences_[i].fd);
+            pending_fences_.erase(pending_fences_.begin() + (ptrdiff_t)i);
+        } else {
+            ++i;
+        }
+    }
+    if (pending_fences_.empty() && pending_fence_key_) {
+        port_.cancel(pending_fence_key_);
+        pending_fence_key_ = 0;
+    }
+}
+
 void Server::service_sync_waiters() {
     const bool detached = !watching();
+    const uint32_t now = now_ms();
+    int next_wait = -1;
+    for (size_t i = 0; i < pending_fences_.size();) {
+        const auto& pf = pending_fences_[i];
+        if (detached || now - pf.since_ms >= kHoldMaxMs) {
+            signal_and_close_fence(pf.fd);
+            pending_fences_.erase(pending_fences_.begin() + (ptrdiff_t)i);
+        } else {
+            const int left = (int)(kHoldMaxMs - (now - pf.since_ms));
+            if (next_wait < 0 || left < next_wait) next_wait = left;
+            ++i;
+        }
+    }
+    if (pending_fence_key_) {
+        port_.cancel(pending_fence_key_);
+        pending_fence_key_ = 0;
+    }
+    if (next_wait >= 0) {
+        pending_fence_key_ = port_.at(CompletionPort::now() + next_wait, [this] {
+            pending_fence_key_ = 0;
+            service_sync_waiters();
+        });
+    }
     for (auto it = syncs_.begin(); it != syncs_.end();) {
         if (it->waiting_resource != 0 && (detached || !is_gpu_resource_held(it->waiting_resource))) {
             const uint32_t res = it->waiting_resource;
@@ -1135,15 +1232,47 @@ void Server::accept_sync() {
 
 bool Server::read_sync(SyncConn& c) {
     for (;;) {
-        const ssize_t n = read(c.fd, c.buf + c.have, sizeof c.buf - c.have);
-        if (n < 0) return errno == EAGAIN || errno == EINTR;
-        if (n == 0) return false;
+        iovec iov{c.buf + c.have, sizeof c.buf - c.have};
+        alignas(cmsghdr) char ctrl[CMSG_SPACE(sizeof(int) * 4)]{};
+        msghdr mh{};
+        mh.msg_iov = &iov;
+        mh.msg_iovlen = 1;
+        mh.msg_control = ctrl;
+        mh.msg_controllen = sizeof ctrl;
+        const ssize_t n = recvmsg(c.fd, &mh, MSG_CMSG_CLOEXEC | MSG_DONTWAIT);
+        int rel_fd = -1;
+        if (n >= 0) {
+            for (cmsghdr* cm = CMSG_FIRSTHDR(&mh); cm; cm = CMSG_NXTHDR(&mh, cm)) {
+                if (cm->cmsg_level != SOL_SOCKET || cm->cmsg_type != SCM_RIGHTS) continue;
+                const size_t count = (cm->cmsg_len - CMSG_LEN(0)) / sizeof(int);
+                const int* fds = reinterpret_cast<const int*>(CMSG_DATA(cm));
+                for (size_t i = 0; i < count; ++i) {
+                    if (rel_fd < 0) rel_fd = fds[i];
+                    else signal_and_close_fence(fds[i]);
+                }
+            }
+        }
+        if (n < 0) {
+            signal_and_close_fence(rel_fd);
+            return errno == EAGAIN || errno == EINTR;
+        }
+        if (n == 0) {
+            signal_and_close_fence(rel_fd);
+            return false;
+        }
         c.have += (size_t)n;
-        if (c.have < sizeof c.buf) continue;
+        if (c.have < sizeof c.buf) {
+            // Partial 4-byte message; do not hold an unassociated fd.
+            signal_and_close_fence(rel_fd);
+            continue;
+        }
         uint32_t resource = 0;
         memcpy(&resource, c.buf, sizeof resource);
         c.have = 0;
-        if (!resource || !watching() || !is_gpu_resource_held(resource)) {
+        if (rel_fd >= 0) {
+            // Asynchronous eventfd release fence registration (no reply).
+            register_release_fence(resource, rel_fd);
+        } else if (!resource || !watching() || !is_gpu_resource_held(resource)) {
             c.waiting_resource = 0;
             if (!reply_sync_resource(c.fd, resource)) return false;
         } else {

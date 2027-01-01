@@ -18,6 +18,7 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <sys/eventfd.h>
 #include <sys/socket.h>
 #include <sys/system_properties.h>
 #include <sys/un.h>
@@ -162,58 +163,50 @@ static int sync_connect(void) {
     return fd;
 }
 
-// Waits cleanly via poll() (zero spinning) until vine_wl reports that the
-// previous GPU buffer is no longer scanning out on the host display.
-static void wait_host_release(uint32_t resource, int timeout_ms) {
-    if (resource == 0) return;
-    int fd = sync_connect();
-    if (fd < 0) return;
+// Registers a non-consumable eventfd release fence with vine_wl for the GPU
+// resource just presented on the current DEVICE frame. vine_wl signals
+// (writes 1) and closes its duplicate once host presentFence +
+// previousReleaseFence have retired the buffer, or immediately if detached.
+// Ownership of the returned fd transfers to HWC2On1Adapter -> SurfaceFlinger
+// -> BLASTBufferQueue -> guest EGL/Vulkan, so hwc_set() never blocks.
+static int register_host_release_fence(uint32_t resource) {
+    if (resource == 0) return -1;
+    const int rel_fd = eventfd(0, EFD_CLOEXEC | EFD_NONBLOCK);
+    if (rel_fd < 0) return -1;
 
-    ssize_t sent;
-    do {
-        sent = send(fd, &resource, sizeof(resource), MSG_NOSIGNAL);
-    } while (sent < 0 && errno == EINTR);
-    if (sent != (ssize_t)sizeof(resource)) {
+    for (int attempt = 0; attempt < 2; ++attempt) {
+        const int sfd = sync_connect();
+        if (sfd < 0) {
+            close(rel_fd);
+            return -1;
+        }
+        struct iovec iov = {.iov_base = &resource, .iov_len = sizeof(resource)};
+        union {
+            struct cmsghdr align;
+            char buf[CMSG_SPACE(sizeof(int))];
+        } ctrl;
+        memset(&ctrl, 0, sizeof(ctrl));
+        struct msghdr mh;
+        memset(&mh, 0, sizeof(mh));
+        mh.msg_iov = &iov;
+        mh.msg_iovlen = 1;
+        mh.msg_control = ctrl.buf;
+        mh.msg_controllen = sizeof(ctrl.buf);
+        struct cmsghdr* cm = CMSG_FIRSTHDR(&mh);
+        cm->cmsg_level = SOL_SOCKET;
+        cm->cmsg_type = SCM_RIGHTS;
+        cm->cmsg_len = CMSG_LEN(sizeof(int));
+        memcpy(CMSG_DATA(cm), &rel_fd, sizeof(int));
+
+        ssize_t sent;
+        do {
+            sent = sendmsg(sfd, &mh, MSG_NOSIGNAL | MSG_DONTWAIT);
+        } while (sent < 0 && errno == EINTR);
+        if (sent == (ssize_t)sizeof(resource)) return rel_fd;
         sync_disconnect();
-        return;
     }
-
-    const int64_t deadline = monotonic_ms() + timeout_ms;
-    uint8_t buf[4];
-    size_t have = 0;
-    for (;;) {
-        const int64_t left = deadline - monotonic_ms();
-        if (left <= 0) return;
-        struct pollfd pfd = {.fd = fd, .events = POLLIN, .revents = 0};
-        const int pr = poll(&pfd, 1, (int)left);
-        if (pr < 0) {
-            if (errno == EINTR) continue;
-            sync_disconnect();
-            return;
-        }
-        if (pr == 0) return;
-        if (pfd.revents & (POLLERR | POLLHUP | POLLNVAL)) {
-            sync_disconnect();
-            return;
-        }
-        const ssize_t r = recv(fd, buf + have, sizeof(buf) - have, MSG_DONTWAIT);
-        if (r < 0) {
-            if (errno == EINTR || errno == EAGAIN) continue;
-            sync_disconnect();
-            return;
-        }
-        if (r == 0) {
-            sync_disconnect();
-            return;
-        }
-        have += (size_t)r;
-        if (have == sizeof(buf)) {
-            uint32_t ack = 0;
-            memcpy(&ack, buf, sizeof(ack));
-            have = 0;
-            if (ack == resource) return;
-        }
-    }
+    close(rel_fd);
+    return -1;
 }
 
 // Wait on a guest acquire sync_file fd using poll() (zero spinning) and consume it.
@@ -250,8 +243,6 @@ static int (*g_real_set)(vine_hwc_composer_device_1_t*, size_t,
                          vine_hwc_display_contents_1_t**) = NULL;
 static int (*g_real_close)(vine_hw_device_t*) = NULL;
 
-static uint32_t g_prev_device_resource = 0;
-static uint32_t g_prev2_device_resource = 0;
 static bool g_prev_was_passthrough = false;
 static handle_entry_t g_handle_cache[HANDLE_CACHE_CAP];
 static size_t g_handle_cache_count = 0;
@@ -322,14 +313,10 @@ static int vine_hwc_set(vine_hwc_composer_device_1_t* dev, size_t numDisplays,
         vine_hwc_can_passthrough(d0, &gpu_info);
 
     if (!is_device_passthrough) {
-        uint32_t wait_prev = 0;
         uint32_t orig_flags = 0;
         bool forced_geom = false;
         pthread_mutex_lock(&g_hwc_lock);
         if (g_prev_was_passthrough) {
-            wait_prev = g_prev2_device_resource;
-            g_prev_device_resource = 0;
-            g_prev2_device_resource = 0;
             g_prev_was_passthrough = false;
             clear_handle_cache();
             if (d0) {
@@ -344,7 +331,6 @@ static int vine_hwc_set(vine_hwc_composer_device_1_t* dev, size_t numDisplays,
 
         const int rc = real_set(dev, numDisplays, displays);
         if (forced_geom && d0) d0->flags = orig_flags;
-        if (wait_prev != 0) wait_host_release(wait_prev, 25);
         return rc;
     }
 
@@ -392,26 +378,24 @@ static int vine_hwc_set(vine_hwc_composer_device_1_t* dev, size_t numDisplays,
     const int rc = real_set(dev, numDisplays, displays);
 
     const int target_release_fd = d0->hwLayers[1].releaseFenceFd;
+    if (target_release_fd >= 0) close(target_release_fd);
     d0->flags = saved_flags;
     d0->hwLayers[0] = saved_layer0;
     d0->hwLayers[1] = saved_target;
     d0->hwLayers[0].acquireFenceFd = -1;
-    d0->hwLayers[0].releaseFenceFd = target_release_fd;
+    // Return a real per-buffer eventfd release fence signaled by vine_wl once
+    // the host display retires this buffer. HWC2On1Adapter's 2-slot
+    // DeferredFence delivers it to SurfaceFlinger when releasing this exact
+    // buffer on the next frame, so continuous-loop games never overwrite live
+    // scanout buffers while hwc_set() never blocks for host VSync.
+    d0->hwLayers[0].releaseFenceFd =
+        (rc == 0) ? register_host_release_fence(gpu_info.host_handle) : -1;
     d0->hwLayers[1].acquireFenceFd = -1;
     d0->hwLayers[1].releaseFenceFd = -1;
 
-    // 4. Pipelined release barrier: wait on frame N-2 (or N-1 on a 2-buffer
-    //    swapchain) so triple-buffered 60 FPS games never stall for host VSync
-    //    N+1 while still bounding host backpressure with zero tearing.
     pthread_mutex_lock(&g_hwc_lock);
-    const uint32_t wait_res = vine_hwc_select_release_wait(
-        gpu_info.host_handle, &g_prev_device_resource, &g_prev2_device_resource);
     g_prev_was_passthrough = true;
     pthread_mutex_unlock(&g_hwc_lock);
-
-    if (wait_res != 0) {
-        wait_host_release(wait_res, 25);
-    }
     return rc;
 }
 
@@ -424,8 +408,6 @@ static int vine_hwc_close(vine_hw_device_t* device) {
         g_real_prepare = NULL;
         g_real_set = NULL;
         g_real_close = NULL;
-        g_prev_device_resource = 0;
-        g_prev2_device_resource = 0;
         g_prev_was_passthrough = false;
         clear_handle_cache();
         sync_disconnect();
@@ -452,8 +434,6 @@ static int wrapped_hwc_open(const vine_hw_module_t* module, const char* id,
         g_real_prepare = hwc->prepare;
         g_real_set = hwc->set;
         g_real_close = hwc->common.close;
-        g_prev_device_resource = 0;
-        g_prev2_device_resource = 0;
         g_prev_was_passthrough = false;
         clear_handle_cache();
         hwc->prepare = vine_hwc_prepare;

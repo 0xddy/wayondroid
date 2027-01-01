@@ -19,6 +19,7 @@
 #include <fcntl.h>
 #include <poll.h>
 #include <string>
+#include <sys/eventfd.h>
 #include <sys/mman.h>
 #include <sys/socket.h>
 #include <sys/un.h>
@@ -454,16 +455,38 @@ void test_wlegl(const std::string& dir) {
     wl_display_roundtrip(c.display);
     CHECK(sink.last_transform == 4, "buffer transform mapped to HAL_TRANSFORM_ROT_90 (%u)", sink.last_transform);
 
-    // Companion .sync barrier waits until host ack releases the held resource (43).
+    // Companion .sync barrier waits until host ack releases the held resource (43),
+    // and SCM_RIGHTS eventfd release fence on the newly committed resource (42)
+    // stays unsignaled until a later frame replaces and retires it.
     const int sync_fd = socket(AF_UNIX, SOCK_STREAM | SOCK_CLOEXEC, 0);
     sockaddr_un ssa{};
     ssa.sun_family = AF_UNIX;
     snprintf(ssa.sun_path, sizeof ssa.sun_path, "%s/wayland-1.sync", dir.c_str());
     CHECK(connect(sync_fd, reinterpret_cast<sockaddr*>(&ssa), sizeof ssa) == 0, "connect sync barrier");
+    const int rel_ev = eventfd(0, EFD_CLOEXEC | EFD_NONBLOCK);
+    CHECK(rel_ev >= 0, "create eventfd release fence");
+    {
+        uint32_t cur_res = 42;
+        iovec iov{&cur_res, sizeof cur_res};
+        alignas(cmsghdr) char ctrl[CMSG_SPACE(sizeof(int))]{};
+        msghdr mh{};
+        mh.msg_iov = &iov;
+        mh.msg_iovlen = 1;
+        mh.msg_control = ctrl;
+        mh.msg_controllen = sizeof ctrl;
+        cmsghdr* cm = CMSG_FIRSTHDR(&mh);
+        cm->cmsg_level = SOL_SOCKET;
+        cm->cmsg_type = SCM_RIGHTS;
+        cm->cmsg_len = CMSG_LEN(sizeof(int));
+        memcpy(CMSG_DATA(cm), &rel_ev, sizeof(int));
+        CHECK(sendmsg(sync_fd, &mh, MSG_NOSIGNAL) == (ssize_t)sizeof cur_res, "register eventfd release fence");
+    }
+    pollfd epfd{rel_ev, POLLIN, 0};
     const uint32_t wait_res = 43;
     CHECK(write(sync_fd, &wait_res, sizeof wait_res) == (ssize_t)sizeof wait_res, "request sync wait");
     pollfd spfd{sync_fd, POLLIN, 0};
     CHECK(poll(&spfd, 1, 30) == 0, "sync barrier holds while previous buffer is on screen");
+    CHECK(poll(&epfd, 1, 0) == 0, "eventfd release fence stays unsignaled while buffer 42 is current");
     wl_display_roundtrip(c.display);
     CHECK(c.releases == 1, "replaced buffer kept until the host shows a later frame (%d)", c.releases);
     sink.shown = sink.gpu_seq();
@@ -471,18 +494,21 @@ void test_wlegl(const std::string& dir) {
     uint32_t ack_res = 0;
     CHECK(poll(&spfd, 1, 100) == 1 && read(sync_fd, &ack_res, sizeof ack_res) == (ssize_t)sizeof ack_res && ack_res == wait_res,
           "sync barrier woke with matching resource (%u)", ack_res);
+    CHECK(poll(&epfd, 1, 0) == 0, "eventfd release fence stays unsignaled while buffer 42 is still on screen");
     close(sync_fd);
     pollfd ready{wl_display_get_fd(c.display), POLLIN, 0};
     CHECK(poll(&ready, 1, 50) == 1, "ACK releases buffer without a client round trip before expiry");
     close(watcher);
     pump(c.display, [&] { return c.releases == 2; });
     CHECK(c.releases == 2, "released once the host shows a later frame (%d)", c.releases);
-    // No word from the host: it still goes back, later
+    // No word from the host: it still goes back, later — and signals buffer 42's eventfd release fence.
     wl_surface_attach(surf, b, 0, 0);
     wl_surface_commit(surf);
     wl_display_roundtrip(c.display);
     CHECK(c.releases == 2, "kept while the host is quiet (%d)", c.releases);
     pump(c.display, [&] { return c.releases == 3; });
+    CHECK(poll(&epfd, 1, 50) == 1, "eventfd release fence signaled once buffer 42 retired");
+    close(rel_ev);
     CHECK(c.releases == 3, "released after the host stayed quiet (%d)", c.releases);
     CHECK(sink.count == 0, "no pixel frames");
     CHECK(wl_display_get_error(c.display) == 0, "no protocol error (%d)", wl_display_get_error(c.display));

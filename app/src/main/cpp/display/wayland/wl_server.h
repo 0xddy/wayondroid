@@ -67,6 +67,12 @@ struct SyncConn {
     CompletionPort::Key key = 0;
 };
 
+struct PendingReleaseFence {
+    uint32_t resource = 0;
+    int fd = -1;
+    uint32_t since_ms = 0;
+};
+
 class Server {
 public:
     using Log = std::function<void(const std::string&)>;
@@ -104,6 +110,8 @@ private:
     void frame_ready();
     bool watching() const;
     bool is_gpu_resource_held(uint32_t resource) const;
+    void register_release_fence(uint32_t resource, int fd);
+    void take_pending_fences(uint32_t resource, std::vector<int>* out);
     void service_watchers();
     void service_sync_waiters();
     // false: drop the connection
@@ -124,6 +132,8 @@ private:
     std::string input_path_;
     std::list<InputConn> inputs_;
     std::list<SyncConn> syncs_;
+    std::vector<PendingReleaseFence> pending_fences_;
+    CompletionPort::Key pending_fence_key_ = 0;
     CompletionPort port_;
     void service(Client* client, uint32_t events);
     uint32_t serial_ = 0;

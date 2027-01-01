@@ -152,24 +152,6 @@ int main(int argc, char** argv) {
         assert(!vine_hwc_can_passthrough(&disp.header, nullptr));
         ints[VINE_CB_INT_MAGIC] = (int)VINE_CB_MAGIC;
         assert(vine_hwc_can_passthrough(&disp.header, nullptr));
-
-        // Pipelined 3-buffer release barrier: waits on N-2, never stalls N-1.
-        uint32_t prev = 0, prev2 = 0;
-        assert(vine_hwc_select_release_wait(10, &prev, &prev2) == 0 && prev == 10 && prev2 == 0);
-        assert(vine_hwc_select_release_wait(20, &prev, &prev2) == 0 && prev == 20 && prev2 == 10);
-        assert(vine_hwc_select_release_wait(30, &prev, &prev2) == 10 && prev == 30 && prev2 == 20);
-        assert(vine_hwc_select_release_wait(10, &prev, &prev2) == 20 && prev == 10 && prev2 == 30);
-        assert(vine_hwc_select_release_wait(20, &prev, &prev2) == 30 && prev == 20 && prev2 == 10);
-        // Static re-present preserves history and returns 0.
-        assert(vine_hwc_select_release_wait(20, &prev, &prev2) == 0 && prev == 20 && prev2 == 10);
-
-        // 2-buffer swapchain auto-detected (curr == prev2): falls back to prev.
-        prev = 0;
-        prev2 = 0;
-        assert(vine_hwc_select_release_wait(100, &prev, &prev2) == 0);
-        assert(vine_hwc_select_release_wait(200, &prev, &prev2) == 0);
-        assert(vine_hwc_select_release_wait(100, &prev, &prev2) == 200 && prev == 100 && prev2 == 200);
-        assert(vine_hwc_select_release_wait(200, &prev, &prev2) == 100 && prev == 200 && prev2 == 100);
     }
     if (argc == 2) {
         test_init(argv[1]);
