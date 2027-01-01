@@ -10,6 +10,7 @@
 #include <poll.h>
 #include <pthread.h>
 #include <sys/eventfd.h>
+#include <sys/inotify.h>
 #include <sys/socket.h>
 #include <sys/un.h>
 #include <ctime>
@@ -22,6 +23,18 @@ namespace {
 constexpr int kWindowFormatRgba8888 = 1;
 // Use the private per-instance Wayland input listener for a separate
 // full-duplex frame subscription. A new server means a new vinefb inode.
+int watch_listener(const std::string& path) {
+    const auto slash = path.rfind('/');
+    if (slash == std::string::npos) return -1;
+    const auto dir = path.substr(0, slash) + "/../rootless";
+    const int fd = inotify_init1(IN_CLOEXEC | IN_NONBLOCK);
+    if (fd >= 0 && inotify_add_watch(fd, dir.c_str(), IN_MOVED_TO) < 0) {
+        ::close(fd);
+        return -1;
+    }
+    return fd;
+}
+
 int subscribe(const std::string& path) {
     const auto slash = path.rfind('/');
     if (slash == std::string::npos) return -1;
@@ -164,7 +177,7 @@ void DisplayBridge::loop() {
 #ifdef __ANDROID__
     pthread_setname_np(pthread_self(), "VineDisplay");
 #endif
-    int frames = -1;
+    int frames = -1, listener = -1;
     CompletionPort loop;
     CompletionPort::Key subscription = 0;
     bool dirty = true;
@@ -177,6 +190,9 @@ void DisplayBridge::loop() {
     while (running_.load()) {
         if (dirty) { consume_control(); dirty = false; }
         if (frames < 0) {
+            // Arm before connecting so a publication racing this attempt
+            // either connects immediately or wakes the port. No retry timer.
+            if (listener < 0) listener = watch_listener(reader_.path());
             frames = subscribe(reader_.path());
             if (reader_.replaced()) {
                 std::lock_guard<std::mutex> lock(mapping_);
@@ -203,6 +219,10 @@ void DisplayBridge::loop() {
                         frames = -1;
                     }
                 });
+                if (subscription && listener >= 0) {
+                    ::close(listener);
+                    listener = -1;
+                }
                 if (!subscription) {
                     gpu_.set_notifications(-1);
                     ::close(frames);
@@ -229,15 +249,21 @@ void DisplayBridge::loop() {
             }
             if (next) next();
         }
-        int timeout = gpu_.timeout_ms();
-        if (frames < 0 && (timeout < 0 || timeout > 200)) timeout = 200;
+        const int timeout = gpu_.timeout_ms();
         transient.clear();
         if (!control) transient.push_back({wake_, POLLIN, 0});
+        const auto listenerIndex = transient.size();
+        if (listener >= 0) transient.push_back({listener, POLLIN, 0});
         const int gpuFd = gpu_.pending_fd();
         if (gpuFd >= 0) transient.push_back({gpuFd, POLLIN, 0});
         if (loop.wait(transient, timeout) < 0) {
             if (errno == EINTR) continue;
             break;
+        }
+        if (listener >= 0 && transient[listenerIndex].revents) {
+            // Rearm against the current directory before the next connect.
+            ::close(listener);
+            listener = -1;
         }
         if (!control && transient.front().revents) {
             uint64_t count;
@@ -250,6 +276,7 @@ void DisplayBridge::loop() {
     gpu_.cancel_pending();
     gpu_.set_notifications(-1);
     if (frames >= 0) ::close(frames);
+    if (listener >= 0) ::close(listener);
 }
 
 bool DisplayBridge::draw_if_changed() {

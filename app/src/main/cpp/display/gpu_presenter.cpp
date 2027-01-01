@@ -13,6 +13,8 @@
 #include <poll.h>
 #include <cerrno>
 #include <sys/socket.h>
+#include <sys/mman.h>
+#include <sys/stat.h>
 #include <sys/un.h>
 #include <type_traits>
 #include <unistd.h>
@@ -25,7 +27,6 @@ namespace vine::display {
 namespace {
 
 constexpr size_t kMaxBuffers = 8;      // the guest cycles through 3 or so
-constexpr int64_t kRetryMs = 1000;     // after the GPU server would not answer
 constexpr int8_t kVisibilityShow = 1, kVisibilityHide = 0, kTransparencyOpaque = 2;
 
 // Android 10 (API 29) NDK, looked up at run time: minSdk is lower
@@ -79,8 +80,16 @@ int64_t now_ms() {
 // thread, maybe after the presenter is gone.
 class GpuPresenter::ShownAck {
 public:
-    explicit ShownAck(const std::string& path) : fd_(open(path.c_str(), O_WRONLY | O_CLOEXEC)) {}
+    explicit ShownAck(const std::string& path) : fd_(open(path.c_str(), O_RDWR | O_CLOEXEC)) {
+        // The publisher replaces the file by rename. Pending callbacks retain
+        // this mapping and cannot acknowledge frames from a different guest.
+        struct stat st{};
+        if (fd_ < 0 || fstat(fd_, &st) || st.st_size < (off_t)sizeof(VineFbHeader)) return;
+        void* addr = mmap(nullptr, sizeof(VineFbHeader), PROT_READ | PROT_WRITE, MAP_SHARED, fd_, 0);
+        if (addr != MAP_FAILED) header_ = static_cast<VineFbHeader*>(addr);
+    }
     ~ShownAck() {
+        if (header_) munmap(header_, sizeof(VineFbHeader));
         if (fd_ >= 0) close(fd_);
         if (notify_ >= 0) close(notify_);
     }
@@ -94,13 +103,16 @@ public:
         if (fd_ < 0 || (have_ && (int32_t)(seq - last_) <= 0)) return;
         have_ = true;
         last_ = seq;
-        if (pwrite(fd_, &seq, sizeof seq, offsetof(VineFbHeader, host_shown_seq)) == sizeof seq && notify_ >= 0)
+        if (header_) __atomic_store_n(&header_->host_shown_seq, seq, __ATOMIC_RELEASE);
+        else if (pwrite(fd_, &seq, sizeof seq, offsetof(VineFbHeader, host_shown_seq)) != sizeof seq) return;
+        if (notify_ >= 0)
             (void)!send(notify_, "a\n", 2, MSG_NOSIGNAL | MSG_DONTWAIT);
     }
 
 private:
     std::mutex mu_;
     int fd_;
+    VineFbHeader* header_ = nullptr;
     int notify_ = -1;
     bool have_ = false;
     uint32_t last_ = 0;
@@ -140,6 +152,8 @@ void GpuPresenter::set_window(ANativeWindow* window) {
     control_ = nullptr;
     shown_ = false;
     window_ = window;
+    geometry_w_ = geometry_h_ = 0;
+    attempted_.reset();
     // The buffers stay cached: they belong to the guest, not the window
 }
 
@@ -162,7 +176,7 @@ void GpuPresenter::hide() {
 bool GpuPresenter::present(uint32_t resource, uint32_t width, uint32_t height, uint32_t seq) {
     const Api& a = api();
     if (!a.ok || !window_ || !resource || !width || !height) return false;
-    AHardwareBuffer* ahb = buffer(resource);
+    AHardwareBuffer* ahb = buffer(resource, seq);
     if (!ahb) return false;
     if (!control_) {
         control_ = a.create_from_window(window_, "wayondroid-gpu");
@@ -171,11 +185,15 @@ bool GpuPresenter::present(uint32_t resource, uint32_t width, uint32_t height, u
     }
     // Over the window's own buffer, which the caller keeps at the frame's
     // size: the child takes the parent's scaling to the view
-    const ARect rect{0, 0, (int32_t)width, (int32_t)height};
     ASurfaceTransaction* tx = a.tx_create();
     a.set_buffer(tx, control_, ahb, -1);
-    a.set_geometry(tx, control_, &rect, &rect, 0);
-    a.set_transparency(tx, control_, kTransparencyOpaque);
+    if (geometry_w_ != width || geometry_h_ != height) {
+        const ARect rect{0, 0, (int32_t)width, (int32_t)height};
+        a.set_geometry(tx, control_, &rect, &rect, 0);
+        a.set_transparency(tx, control_, kTransparencyOpaque);
+        geometry_w_ = width;
+        geometry_h_ = height;
+    }
     if (!shown_) a.set_visibility(tx, control_, kVisibilityShow);
     if (rate_dirty_ && a.set_frame_rate && frame_rate_ > 0) a.set_frame_rate(tx, control_, frame_rate_, 0);
     rate_dirty_ = false;
@@ -186,7 +204,7 @@ bool GpuPresenter::present(uint32_t resource, uint32_t width, uint32_t height, u
     return true;
 }
 
-AHardwareBuffer* GpuPresenter::buffer(uint32_t resource) {
+AHardwareBuffer* GpuPresenter::buffer(uint32_t resource, uint32_t seq) {
     for (auto it = buffers_.begin(); it != buffers_.end(); ++it) {
         if (it->first != resource) continue;
         auto hit = *it;
@@ -194,10 +212,13 @@ AHardwareBuffer* GpuPresenter::buffer(uint32_t resource) {
         buffers_.push_back(hit);
         return hit.second;
     }
-    if (requested_ || now_ms() < retry_after_ms_ || !connect()) return nullptr;
+    // A resource is exported before the corresponding frame is published.
+    // Do not poll a missing handle. A new frame or surface permits a new request.
+    if (requested_ || attempted_ == seq) return nullptr;
+    attempted_ = seq;
+    if (!connect()) return nullptr;
     if (send(sock_, &resource, sizeof resource, MSG_NOSIGNAL) != sizeof resource) {
         disconnect();
-        retry_after_ms_ = now_ms() + kRetryMs;
         return nullptr;
     }
     requested_ = resource;
@@ -206,21 +227,18 @@ AHardwareBuffer* GpuPresenter::buffer(uint32_t resource) {
 }
 
 int GpuPresenter::timeout_ms() const {
-    const auto when = requested_ ? deadline_ : retry_after_ms_;
-    return when ? (int)std::max<int64_t>(0, when - now_ms()) : -1;
+    return requested_ ? (int)std::max<int64_t>(0, deadline_ - now_ms()) : -1;
 }
 
 void GpuPresenter::cancel_pending() {
     if (requested_) disconnect();
-    retry_after_ms_ = 0;
+    attempted_.reset();
 }
 
 void GpuPresenter::advance(short events) {
-    if (retry_after_ms_ && now_ms() >= retry_after_ms_) retry_after_ms_ = 0;
     if (!requested_) return;
     if ((events & (POLLERR | POLLHUP | POLLNVAL)) || now_ms() >= deadline_) {
         disconnect();
-        retry_after_ms_ = now_ms() + kRetryMs;
         return;
     }
     if (!(events & POLLIN)) return;
@@ -233,16 +251,15 @@ void GpuPresenter::advance(short events) {
         if (n != sizeof status) disconnect();
         else if (status) {
             requested_ = 0;
-            retry_after_ms_ = now_ms() + 16;
         } else awaiting_handle_ = true;
         return;
     }
     AHardwareBuffer* ahb = nullptr;
     if (AHardwareBuffer_recvHandleFromUnixSocket(sock_, &ahb) != 0 || !ahb) {
         disconnect();
-        retry_after_ms_ = now_ms() + kRetryMs;
         return;
     }
+    attempted_.reset();
     const auto resource = requested_;
     requested_ = 0;
     awaiting_handle_ = false;
@@ -255,8 +272,6 @@ void GpuPresenter::advance(short events) {
 
 bool GpuPresenter::connect() {
     if (sock_ >= 0) return true;
-    if (now_ms() < retry_after_ms_) return false;
-    retry_after_ms_ = now_ms() + kRetryMs;
     const std::string name = gpu_ahb_socket(vinefb_path_);
     sockaddr_un sa{};
     sa.sun_family = AF_UNIX;
@@ -268,12 +283,12 @@ bool GpuPresenter::connect() {
         close(fd);
         return false;
     }
-    retry_after_ms_ = 0;
     sock_ = fd;
     return true;
 }
 
 void GpuPresenter::reset() {
+    attempted_.reset();
     disconnect();
     if (!vinefb_path_.empty()) set_vinefb(vinefb_path_); // a new file
 }
@@ -282,7 +297,6 @@ void GpuPresenter::disconnect() {
     if (sock_ >= 0) close(sock_);
     sock_ = -1;
     requested_ = 0;
-    retry_after_ms_ = 0;
     awaiting_handle_ = false;
     // A new GPU server (a guest restart) has other buffers
     drop_buffers();

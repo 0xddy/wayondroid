@@ -1,4 +1,5 @@
 #include "rootless_apex.h"
+#include "hwc_gralloc.h"
 
 #include <cassert>
 #include <filesystem>
@@ -61,6 +62,26 @@ static void test_init(const std::string& list) {
 }
 
 int main(int argc, char** argv) {
+    {
+        static const char* flag = "1";
+        static const char* vk = "gfxstream";
+        const auto read = [](const char* key, char* out, const char*) {
+            strcpy(out, !strcmp(key, "ro.vendor.vine.gpu") ? flag : vk);
+            return (int)strlen(out);
+        };
+        char value[92] = "default";
+        const char* key = "ro.hardware.gralloc";
+        assert(vine_hwc_gralloc("unrelated", value, 7, read) == 7);
+        flag = "0";
+        assert(vine_hwc_gralloc(key, value, 7, read) == 7);
+        flag = "1";
+        vk = "different";
+        assert(vine_hwc_gralloc(key, value, 7, read) == 7);
+        vk = "gfxstream";
+        assert(vine_hwc_gralloc(key, value, 7, read) == 4 && !strcmp(value, "vine"));
+        strcpy(value, "minigbm");
+        assert(vine_hwc_gralloc(key, value, 7, read) == 7 && !strcmp(value, "minigbm"));
+    }
     if (argc == 2) {
         test_init(argv[1]);
         return 0;

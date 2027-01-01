@@ -931,19 +931,24 @@ void Server::accept_client() {
 bool Server::listen_input(const std::string& path, std::string* error) {
     sockaddr_un sa{};
     sa.sun_family = AF_UNIX;
-    if (path.size() >= sizeof sa.sun_path) {
+    // Publish only after listen(). A subscriber observing the rename can
+    // connect immediately, without a timer between bind and listen.
+    const std::string staging = path + ".new";
+    if (staging.size() >= sizeof sa.sun_path) {
         if (error) *error = "socket path too long: " + path;
         return false;
     }
-    memcpy(sa.sun_path, path.c_str(), path.size() + 1);
+    memcpy(sa.sun_path, staging.c_str(), staging.size() + 1);
     const int fd = socket(AF_UNIX, SOCK_STREAM | SOCK_CLOEXEC | SOCK_NONBLOCK, 0);
     if (fd < 0) {
         if (error) *error = std::string("socket: ") + strerror(errno);
         return false;
     }
-    unlink(path.c_str());
-    if (bind(fd, reinterpret_cast<sockaddr*>(&sa), sizeof sa) != 0 || ::listen(fd, 4) != 0) {
+    unlink(staging.c_str());
+    if (bind(fd, reinterpret_cast<sockaddr*>(&sa), sizeof sa) != 0 || ::listen(fd, 4) != 0 ||
+        rename(staging.c_str(), path.c_str()) != 0) {
         if (error) *error = "listen on " + path + ": " + strerror(errno);
+        unlink(staging.c_str());
         close(fd);
         return false;
     }

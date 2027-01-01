@@ -4,6 +4,7 @@
 #include <android/native_window.h>
 #include <cstdint>
 #include <memory>
+#include <optional>
 #include <string>
 #include <utility>
 #include <vector>
@@ -48,7 +49,7 @@ public:
     void cancel_pending();
 
 private:
-    AHardwareBuffer* buffer(uint32_t resource);
+    AHardwareBuffer* buffer(uint32_t resource, uint32_t seq);
     bool connect();
     void disconnect();
     void drop_buffers();
@@ -57,6 +58,7 @@ private:
     std::shared_ptr<ShownAck> ack_; // outlives us in pending transactions
     ANativeWindow* window_ = nullptr;
     ASurfaceControl* control_ = nullptr;
+    uint32_t geometry_w_ = 0, geometry_h_ = 0;
     bool shown_ = false;
     float frame_rate_ = 0;
     bool rate_dirty_ = false;
@@ -64,7 +66,7 @@ private:
     uint32_t requested_ = 0;
     bool awaiting_handle_ = false;
     int64_t deadline_ = 0;
-    int64_t retry_after_ms_ = 0;
+    std::optional<uint32_t> attempted_;
     // Newest last; resource ids are never reused, so entries stay valid
     std::vector<std::pair<uint32_t, AHardwareBuffer*>> buffers_;
 };
