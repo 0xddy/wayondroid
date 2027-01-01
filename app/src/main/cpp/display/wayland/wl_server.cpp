@@ -3,6 +3,7 @@
 #include <algorithm>
 #include <cerrno>
 #include <cstring>
+#include <cstdio>
 #include <ctime>
 #include <deque>
 #include <fcntl.h>
@@ -17,7 +18,7 @@ namespace vine::wl {
 namespace {
 
 // Global names in the registry, and what each one binds
-enum Global : uint32_t { G_COMPOSITOR = 1, G_SHM, G_WM_BASE, G_OUTPUT, G_SEAT, G_WLEGL, G_COUNT };
+enum Global : uint32_t { G_COMPOSITOR = 1, G_SHM, G_WM_BASE, G_OUTPUT, G_SEAT, G_WLEGL, G_PRESENTATION, G_COUNT };
 
 struct GlobalInfo {
     const char* interface;
@@ -31,6 +32,7 @@ const GlobalInfo kGlobals[G_COUNT] = {
     {"wl_output", 3},
     {"wl_seat", 5},
     {"android_wlegl", 1},
+    {"wp_presentation", 1},
 };
 
 constexpr uint32_t kDisplayId = 1;
@@ -224,6 +226,12 @@ public:
     void drop_held(uint32_t buffer);
     // Releases the buffers the host is done with; true while some wait
     int release_held(uint32_t now);
+    void feedback(uint32_t id, uint32_t seq);
+    void presented(uint32_t seq, uint64_t ns);
+    void discard(uint32_t object) {
+        event(object, 2); // wp_presentation_feedback.discarded
+        destroy(object);
+    }
 
     // The mapped toplevel's surface id, 0 if none
     uint32_t toplevel_surface() const;
@@ -251,6 +259,9 @@ private:
         uint32_t since_ms; // when it stopped being the newest
     };
     std::vector<Held> held_;
+    struct Request { uint32_t id, seq; };
+    std::deque<Request> feedback_;
+    uint64_t last_present_ns_ = 0;
     std::unordered_map<uint32_t, std::unique_ptr<Object>> objects_;
     std::vector<uint32_t> dead_;
     bool broken_ = false;
@@ -281,16 +292,53 @@ void Client::drop_held(uint32_t buffer) {
     }
 }
 
+void Client::feedback(uint32_t object, uint32_t seq) {
+    if (!seq || !server_->watching()) {
+        discard(object);
+        return;
+    }
+    // Bound outstanding feedback even for an indefinitely detached window.
+    if (feedback_.size() == 16) {
+        discard(feedback_.front().id);
+        feedback_.pop_front();
+    }
+    feedback_.push_back({object, seq});
+}
+
+void Client::presented(uint32_t seq, uint64_t ns) {
+    if (feedback_.empty()) return;
+    const bool fresh = ns && ns > last_present_ns_;
+    while (!feedback_.empty() && (int32_t)(seq - feedback_.front().seq) >= 0) {
+        const auto f = feedback_.front();
+        feedback_.pop_front();
+        if (!fresh || f.seq != seq) {
+            discard(f.id);
+            continue;
+        }
+        // The MSC is unknown. Never count application commits as vblanks.
+        const uint64_t sec = ns / 1000000000;
+        event(f.id, 1).u32(sec >> 32).u32((uint32_t)sec).u32(ns % 1000000000)
+            .u32(1000000000000ULL / server_->refresh_mhz()).u32(0).u32(0).u32(1);
+        if (!last_present_ns_) server_->log("wp_presentation: first host fence delivered");
+        last_present_ns_ = ns;
+        destroy(f.id);
+    }
+    reap();
+}
+
 int Client::release_held(uint32_t now) {
     const FrameSink* sink = server_->sink();
     int wait = -1;
+    // A late fence is still owned by the display. Only headless clients
+    // without a subscriber retain the old disconnect grace period.
+    const bool detached = !server_->watching();
     for (size_t i = 0; i < held_.size();) {
         const Held& h = held_[i];
-        if (!h.newest && (sink->gpu_shown_after(h.seq) || now - h.since_ms >= kHoldMaxMs)) {
+        if (!h.newest && (sink->gpu_shown_after(h.seq) || (detached && now - h.since_ms >= kHoldMaxMs))) {
             event(h.buffer, 0);
             held_.erase(held_.begin() + (ptrdiff_t)i);
         } else {
-            if (!h.newest) {
+            if (detached && !h.newest) {
                 const int left = kHoldMaxMs - (now - h.since_ms);
                 if (wait < 0 || left < wait) wait = left;
             }
@@ -477,13 +525,31 @@ struct Toplevel;
 struct Surface : Object {
     uint32_t pending_buffer = 0;
     bool pending_attach = false;
-    std::vector<uint32_t> pending_frames;
+    std::vector<uint32_t> pending_frames, pending_feedback;
+    uint32_t current_seq = 0;
     XdgSurface* xdg = nullptr;
     bool initial_commit_done = false;
 
     void request(Msg& m) override;
     void commit();
     ~Surface() override;
+};
+
+struct Feedback : Object {
+    void request(Msg&) override {}
+};
+
+struct Presentation : Object {
+    void request(Msg& m) override {
+        if (m.opcode == 0) {
+            client->destroy(id);
+        } else if (m.opcode == 1) {
+            auto* s = client->get<Surface>(m.u32());
+            const auto nid = m.u32();
+            if (!s || !m.ok || s->pending_feedback.size() >= 16) { m.ok = false; return; }
+            if (client->add<Feedback>(nid, 1)) s->pending_feedback.push_back(nid);
+        }
+    }
 };
 
 struct Toplevel : Object {
@@ -540,7 +606,10 @@ struct Popup : Object {
 
 void Surface::request(Msg& m) {
     switch (m.opcode) {
-    case 0: client->destroy(id); break;
+    case 0:
+        for (auto cb : pending_feedback) client->discard(cb);
+        client->destroy(id);
+        break;
     case 1: // attach
         pending_buffer = m.u32();
         m.i32();
@@ -583,8 +652,12 @@ void Surface::commit() {
         if (b && b->gpu_resource) client->hold(id, b->id, seq);
         else client->supersede(id);
         if (b && !b->gpu_resource) client->event(b->id, 0);
-        client->release_held(now_ms());
+        current_seq = seq;
     }
+    // Waydroid may request feedback between the layer commit and the
+    // final (state-only) window commit. Both refer to the same buffer.
+    for (auto cb : pending_feedback) client->feedback(cb, current_seq);
+    pending_feedback.clear();
     const uint32_t t = now_ms();
     for (uint32_t cb : pending_frames)
         if (Callback* c = client->get<Callback>(cb)) c->done(t);
@@ -726,6 +799,9 @@ struct Registry : Object {
             if (Seat* s = client->add<Seat>(nid, want)) s->announce();
             break;
         case G_WLEGL: client->add<Wlegl>(nid, want); break;
+        case G_PRESENTATION:
+            if (client->add<Presentation>(nid, want)) client->event(nid, 0).u32(CLOCK_MONOTONIC);
+            break;
         }
     }
     void announce() {
@@ -957,6 +1033,14 @@ bool Server::listen_input(const std::string& path, std::string* error) {
     return true;
 }
 
+bool Server::watching() const {
+    return std::any_of(inputs_.begin(), inputs_.end(), [](const auto& c) { return c.watch; });
+}
+
+void Server::service_watchers() {
+    for (size_t i = clients_.size(); i-- > 0;) service(clients_[i].get(), 0);
+}
+
 void Server::accept_input() {
     const int fd = accept4(input_fd_, nullptr, nullptr, SOCK_CLOEXEC | SOCK_NONBLOCK);
     if (fd < 0) return;
@@ -965,16 +1049,12 @@ void Server::accept_input() {
         if (!(events & EPOLLIN) || !read_input(*it)) {
             port_.cancel(it->key);
             close(it->fd);
+            const bool watch = it->watch;
             inputs_.erase(it);
+            if (watch) service_watchers();
             return;
         }
-        if (it->watch) {
-            // An ACK can release old buffers, never the current surface.
-            for (size_t i = clients_.size(); i-- > 0;) {
-                auto* c = clients_[i].get();
-                if (c->release_key) service(c, 0);
-            }
-        }
+        if (it->watch) service_watchers();
     });
     if (!it->key) { close(fd); inputs_.erase(it); }
 }
@@ -1005,7 +1085,19 @@ bool Server::read_input(InputConn& c) {
             notify_frame(c.fd); // cover commits between open and subscribe
             continue;
         }
-        if (c.watch) continue; // ACK wakes poll, release_held rechecks the mapped sequence
+        if (c.watch) {
+            // A missing or coalesced timing report cannot authorise reuse.
+            // Buffer lifetime depends on the mapped release watermark.
+            unsigned seq;
+            unsigned long long ns;
+            char trailing;
+            if (nl > start && sscanf(c.buf.substr(start, nl - start).c_str(), "a %u %llu%c",
+                                     &seq, &ns, &trailing) == 2 && seq && !(seq & 1u) &&
+                sink_->gpu_shown_after(seq - 2)) {
+                for (const auto& client : clients_) client->presented(seq, ns);
+            }
+            continue;
+        }
         std::vector<InputEvent> evs;
         std::string error;
         if (!parse_input_line(c.buf.substr(start, nl - start), &evs, &error)) {

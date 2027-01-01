@@ -18,7 +18,7 @@
 //
 // Globals: wl_compositor 4, wl_shm 1, xdg_wm_base 1, wl_output 3,
 // wl_seat 5 (touch and keyboard), android_wlegl 1 (GPU gralloc buffers,
-// passed on as resource ids). No subcompositor or viewporter, so the
+// passed on as resource ids), wp_presentation 1. No subcompositor or viewporter, so the
 // client keeps to the single-surface path.
 //
 // Input comes in as the guest agent's lines (input_lines.h) on a second
@@ -91,6 +91,8 @@ private:
     void accept_client();
     void accept_input();
     void frame_ready();
+    bool watching() const;
+    void service_watchers();
     // false: drop the connection
     bool read_input(InputConn& c);
     Client* focus() const;

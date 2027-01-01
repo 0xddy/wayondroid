@@ -8,7 +8,8 @@
 #include <ctime>
 #include <dlfcn.h>
 #include <fcntl.h>
-#include <mutex>
+#include <linux/sync_file.h>
+#include <sys/ioctl.h>
 #include <algorithm>
 #include <poll.h>
 #include <cerrno>
@@ -42,6 +43,9 @@ struct Api {
     void (*set_transparency)(ASurfaceTransaction*, ASurfaceControl*, int8_t);
     void (*set_frame_rate)(ASurfaceTransaction*, ASurfaceControl*, float, int8_t); // API 30, may be null
     void (*set_on_complete)(ASurfaceTransaction*, void*, void (*)(void*, ASurfaceTransactionStats*));
+    int (*present_fence)(ASurfaceTransactionStats*);
+    int (*release_fence)(ASurfaceTransactionStats*, ASurfaceControl*);
+    void (*back_pressure)(ASurfaceTransaction*, ASurfaceControl*, bool);
     bool ok = false;
 };
 
@@ -60,7 +64,10 @@ const Api& api() {
                sym(x.set_geometry, "ASurfaceTransaction_setGeometry") &&
                sym(x.set_visibility, "ASurfaceTransaction_setVisibility") &&
                sym(x.set_transparency, "ASurfaceTransaction_setBufferTransparency") &&
-               sym(x.set_on_complete, "ASurfaceTransaction_setOnComplete");
+               sym(x.set_on_complete, "ASurfaceTransaction_setOnComplete") &&
+               sym(x.present_fence, "ASurfaceTransactionStats_getPresentFenceFd") &&
+               sym(x.release_fence, "ASurfaceTransactionStats_getPreviousReleaseFenceFd");
+        sym(x.back_pressure, "ASurfaceTransaction_setEnableBackPressure");
         sym(x.set_frame_rate, "ASurfaceTransaction_setFrameRate");
         return x;
     }();
@@ -76,8 +83,8 @@ int64_t now_ms() {
 } // namespace
 
 // Writes vinefb's host_shown_seq once a frame is on screen: the guest
-// draws into an older buffer only then. Transactions finish on a binder
-// thread, maybe after the presenter is gone.
+// draws into an older buffer only then. Only the display thread advances
+// this watermark, after both fences of each transaction have signalled.
 class GpuPresenter::ShownAck {
 public:
     explicit ShownAck(const std::string& path) : fd_(open(path.c_str(), O_RDWR | O_CLOEXEC)) {
@@ -94,23 +101,25 @@ public:
         if (notify_ >= 0) close(notify_);
     }
     void set_notifications(int fd) {
-        std::lock_guard<std::mutex> lock(mu_);
         if (notify_ >= 0) close(notify_);
         notify_ = fd < 0 ? -1 : fcntl(fd, F_DUPFD_CLOEXEC, 0);
     }
-    void shown(uint32_t seq) {
-        std::lock_guard<std::mutex> lock(mu_);
+    void shown(uint32_t seq, uint64_t ns) {
         if (fd_ < 0 || (have_ && (int32_t)(seq - last_) <= 0)) return;
         have_ = true;
         last_ = seq;
         if (header_) __atomic_store_n(&header_->host_shown_seq, seq, __ATOMIC_RELEASE);
         else if (pwrite(fd_, &seq, sizeof seq, offsetof(VineFbHeader, host_shown_seq)) != sizeof seq) return;
-        if (notify_ >= 0)
-            (void)!send(notify_, "a\n", 2, MSG_NOSIGNAL | MSG_DONTWAIT);
+        if (notify_ >= 0) {
+            // A leading newline also isolates a short stream write. The
+            // shared watermark is authoritative if the socket is full.
+            char packet[64];
+            int n = snprintf(packet, sizeof packet, "\na %u %llu\n", seq, (unsigned long long)ns);
+            (void)!send(notify_, packet, n, MSG_NOSIGNAL | MSG_DONTWAIT);
+        }
     }
 
 private:
-    std::mutex mu_;
     int fd_;
     VineFbHeader* header_ = nullptr;
     int notify_ = -1;
@@ -120,17 +129,38 @@ private:
 
 namespace {
 struct Pending {
-    std::shared_ptr<GpuPresenter::ShownAck> ack;
-    uint32_t seq;
+    std::shared_ptr<FrameFences::Frame> frame;
+    std::shared_ptr<ASurfaceControl> surface;
 };
-void on_complete(void* data, ASurfaceTransactionStats*) {
-    auto* p = static_cast<Pending*>(data);
-    p->ack->shown(p->seq);
-    delete p;
+void on_complete(void* data, ASurfaceTransactionStats* stats) {
+    std::unique_ptr<Pending> p(static_cast<Pending*>(data));
+    p->frame->complete(api().present_fence(stats), api().release_fence(stats, p->surface.get()));
+}
+
+// Read metadata once, only on the signal event. Never substitute callback
+// time for scanout time (the scheduler can deliver the callback much later).
+uint64_t signal_time(int fd) {
+    if (fd < 0) return 0;
+    sync_fence_info points[4]{};
+    sync_file_info info{};
+    info.num_fences = 4;
+    info.sync_fence_info = reinterpret_cast<uintptr_t>(points);
+    if (ioctl(fd, SYNC_IOC_FILE_INFO, &info) < 0 || info.status != 1 || info.num_fences > 4) return 0;
+    uint64_t ns = 0;
+    for (unsigned i = 0; i < info.num_fences; ++i)
+        ns = std::max<uint64_t>(ns, points[i].timestamp_ns);
+    return ns;
 }
 } // namespace
 
+void GpuPresenter::retire(const std::vector<pollfd>& fds, size_t start) {
+    fences_.advance(fds, start, [this](uint32_t seq, int present) {
+        if (ack_) ack_->shown(seq, signal_time(present));
+    });
+}
+
 void GpuPresenter::set_vinefb(const std::string& path) {
+    fences_.clear();
     vinefb_path_ = path;
     ack_ = std::make_shared<ShownAck>(path);
 }
@@ -148,8 +178,8 @@ bool GpuPresenter::supported() { return api().ok; }
 
 void GpuPresenter::set_window(ANativeWindow* window) {
     if (window == window_) return;
-    if (control_) api().release(control_);
-    control_ = nullptr;
+    control_.reset();
+    fences_.clear();
     shown_ = false;
     window_ = window;
     geometry_w_ = geometry_h_ = 0;
@@ -167,7 +197,7 @@ void GpuPresenter::hide() {
     if (!control_ || !shown_) return;
     const Api& a = api();
     ASurfaceTransaction* tx = a.tx_create();
-    a.set_visibility(tx, control_, kVisibilityHide);
+    a.set_visibility(tx, control_.get(), kVisibilityHide);
     a.tx_apply(tx);
     a.tx_delete(tx);
     shown_ = false;
@@ -176,28 +206,35 @@ void GpuPresenter::hide() {
 bool GpuPresenter::present(uint32_t resource, uint32_t width, uint32_t height, uint32_t seq) {
     const Api& a = api();
     if (!a.ok || !window_ || !resource || !width || !height) return false;
+    // Backpressure without waiting. A completion wakes the bridge and
+    // draw_if_changed re-reads the latest publication instead of queuing stale frames.
+    if (!fences_.valid() || fences_.full()) return false;
     AHardwareBuffer* ahb = buffer(resource, seq);
     if (!ahb) return false;
     if (!control_) {
-        control_ = a.create_from_window(window_, "wayondroid-gpu");
-        if (!control_) return false;
+        auto* child = a.create_from_window(window_, "wayondroid-gpu");
+        if (!child) return false;
+        control_.reset(child, a.release);
         rate_dirty_ = true;
     }
     // Over the window's own buffer, which the caller keeps at the frame's
     // size: the child takes the parent's scaling to the view
     ASurfaceTransaction* tx = a.tx_create();
-    a.set_buffer(tx, control_, ahb, -1);
+    a.set_buffer(tx, control_.get(), ahb, -1);
     if (geometry_w_ != width || geometry_h_ != height) {
         const ARect rect{0, 0, (int32_t)width, (int32_t)height};
-        a.set_geometry(tx, control_, &rect, &rect, 0);
-        a.set_transparency(tx, control_, kTransparencyOpaque);
+        a.set_geometry(tx, control_.get(), &rect, &rect, 0);
+        a.set_transparency(tx, control_.get(), kTransparencyOpaque);
         geometry_w_ = width;
         geometry_h_ = height;
     }
-    if (!shown_) a.set_visibility(tx, control_, kVisibilityShow);
-    if (rate_dirty_ && a.set_frame_rate && frame_rate_ > 0) a.set_frame_rate(tx, control_, frame_rate_, 0);
+    if (!shown_) {
+        a.set_visibility(tx, control_.get(), kVisibilityShow);
+        if (a.back_pressure) a.back_pressure(tx, control_.get(), true);
+    }
+    if (rate_dirty_ && a.set_frame_rate && frame_rate_ > 0) a.set_frame_rate(tx, control_.get(), frame_rate_, 0);
     rate_dirty_ = false;
-    if (ack_) a.set_on_complete(tx, new Pending{ack_, seq}, on_complete);
+    if (ack_) a.set_on_complete(tx, new Pending{fences_.submit(seq), control_}, on_complete);
     a.tx_apply(tx);
     a.tx_delete(tx);
     shown_ = true;

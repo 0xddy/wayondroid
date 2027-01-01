@@ -256,6 +256,8 @@ void DisplayBridge::loop() {
         if (listener >= 0) transient.push_back({listener, POLLIN, 0});
         const int gpuFd = gpu_.pending_fd();
         if (gpuFd >= 0) transient.push_back({gpuFd, POLLIN, 0});
+        const size_t fences = transient.size();
+        gpu_.arm_fences(transient);
         if (loop.wait(transient, timeout) < 0) {
             if (errno == EINTR) continue;
             break;
@@ -271,7 +273,8 @@ void DisplayBridge::loop() {
             dirty = true;
         }
         if (!running_.load()) break;
-        gpu_.advance(gpuFd >= 0 ? transient.back().revents : 0);
+        gpu_.advance(gpuFd >= 0 ? transient[fences - 1].revents : 0);
+        gpu_.retire(transient, fences);
     }
     gpu_.cancel_pending();
     gpu_.set_notifications(-1);

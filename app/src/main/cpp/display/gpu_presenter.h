@@ -1,5 +1,6 @@
 #pragma once
 
+#include "frame_fences.h"
 #include <android/hardware_buffer.h>
 #include <android/native_window.h>
 #include <cstdint>
@@ -47,6 +48,8 @@ public:
     int timeout_ms() const;
     void advance(short events);
     void cancel_pending();
+    void arm_fences(std::vector<pollfd>& fds) const { fences_.arm(fds); }
+    void retire(const std::vector<pollfd>& fds, size_t start);
 
 private:
     AHardwareBuffer* buffer(uint32_t resource, uint32_t seq);
@@ -57,7 +60,8 @@ private:
     std::string vinefb_path_;
     std::shared_ptr<ShownAck> ack_; // outlives us in pending transactions
     ANativeWindow* window_ = nullptr;
-    ASurfaceControl* control_ = nullptr;
+    std::shared_ptr<ASurfaceControl> control_;
+    FrameFences fences_;
     uint32_t geometry_w_ = 0, geometry_h_ = 0;
     bool shown_ = false;
     float frame_rate_ = 0;
