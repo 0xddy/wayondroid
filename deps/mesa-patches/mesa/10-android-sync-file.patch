@@ -10,7 +10,44 @@
          std::optional<int> syncFd = {};
 --- a/src/gfxstream/guest/vulkan_enc/ResourceTracker.cpp
 +++ b/src/gfxstream/guest/vulkan_enc/ResourceTracker.cpp
-@@ -5809,7 +5809,9 @@
+@@ -5061,6 +5061,8 @@
+         if (info.syncFd) {
+             if (*info.syncFd >= 0) {
+                 fencesExternalSyncFds.push_back(*info.syncFd);
++            } else if (!waitAll) {
++                return VK_SUCCESS;
+             }
+         } else {
+             fencesNonExternal.push_back(pFences[i]);
+@@ -5073,17 +5075,20 @@
+         MESA_TRACE_SCOPE("Waiting on sync fd: %d", fd);
+
+         std::chrono::steady_clock::time_point begin = std::chrono::steady_clock::now();
+-        // syncHelper works in milliseconds
+-        mSyncHelper->wait(fd, DIV_ROUND_UP(timeout, 1000));
++        // Vulkan passes nanoseconds. Do not overflow the unbounded timeout
++        // or turn a zero-time status request into a blocking descriptor read.
++        const uint64_t ms = timeout / 1000000 + (timeout % 1000000 != 0);
++        const int budget = timeout == UINT64_MAX ? -1 :
++            static_cast<int>(std::min<uint64_t>(ms, INT32_MAX));
++        if (mSyncHelper->wait(fd, budget) < 0) {
++            return errno == ETIMEDOUT ? VK_TIMEOUT : VK_ERROR_DEVICE_LOST;
++        }
++        if (!waitAll) return VK_SUCCESS;
+         std::chrono::steady_clock::time_point end = std::chrono::steady_clock::now();
+
+         uint64_t timeTaken =
+             std::chrono::duration_cast<std::chrono::nanoseconds>(end - begin).count();
+-        if (timeTaken >= timeout) {
+-            return VK_TIMEOUT;
+-        }
+-
+-        timeout -= timeTaken;
++        if (timeout != UINT64_MAX) timeout -= std::min(timeout, timeTaken);
+         MESA_TRACE_SCOPE("Done waiting on sync fd: %d", fd);
+
+ #if GFXSTREAM_SYNC_DEBUG
+@@ -5809,7 +5814,9 @@
      bool exportSyncFd = exportSemaphoreInfoPtr && (exportSemaphoreInfoPtr->handleTypes &
                                                     VK_EXTERNAL_SEMAPHORE_HANDLE_TYPE_SYNC_FD_BIT);
 
@@ -21,7 +58,7 @@
          finalCreateInfo.pNext = nullptr;
          // If we have timeline semaphores externally, leave it there.
          const VkSemaphoreTypeCreateInfo* typeCi =
-@@ -5819,6 +5821,23 @@
+@@ -5819,6 +5826,23 @@
  #endif
      input_result = enc->vkCreateSemaphore(device, &finalCreateInfo, pAllocator, pSemaphore,
                                            true /* do lock */);
@@ -45,7 +82,7 @@
 
      zx_handle_t event_handle = ZX_HANDLE_INVALID;
 
-@@ -5843,8 +5862,11 @@
+@@ -5843,8 +5867,11 @@
 
  #if defined(VK_USE_PLATFORM_ANDROID_KHR) || DETECT_OS_LINUX
      if (exportSyncFd) {
@@ -59,7 +96,7 @@
              VkResult result;
              int64_t osHandle;
              uint64_t hostFenceHandle = get_host_u64_VkSemaphore(*pSemaphore);
-@@ -5892,12 +5914,24 @@
+@@ -5892,12 +5919,24 @@
      bool getSyncFd = pGetFdInfo->handleType & VK_EXTERNAL_SEMAPHORE_HANDLE_TYPE_SYNC_FD_BIT;
 
      if (getSyncFd) {
@@ -85,7 +122,7 @@
              if (result != VK_SUCCESS) {
                  mesa_loge("unable to get the semaphore");
                  return result;
-@@ -5909,6 +5943,7 @@
+@@ -5909,6 +5948,7 @@
                  return result;
              }
 
@@ -93,7 +130,7 @@
              *pFd = (int)osHandle;
              return VK_SUCCESS;
          } else {
-@@ -6480,7 +6515,7 @@
+@@ -6480,7 +6520,7 @@
          // https://registry.khronos.org/vulkan/specs/1.3-extensions/man/html/VkImportSemaphoreFdInfoKHR.html
          // fd == -1 is treated as already signaled
          if (fd != -1) {
@@ -145,7 +182,7 @@
 +    for (;;) {
 +        const int rc = poll(&fd, 1, remaining);
 +        if (rc > 0) {
-+            if ((fd.revents & (POLLERR | POLLNVAL)) == 0 && (fd.revents & POLLIN)) return 0;
++            if ((fd.revents & (POLLERR | POLLHUP | POLLNVAL)) == 0 && (fd.revents & POLLIN)) return 0;
 +            errno = (fd.revents & POLLNVAL) ? EBADF : EIO;
 +            return -1;
 +        }
