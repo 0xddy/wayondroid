@@ -215,6 +215,9 @@ void RootlessServer::cmd_exec(const std::string& id, const std::vector<std::stri
     if (!in) return;
     const auto r = in->exec(std::vector<std::string>(args.begin() + 2, args.end()), std::max(100, to_int(args[1], 10000)));
     if (!r.error.empty()) return reply(id, false, r.error);
+    // A killed child and a deadline both used to be exit=-1. Only the
+    // latter means a guest command actually exceeded its execution budget.
+    if (r.timed_out) return reply(id, true, "exit=timeout\n" + r.output);
     reply(id, true, "exit=" + std::to_string(r.exit_code) + "\n" + r.output);
 }
 
