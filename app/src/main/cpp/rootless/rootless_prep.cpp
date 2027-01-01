@@ -606,14 +606,6 @@ bool prepare_rootfs(const Layout& l, const PrepOptions& o, std::string* error) {
         }
         if (chmod((R + "/apex").c_str(), 0755) || chmod((R + "/apex/apex-info-list.xml").c_str(), 0644))
             return fail_errno(error, "publish APEX list");
-        const auto waydroid = R + "/system/etc/init/init.waydroid.rc";
-        if (auto text = read_file(waydroid); text && text->find(
-                "service vendor.hwcomposer-2-1 /vendor/bin/hw/android.hardware.graphics.composer@2.1-service") != text->npos) {
-            const std::string lib = "/vendor/lib64/libvine_hwc_pool.so";
-            if (!copy_mode(o.lib_dir + "/libvine_hwc_pool.so", R + lib, 0644, error)) return false;
-            if (text->find(lib) == text->npos && !write_mode(waydroid, with_service_option(*text,
-                    "vendor.hwcomposer-2-1", "setenv LD_PRELOAD " + lib), 0644, error)) return false;
-        }
         const auto rc = R + "/system/etc/init/apexd.rc";
         const auto original = read_file(rc);
         if (!original) return fail(error, "packaged APEX requires /system/etc/init/apexd.rc");
@@ -636,6 +628,39 @@ bool prepare_rootfs(const Layout& l, const PrepOptions& o, std::string* error) {
             }
         }
         closedir(d);
+    }
+
+    // Preload libvine_hwc_pool.so into vendor.hwcomposer-2-1 on both packaged-APEX (A16)
+    // and flat-APEX (A13) images for threadpool safety, gralloc name translation, and
+    // single-layer fullscreen DEVICE composition passthrough.
+    const std::string hwc_pool_src = o.lib_dir + "/libvine_hwc_pool.so";
+    if (is_regular_file(hwc_pool_src)) {
+        const std::string hwc_pool_dst = "/vendor/lib64/libvine_hwc_pool.so";
+        const char* hwc_rcs[] = {
+            "/system/etc/init/init.waydroid.rc",
+            "/vendor/etc/init/android.hardware.graphics.composer@2.1-service.rc",
+        };
+        bool copied_hwc_pool = false;
+        for (const char* rc_rel : hwc_rcs) {
+            const std::string rc_path = R + rc_rel;
+            auto text = read_file(rc_path);
+            if (!text || text->find("service vendor.hwcomposer-2-1 /vendor/bin/hw/android.hardware.graphics.composer@2.1-service") == text->npos) {
+                continue;
+            }
+            if (!copied_hwc_pool) {
+                if (!mkdirs_or_fail(R + "/vendor/lib64", error) ||
+                    !copy_mode(hwc_pool_src, R + hwc_pool_dst, 0644, error)) {
+                    return false;
+                }
+                copied_hwc_pool = true;
+            }
+            if (text->find(hwc_pool_dst) == text->npos &&
+                !write_mode(rc_path, with_service_option(*text, "vendor.hwcomposer-2-1",
+                                                         "setenv LD_PRELOAD " + hwc_pool_dst),
+                            0644, error)) {
+                return false;
+            }
+        }
     }
 
     if (!remove_if_exists(l.binderfs, error)) return false;

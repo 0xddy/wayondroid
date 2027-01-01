@@ -54,11 +54,12 @@ struct MemSink : vine::wl::FrameSink {
         last_px.assign(px + (size_t)(h - 1) * stride + (w - 1) * 4, px + (size_t)(h - 1) * stride + w * 4);
         ++count;
     }
-    void gpu_frame(uint32_t resource, uint32_t w, uint32_t h, uint32_t format) override {
+    void gpu_frame(uint32_t resource, uint32_t w, uint32_t h, uint32_t format, uint32_t transform = 0) override {
         gpu_resource = resource;
         last_w = w;
         last_h = h;
         last_format = format;
+        last_transform = transform;
         ++gpu_count;
     }
     // With acks on, a GPU buffer goes back only after shown passes its frame
@@ -66,7 +67,7 @@ struct MemSink : vine::wl::FrameSink {
     bool gpu_shown_after(uint32_t seq) const override { return !acks.load() || (int32_t)(shown.load() - seq) > 0; }
     std::atomic<bool> acks{false};
     std::atomic<uint32_t> shown{0};
-    uint32_t last_w = 0, last_h = 0, last_format = 0, count = 0, gpu_resource = 0, gpu_count = 0;
+    uint32_t last_w = 0, last_h = 0, last_format = 0, last_transform = 0, count = 0, gpu_resource = 0, gpu_count = 0;
     std::vector<uint8_t> first, last_px;
 };
 
@@ -445,15 +446,32 @@ void test_wlegl(const std::string& dir) {
     CHECK(c.releases == 1, "previous buffer released (%d)", c.releases);
 
     // A host that shows the buffers: b stays until a later frame is on screen
+    // and buffer_transform (WL_OUTPUT_TRANSFORM_90 = 1 -> HAL_TRANSFORM_ROT_90 = 4) propagates.
     sink.acks = true;
+    wl_surface_set_buffer_transform(surf, WL_OUTPUT_TRANSFORM_90);
     wl_surface_attach(surf, a, 0, 0);
     wl_surface_commit(surf);
     wl_display_roundtrip(c.display);
-    usleep(30000);
+    CHECK(sink.last_transform == 4, "buffer transform mapped to HAL_TRANSFORM_ROT_90 (%u)", sink.last_transform);
+
+    // Companion .sync barrier waits until host ack releases the held resource (43).
+    const int sync_fd = socket(AF_UNIX, SOCK_STREAM | SOCK_CLOEXEC, 0);
+    sockaddr_un ssa{};
+    ssa.sun_family = AF_UNIX;
+    snprintf(ssa.sun_path, sizeof ssa.sun_path, "%s/wayland-1.sync", dir.c_str());
+    CHECK(connect(sync_fd, reinterpret_cast<sockaddr*>(&ssa), sizeof ssa) == 0, "connect sync barrier");
+    const uint32_t wait_res = 43;
+    CHECK(write(sync_fd, &wait_res, sizeof wait_res) == (ssize_t)sizeof wait_res, "request sync wait");
+    pollfd spfd{sync_fd, POLLIN, 0};
+    CHECK(poll(&spfd, 1, 30) == 0, "sync barrier holds while previous buffer is on screen");
     wl_display_roundtrip(c.display);
     CHECK(c.releases == 1, "replaced buffer kept until the host shows a later frame (%d)", c.releases);
     sink.shown = sink.gpu_seq();
     CHECK(write(watcher, "a\n", 2) == 2, "host acknowledgment");
+    uint32_t ack_res = 0;
+    CHECK(poll(&spfd, 1, 100) == 1 && read(sync_fd, &ack_res, sizeof ack_res) == (ssize_t)sizeof ack_res && ack_res == wait_res,
+          "sync barrier woke with matching resource (%u)", ack_res);
+    close(sync_fd);
     pollfd ready{wl_display_get_fd(c.display), POLLIN, 0};
     CHECK(poll(&ready, 1, 50) == 1, "ACK releases buffer without a client round trip before expiry");
     close(watcher);

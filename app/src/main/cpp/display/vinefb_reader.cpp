@@ -82,6 +82,7 @@ bool VineFbReader::header(FrameInfo* info) const {
         info->gpu_resource = h.gpu_resource;
         info->gpu_width = h.gpu_width;
         info->gpu_height = h.gpu_height;
+        info->gpu_transform = h.gpu_transform;
     }
     return true;
 }

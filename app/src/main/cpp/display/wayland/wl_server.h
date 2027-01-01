@@ -40,7 +40,9 @@ public:
     // One committed buffer, valid only during the call
     virtual void frame(const uint8_t* pixels, uint32_t width, uint32_t height, uint32_t stride, uint32_t shm_format) = 0;
     // One committed buffer that is a host GPU resource (Android HAL format)
-    virtual void gpu_frame(uint32_t /*resource*/, uint32_t /*width*/, uint32_t /*height*/, uint32_t /*format*/) {}
+    // and optional Android HAL_TRANSFORM_* bitmask (0..7)
+    virtual void gpu_frame(uint32_t /*resource*/, uint32_t /*width*/, uint32_t /*height*/,
+                           uint32_t /*format*/, uint32_t /*transform*/ = 0) {}
     // The host shows GPU buffers as they are, so one goes back to the
     // client only once the host shows a later frame. gpu_seq() names the
     // last gpu_frame; a sink without a host frees replaced buffers at once.
@@ -54,6 +56,14 @@ struct InputConn {
     int fd = -1;
     std::string buf;
     bool watch = false;
+    CompletionPort::Key key = 0;
+};
+
+struct SyncConn {
+    int fd = -1;
+    uint8_t buf[4]{};
+    size_t have = 0;
+    uint32_t waiting_resource = 0;
     CompletionPort::Key key = 0;
 };
 
@@ -90,23 +100,30 @@ private:
     friend class Client;
     void accept_client();
     void accept_input();
+    void accept_sync();
     void frame_ready();
     bool watching() const;
+    bool is_gpu_resource_held(uint32_t resource) const;
     void service_watchers();
+    void service_sync_waiters();
     // false: drop the connection
     bool read_input(InputConn& c);
+    bool read_sync(SyncConn& c);
     Client* focus() const;
     void log(const std::string& msg) const { if (log_) log_(msg); }
 
     FrameSink* sink_;
     Log log_;
     int listen_fd_ = -1;
+    int sync_fd_ = -1;
     int wake_[2] = {-1, -1};
     std::string path_;
+    std::string sync_path_;
     std::vector<std::unique_ptr<Client>> clients_;
     int input_fd_ = -1;
     std::string input_path_;
     std::list<InputConn> inputs_;
+    std::list<SyncConn> syncs_;
     CompletionPort port_;
     void service(Client* client, uint32_t events);
     uint32_t serial_ = 0;

@@ -40,7 +40,9 @@ struct VineFbHeader {
     // Written by the host: frame_seq of the newest gpu_resource frame on
     // screen. Older GPU buffers are free for the guest to draw into again.
     uint32_t host_shown_seq;
-    uint32_t reserved;
+    // Android HAL_TRANSFORM_* / ANATIVEWINDOW_TRANSFORM_* bitmask (0..7)
+    // applied to the gpu_resource buffer when mapping to width x height.
+    uint32_t gpu_transform;
 };
 
 static_assert(sizeof(VineFbHeader) == 64, "VineFbHeader is part of the guest ABI");

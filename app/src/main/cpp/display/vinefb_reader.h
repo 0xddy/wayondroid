@@ -19,6 +19,7 @@ struct FrameInfo {
     uint32_t gpu_resource = 0;
     uint32_t gpu_width = 0;
     uint32_t gpu_height = 0;
+    uint32_t gpu_transform = 0;
 };
 
 // Maps the vinefb file read-only and returns tear-free copies of the newest frame

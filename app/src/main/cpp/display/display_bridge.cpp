@@ -406,21 +406,25 @@ bool DisplayBridge::draw_if_changed() {
     if (!reader_.header(&hdr)) return false;
     if (hdr.gpu_resource && GpuPresenter::supported()) {
         // The frame stays on the GPU and goes to a surface control over
-        // the window. A black window buffer of the frame's size underneath
-        // gives both the view's scaling.
-        if ((int)hdr.gpu_width != window_w_ || (int)hdr.gpu_height != window_h_) {
-            if (ANativeWindow_setBuffersGeometry(window_, (int32_t)hdr.gpu_width, (int32_t)hdr.gpu_height,
+        // the window. A black window buffer of the display's size underneath
+        // gives both the view's scaling, even when a DEVICE-passthrough layer
+        // delivers a rotated or differently sized game buffer.
+        const uint32_t dst_w = hdr.width ? hdr.width : hdr.gpu_width;
+        const uint32_t dst_h = hdr.height ? hdr.height : hdr.gpu_height;
+        if ((int)dst_w != window_w_ || (int)dst_h != window_h_) {
+            if (ANativeWindow_setBuffersGeometry(window_, (int32_t)dst_w, (int32_t)dst_h,
                                                  kWindowFormatRgba8888) != 0)
                 return false;
             ANativeWindow_Buffer buf{};
             if (ANativeWindow_lock(window_, &buf, nullptr) != 0) return false;
             memset(buf.bits, 0, (size_t)buf.stride * 4 * (size_t)buf.height);
             ANativeWindow_unlockAndPost(window_);
-            window_w_ = (int)hdr.gpu_width;
-            window_h_ = (int)hdr.gpu_height;
+            window_w_ = (int)dst_w;
+            window_h_ = (int)dst_h;
         }
         if (reader_.sequence() != seq) return false; // replaced while read, the next look gets it
-        if (!gpu_.present(hdr.gpu_resource, hdr.gpu_width, hdr.gpu_height, seq)) {
+        if (!gpu_.present(hdr.gpu_resource, hdr.gpu_width, hdr.gpu_height,
+                          dst_w, dst_h, hdr.gpu_transform, seq)) {
             force_redraw_.store(true);
             return false;
         }

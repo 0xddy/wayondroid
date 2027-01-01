@@ -1,5 +1,6 @@
 #include "rootless_apex.h"
 #include "hwc_gralloc.h"
+#include "hwc_passthrough.h"
 
 #include <cassert>
 #include <filesystem>
@@ -81,6 +82,76 @@ int main(int argc, char** argv) {
         assert(vine_hwc_gralloc(key, value, 7, read) == 4 && !strcmp(value, "vine"));
         strcpy(value, "minigbm");
         assert(vine_hwc_gralloc(key, value, 7, read) == 7 && !strcmp(value, "minigbm"));
+    }
+    // Single-layer fullscreen DEVICE passthrough eligibility checks.
+    {
+        struct FakeHandle {
+            int version, numFds, numInts;
+            int data[2 + 17];
+        } cb{};
+        cb.version = 12;
+        cb.numFds = VINE_CB_NUM_FDS;
+        cb.numInts = VINE_CB_MIN_INTS;
+        int* ints = cb.data + cb.numFds;
+        ints[VINE_CB_INT_WIDTH] = 1600;
+        ints[VINE_CB_INT_HEIGHT] = 720;
+        ints[VINE_CB_INT_MAGIC] = (int)VINE_CB_MAGIC;
+        ints[VINE_CB_INT_HOST_HANDLE] = 42;
+        ints[VINE_CB_INT_FORMAT] = VINE_HAL_PIXEL_FORMAT_RGBA_8888;
+
+        struct FakeDisplay {
+            vine_hwc_display_contents_1_t header;
+            vine_hwc_layer_1_t extra[2];
+        } disp{};
+        disp.header.numHwLayers = 2;
+        vine_hwc_layer_1_t& l0 = disp.header.hwLayers[0];
+        vine_hwc_layer_1_t& l1 = disp.header.hwLayers[1];
+        l0.compositionType = VINE_HWC_FRAMEBUFFER;
+        l0.handle = reinterpret_cast<const vine_native_handle_t*>(&cb);
+        l0.transform = 4; // HAL_TRANSFORM_ROT_90
+        l0.blending = VINE_HWC_BLENDING_NONE;
+        l0.sourceCropf = {0.0f, 0.0f, 1600.0f, 720.0f};
+        l0.displayFrame = {0, 0, 720, 1600};
+        l0.planeAlpha = 255;
+        l1.compositionType = VINE_HWC_FRAMEBUFFER_TARGET;
+        l1.displayFrame = {0, 0, 720, 1600};
+
+        vine_gpu_handle_info_t info{};
+        assert(vine_hwc_can_passthrough(&disp.header, &info));
+        assert(info.host_handle == 42 && info.width == 1600 && info.height == 720 &&
+               info.format == VINE_HAL_PIXEL_FORMAT_RGBA_8888);
+
+        // Multi-layer scene must fall back to CLIENT.
+        disp.header.numHwLayers = 3;
+        assert(!vine_hwc_can_passthrough(&disp.header, nullptr));
+        disp.header.numHwLayers = 2;
+
+        // Skip flag, alpha < 255, partial crop, partial displayFrame, bad magic -> CLIENT.
+        l0.flags = VINE_HWC_SKIP_LAYER;
+        assert(!vine_hwc_can_passthrough(&disp.header, nullptr));
+        l0.flags = 0;
+
+        l0.planeAlpha = 200;
+        assert(!vine_hwc_can_passthrough(&disp.header, nullptr));
+        l0.planeAlpha = 255;
+
+        l0.sourceCropf.right = 800.0f;
+        assert(!vine_hwc_can_passthrough(&disp.header, nullptr));
+        l0.sourceCropf.right = 1600.0f;
+
+        l0.displayFrame.bottom = 1504;
+        assert(!vine_hwc_can_passthrough(&disp.header, nullptr));
+        l0.displayFrame.bottom = 1600;
+
+        l0.transform = 8;
+        assert(!vine_hwc_can_passthrough(&disp.header, nullptr));
+        l0.transform = 7; // ROT_270
+        assert(vine_hwc_can_passthrough(&disp.header, nullptr));
+
+        ints[VINE_CB_INT_MAGIC] = 0;
+        assert(!vine_hwc_can_passthrough(&disp.header, nullptr));
+        ints[VINE_CB_INT_MAGIC] = (int)VINE_CB_MAGIC;
+        assert(vine_hwc_can_passthrough(&disp.header, nullptr));
     }
     if (argc == 2) {
         test_init(argv[1]);

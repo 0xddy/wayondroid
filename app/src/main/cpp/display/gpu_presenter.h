@@ -34,9 +34,10 @@ public:
     void set_vinefb(const std::string& path);
     // A new window (or none): the surface control goes with the old one
     void set_window(ANativeWindow* window);
-    // Shows the resource (frame seq) over the window's buffer, which must
-    // be width x height (the view scales both alike); false if it cannot
-    bool present(uint32_t resource, uint32_t width, uint32_t height, uint32_t seq);
+    // Shows the resource (frame seq) over the window's buffer, mapping
+    // buf_width x buf_height with HAL/ANativeWindow transform onto dst_width x dst_height
+    bool present(uint32_t resource, uint32_t buf_width, uint32_t buf_height,
+                 uint32_t dst_width, uint32_t dst_height, uint32_t transform, uint32_t seq);
     // Back to the window's own buffers
     void hide();
     // Asks the display to run at the guest's rate (Android 11+)
@@ -62,7 +63,9 @@ private:
     ANativeWindow* window_ = nullptr;
     std::shared_ptr<ASurfaceControl> control_;
     FrameFences fences_;
-    uint32_t geometry_w_ = 0, geometry_h_ = 0;
+    uint32_t geometry_bw_ = 0, geometry_bh_ = 0;
+    uint32_t geometry_dw_ = 0, geometry_dh_ = 0;
+    uint32_t geometry_transform_ = 0;
     bool shown_ = false;
     float frame_rate_ = 0;
     bool rate_dirty_ = false;

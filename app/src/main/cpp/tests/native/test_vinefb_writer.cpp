@@ -68,6 +68,14 @@ int main() {
     CHECK(r.copy_frame(dst.data(), w * 4, h, &info) && dst[0] == 0x7f && dst.back() == 0x7f, "frame arrives");
     CHECK((info.frame_seq & 1) == 0 && info.frame_seq == 2, "sequence %u", info.frame_seq);
 
+    // GPU frame publishes resource, geometry, and transform; CPU present clears them
+    CHECK(wr.present_gpu(77, 1600, 720, 1, 4), "present_gpu with ROT_90");
+    CHECK(r.header(&info) && info.gpu_resource == 77 && info.gpu_width == 1600 &&
+              info.gpu_height == 720 && info.gpu_transform == 4,
+          "gpu header (%u %ux%u t=%u)", info.gpu_resource, info.gpu_width, info.gpu_height, info.gpu_transform);
+    CHECK(wr.present(frame.data(), w * 4), "present after gpu clears transform");
+    CHECK(r.header(&info) && info.gpu_resource == 0 && info.gpu_transform == 0, "cpu present cleared gpu fields");
+
     // A source with padding at the end of every row
     std::vector<uint8_t> padded((w * 4 + 16) * h, 0);
     for (uint32_t y = 0; y < h; ++y) memset(&padded[y * (w * 4 + 16)], (int)(y + 1), w * 4);

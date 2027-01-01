@@ -182,7 +182,8 @@ void GpuPresenter::set_window(ANativeWindow* window) {
     fences_.clear();
     shown_ = false;
     window_ = window;
-    geometry_w_ = geometry_h_ = 0;
+    geometry_bw_ = geometry_bh_ = geometry_dw_ = geometry_dh_ = 0;
+    geometry_transform_ = 0;
     attempted_.reset();
     // The buffers stay cached: they belong to the guest, not the window
 }
@@ -203,9 +204,12 @@ void GpuPresenter::hide() {
     shown_ = false;
 }
 
-bool GpuPresenter::present(uint32_t resource, uint32_t width, uint32_t height, uint32_t seq) {
+bool GpuPresenter::present(uint32_t resource, uint32_t buf_width, uint32_t buf_height,
+                           uint32_t dst_width, uint32_t dst_height, uint32_t transform,
+                           uint32_t seq) {
     const Api& a = api();
-    if (!a.ok || !window_ || !resource || !width || !height) return false;
+    if (!a.ok || !window_ || !resource || !buf_width || !buf_height || !dst_width || !dst_height)
+        return false;
     // Backpressure without waiting. A completion wakes the bridge and
     // draw_if_changed re-reads the latest publication instead of queuing stale frames.
     if (!fences_.valid() || fences_.full()) return false;
@@ -217,16 +221,23 @@ bool GpuPresenter::present(uint32_t resource, uint32_t width, uint32_t height, u
         control_.reset(child, a.release);
         rate_dirty_ = true;
     }
-    // Over the window's own buffer, which the caller keeps at the frame's
+    const uint32_t xform = transform & 7u;
+    // Over the window's own buffer, which the caller keeps at the display's
     // size: the child takes the parent's scaling to the view
     ASurfaceTransaction* tx = a.tx_create();
     a.set_buffer(tx, control_.get(), ahb, -1);
-    if (geometry_w_ != width || geometry_h_ != height) {
-        const ARect rect{0, 0, (int32_t)width, (int32_t)height};
-        a.set_geometry(tx, control_.get(), &rect, &rect, 0);
+    if (geometry_bw_ != buf_width || geometry_bh_ != buf_height ||
+        geometry_dw_ != dst_width || geometry_dh_ != dst_height ||
+        geometry_transform_ != xform) {
+        const ARect src{0, 0, (int32_t)buf_width, (int32_t)buf_height};
+        const ARect dst{0, 0, (int32_t)dst_width, (int32_t)dst_height};
+        a.set_geometry(tx, control_.get(), &src, &dst, (int32_t)xform);
         a.set_transparency(tx, control_.get(), kTransparencyOpaque);
-        geometry_w_ = width;
-        geometry_h_ = height;
+        geometry_bw_ = buf_width;
+        geometry_bh_ = buf_height;
+        geometry_dw_ = dst_width;
+        geometry_dh_ = dst_height;
+        geometry_transform_ = xform;
     }
     if (!shown_) {
         a.set_visibility(tx, control_.get(), kVisibilityShow);

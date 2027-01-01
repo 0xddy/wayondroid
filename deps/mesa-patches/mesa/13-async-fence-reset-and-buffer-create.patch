@@ -1,0 +1,265 @@
+diff --git a/src/gfxstream/guest/vulkan_enc/ResourceTracker.cpp b/src/gfxstream/guest/vulkan_enc/ResourceTracker.cpp
+index 2af42f0..9187651 100644
+--- a/src/gfxstream/guest/vulkan_enc/ResourceTracker.cpp
++++ b/src/gfxstream/guest/vulkan_enc/ResourceTracker.cpp
+@@ -4899,6 +4899,39 @@ void ResourceTracker::on_vkDestroyFence(void* context, VkDevice device, VkFence
+ VkResult ResourceTracker::on_vkResetFences(void* context, VkResult, VkDevice device,
+                                            uint32_t fenceCount, const VkFence* pFences) {
+     VkEncoder* enc = (VkEncoder*)context;
++#if defined(VK_USE_PLATFORM_ANDROID_KHR) || DETECT_OS_LINUX
++    if (fenceCount > 0 && pFences) {
++        bool allTracked = true;
++        {
++            std::lock_guard<std::recursive_mutex> lock(mLock);
++            for (uint32_t i = 0; i < fenceCount; ++i) {
++                auto it = info_VkFence.find(pFences[i]);
++                if (it == info_VkFence.end() || it->second.external || it->second.syncFd ||
++                    !it->second.statusPage || it->second.statusSlot < 0) {
++                    allTracked = false;
++                    break;
++                }
++                const uint32_t flags =
++                    it->second.statusPage->header.flags.load(std::memory_order_acquire);
++                if ((flags & (gfxstream::fence_status::kFlagDeviceLost |
++                              gfxstream::fence_status::kFlagNeedsStaging)) != 0) {
++                    allTracked = false;
++                    break;
++                }
++            }
++        }
++        if (allTracked && enc->vkResetFencesAsyncVINE(device, fenceCount, pFences, 0, true)) {
++            std::lock_guard<std::recursive_mutex> lock(mLock);
++            for (uint32_t i = 0; i < fenceCount; ++i) {
++                auto it = info_VkFence.find(pFences[i]);
++                if (it == info_VkFence.end()) continue;
++                it->second.inFlight = false;
++                it->second.signaledOnCreate = false;
++            }
++            return VK_SUCCESS;
++        }
++    }
++#endif
+     VkResult res = enc->vkResetFences(device, fenceCount, pFences, true /* do lock */);
+ 
+     if (res != VK_SUCCESS) return res;
+@@ -5850,6 +5883,73 @@ VkResult ResourceTracker::on_vkCreateBuffer(void* context, VkResult, VkDevice de
+     VkResult res;
+     VkMemoryRequirements memReqs;
+ 
++    constexpr VkBufferCreateFlags kDisallowedAsyncBufferFlags =
++        VK_BUFFER_CREATE_SPARSE_BINDING_BIT | VK_BUFFER_CREATE_SPARSE_RESIDENCY_BIT |
++        VK_BUFFER_CREATE_SPARSE_ALIASED_BIT | VK_BUFFER_CREATE_PROTECTED_BIT |
++        VK_BUFFER_CREATE_DEVICE_ADDRESS_CAPTURE_REPLAY_BIT;
++    constexpr VkDeviceSize kMaxAsyncBufferSize = 64ULL << 20;
++    const bool eligibleForAsyncBuffer =
++        supportsCreateResourcesWithRequirements() && pCreateInfo && !pCreateInfo->pNext &&
++        !pAllocator && pCreateInfo->sharingMode == VK_SHARING_MODE_EXCLUSIVE &&
++        pCreateInfo->size > 0 && pCreateInfo->size <= kMaxAsyncBufferSize &&
++        (pCreateInfo->flags & kDisallowedAsyncBufferFlags) == 0 && !extBufCiPtr && !pCapAddrCi &&
++        !pDevAddrCi;
++    const uint64_t bufferCacheKey =
++        (static_cast<uint64_t>(pCreateInfo->flags) << 32) | static_cast<uint64_t>(pCreateInfo->usage);
++
++#if defined(VK_USE_PLATFORM_ANDROID_KHR)
++    if (eligibleForAsyncBuffer) {
++        uint64_t boxedHandle = 0;
++        uint64_t asyncSeq = 0;
++        VkMemoryRequirements cachedReqs{};
++        {
++            std::lock_guard<std::recursive_mutex> lock(mLock);
++            auto devIt = info_VkDevice.find(device);
++            if (devIt != info_VkDevice.end() && devIt->second.fenceStatus &&
++                devIt->second.fenceStatus->page) {
++                const auto* page = devIt->second.fenceStatus->page;
++                const uint32_t prefix = page->header.handle_prefix;
++                const uint32_t hdrFlags = page->header.flags.load(std::memory_order_acquire);
++                if (prefix != 0 &&
++                    (hdrFlags & (gfxstream::fence_status::kFlagDeviceLost |
++                                 gfxstream::fence_status::kFlagNeedsStaging)) == 0 &&
++                    devIt->second.asyncBufferLocalSeq <
++                        gfxstream::fence_status::kMaxAsyncBufferLocalSeq) {
++                    auto cacheIt = devIt->second.bufferMemReqCache.find(bufferCacheKey);
++                    if (cacheIt != devIt->second.bufferMemReqCache.end() &&
++                        !cacheIt->second.invalid && cacheIt->second.alignment > 0 &&
++                        pCreateInfo->size >= cacheIt->second.minVerifiedSize) {
++                        const VkDeviceSize align = cacheIt->second.alignment;
++                        const VkDeviceSize alignedSize = (pCreateInfo->size + align - 1) & ~(align - 1);
++                        if (alignedSize >= pCreateInfo->size) {
++                            const uint32_t localSeq = ++devIt->second.asyncBufferLocalSeq;
++                            asyncSeq = ++devIt->second.asyncBufferSeq;
++                            boxedHandle = gfxstream::fence_status::makeAsyncBufferBoxedHandle(
++                                prefix, localSeq);
++                            cachedReqs.size = alignedSize;
++                            cachedReqs.alignment = align;
++                            cachedReqs.memoryTypeBits = cacheIt->second.memoryTypeBits;
++                        }
++                    }
++                }
++            }
++        }
++        if (boxedHandle != 0 &&
++            enc->vkCreateBufferAsyncVINE(device, localCreateInfo.flags, localCreateInfo.usage,
++                                         localCreateInfo.size, boxedHandle, asyncSeq, true)) {
++            VkBuffer guestBuf = new_from_host_u64_VkBuffer(boxedHandle);
++            *pBuffer = guestBuf;
++            std::lock_guard<std::recursive_mutex> lock(mLock);
++            auto& info = info_VkBuffer[guestBuf];
++            info.createInfo = localCreateInfo;
++            info.createInfo.pNext = nullptr;
++            info.baseRequirementsKnown = true;
++            info.baseRequirements = cachedReqs;
++            return VK_SUCCESS;
++        }
++    }
++#endif
++
+     if (supportsCreateResourcesWithRequirements()) {
+         res = enc->vkCreateBufferWithRequirementsGOOGLE(device, &localCreateInfo, pAllocator,
+                                                         pBuffer, &memReqs, true /* do lock */);
+@@ -5874,6 +5974,32 @@ VkResult ResourceTracker::on_vkCreateBuffer(void* context, VkResult, VkDevice de
+ 
+     std::lock_guard<std::recursive_mutex> lock(mLock);
+ 
++#if defined(VK_USE_PLATFORM_ANDROID_KHR)
++    if (eligibleForAsyncBuffer && memReqs.alignment > 0 &&
++        (memReqs.alignment & (memReqs.alignment - 1)) == 0 && memReqs.memoryTypeBits != 0) {
++        const VkDeviceSize expected =
++            (pCreateInfo->size + memReqs.alignment - 1) & ~(memReqs.alignment - 1);
++        auto devIt = info_VkDevice.find(device);
++        if (devIt != info_VkDevice.end()) {
++            auto& entry = devIt->second.bufferMemReqCache[bufferCacheKey];
++            if (memReqs.size != expected) {
++                entry.invalid = true;
++            } else if (!entry.invalid) {
++                if (entry.alignment == 0) {
++                    entry.alignment = memReqs.alignment;
++                    entry.memoryTypeBits = memReqs.memoryTypeBits;
++                    entry.minVerifiedSize = pCreateInfo->size;
++                } else if (entry.alignment != memReqs.alignment ||
++                           entry.memoryTypeBits != memReqs.memoryTypeBits) {
++                    entry.invalid = true;
++                } else if (pCreateInfo->size < entry.minVerifiedSize) {
++                    entry.minVerifiedSize = pCreateInfo->size;
++                }
++            }
++        }
++    }
++#endif
++
+     auto it = info_VkBuffer.find(*pBuffer);
+     if (it == info_VkBuffer.end()) return VK_ERROR_INITIALIZATION_FAILED;
+ 
+diff --git a/src/gfxstream/guest/vulkan_enc/ResourceTracker.h b/src/gfxstream/guest/vulkan_enc/ResourceTracker.h
+index 7113908..221ed68 100644
+--- a/src/gfxstream/guest/vulkan_enc/ResourceTracker.h
++++ b/src/gfxstream/guest/vulkan_enc/ResourceTracker.h
+@@ -715,6 +715,13 @@ class ResourceTracker {
+         const gfxstream::fence_status::Page* page = nullptr;
+     };
+ 
++    struct BufferMemReqCacheEntry {
++        VkDeviceSize alignment = 0;
++        uint32_t memoryTypeBits = 0;
++        VkDeviceSize minVerifiedSize = 0;
++        bool invalid = false;
++    };
++
+     struct VkDevice_Info {
+         VkPhysicalDevice physdev;
+         VkPhysicalDeviceProperties props;
+@@ -723,6 +730,9 @@ class ResourceTracker {
+         std::vector<std::pair<PFN_vkDeviceMemoryReportCallbackEXT, void*>>
+             deviceMemoryReportCallbacks;
+         std::shared_ptr<GuestFenceStatusTable> fenceStatus;
++        std::unordered_map<uint64_t, BufferMemReqCacheEntry> bufferMemReqCache;
++        uint32_t asyncBufferLocalSeq = 0;
++        uint64_t asyncBufferSeq = 0;
+     };
+ 
+     struct VkDeviceMemory_Info {
+diff --git a/src/gfxstream/guest/vulkan_enc/VkEncoder.cpp.inl b/src/gfxstream/guest/vulkan_enc/VkEncoder.cpp.inl
+index 687d7a0..4ee02a4 100644
+--- a/src/gfxstream/guest/vulkan_enc/VkEncoder.cpp.inl
++++ b/src/gfxstream/guest/vulkan_enc/VkEncoder.cpp.inl
+@@ -90,3 +90,69 @@ std::string VkEncoder::getPacketContents(const uint8_t* ptr, size_t len) {
+     }
+     return result;
+ }
++
++bool VkEncoder::vkResetFencesAsyncVINE(VkDevice device, uint32_t fenceCount, const VkFence* pFences,
++                                       uint64_t asyncSeq, bool doLock) {
++    if (!(sFeatureBits & VULKAN_STREAM_FEATURE_QUEUE_SUBMIT_WITH_COMMANDS_BIT)) {
++        return false;
++    }
++    if (doLock) lock();
++    auto stream = mImpl->stream();
++    const uint32_t payloadSize = 8u + 8u + 4u + 8u * fenceCount;
++    const uint32_t packetSize = 4u + 4u + 4u + payloadSize;
++    uint8_t* streamPtr = stream->reserve(packetSize);
++    const uint32_t opcode = gfxstream::fence_status::kOpResetFencesAsync;
++    const uint32_t seqno = ResourceTracker::nextSeqno();
++    const uint64_t rawDevice = get_host_u64_VkDevice(device);
++    memcpy(streamPtr, &opcode, 4); streamPtr += 4;
++    memcpy(streamPtr, &packetSize, 4); streamPtr += 4;
++    memcpy(streamPtr, &seqno, 4); streamPtr += 4;
++    memcpy(streamPtr, &rawDevice, 8); streamPtr += 8;
++    memcpy(streamPtr, &asyncSeq, 8); streamPtr += 8;
++    memcpy(streamPtr, &fenceCount, 4); streamPtr += 4;
++    for (uint32_t i = 0; i < fenceCount; ++i) {
++        const uint64_t rawFence = get_host_u64_VkFence(pFences[i]);
++        memcpy(streamPtr, &rawFence, 8); streamPtr += 8;
++    }
++    stream->flush();
++    ++encodeCount;
++    if (0 == encodeCount % POOL_CLEAR_INTERVAL) {
++        mImpl->pool()->freeAll();
++        stream->clearPool();
++    }
++    if (doLock) unlock();
++    return true;
++}
++
++bool VkEncoder::vkCreateBufferAsyncVINE(VkDevice device, uint32_t flags, uint32_t usage,
++                                        uint64_t size, uint64_t boxedBufferHandle,
++                                        uint64_t asyncSeq, bool doLock) {
++    if (!(sFeatureBits & VULKAN_STREAM_FEATURE_QUEUE_SUBMIT_WITH_COMMANDS_BIT)) {
++        return false;
++    }
++    if (doLock) lock();
++    auto stream = mImpl->stream();
++    const uint32_t payloadSize = 8u + 8u + 8u + 4u + 4u + 8u;
++    const uint32_t packetSize = 4u + 4u + 4u + payloadSize;
++    uint8_t* streamPtr = stream->reserve(packetSize);
++    const uint32_t opcode = gfxstream::fence_status::kOpCreateBufferAsync;
++    const uint32_t seqno = ResourceTracker::nextSeqno();
++    const uint64_t rawDevice = get_host_u64_VkDevice(device);
++    memcpy(streamPtr, &opcode, 4); streamPtr += 4;
++    memcpy(streamPtr, &packetSize, 4); streamPtr += 4;
++    memcpy(streamPtr, &seqno, 4); streamPtr += 4;
++    memcpy(streamPtr, &rawDevice, 8); streamPtr += 8;
++    memcpy(streamPtr, &asyncSeq, 8); streamPtr += 8;
++    memcpy(streamPtr, &boxedBufferHandle, 8); streamPtr += 8;
++    memcpy(streamPtr, &flags, 4); streamPtr += 4;
++    memcpy(streamPtr, &usage, 4); streamPtr += 4;
++    memcpy(streamPtr, &size, 8); streamPtr += 8;
++    stream->flush();
++    ++encodeCount;
++    if (0 == encodeCount % POOL_CLEAR_INTERVAL) {
++        mImpl->pool()->freeAll();
++        stream->clearPool();
++    }
++    if (doLock) unlock();
++    return true;
++}
+diff --git a/src/gfxstream/guest/vulkan_enc/VkEncoder.h.inl b/src/gfxstream/guest/vulkan_enc/VkEncoder.h.inl
+index 368533a..5f6b67a 100644
+--- a/src/gfxstream/guest/vulkan_enc/VkEncoder.h.inl
++++ b/src/gfxstream/guest/vulkan_enc/VkEncoder.h.inl
+@@ -12,3 +12,7 @@
+     #define POOL_CLEAR_INTERVAL 10
+     uint32_t encodeCount = 0;
+     uint32_t featureBits = 0;
++    bool vkResetFencesAsyncVINE(VkDevice device, uint32_t fenceCount, const VkFence* pFences,
++                                 uint64_t asyncSeq, bool doLock);
++    bool vkCreateBufferAsyncVINE(VkDevice device, uint32_t flags, uint32_t usage, uint64_t size,
++                                 uint64_t boxedBufferHandle, uint64_t asyncSeq, bool doLock);

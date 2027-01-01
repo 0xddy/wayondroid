@@ -220,10 +220,11 @@ public:
     }
 
     // A GPU buffer committed on a surface stays with the host (gpu_shown_after)
-    void hold(uint32_t surface, uint32_t buffer, uint32_t seq);
+    void hold(uint32_t surface, uint32_t buffer, uint32_t resource, uint32_t seq);
     // The surface's buffers no longer include the newest one shown
     void supersede(uint32_t surface);
     void drop_held(uint32_t buffer);
+    bool is_resource_held(uint32_t resource) const;
     // Releases the buffers the host is done with; true while some wait
     int release_held(uint32_t now);
     void feedback(uint32_t id, uint32_t seq);
@@ -254,7 +255,7 @@ private:
     std::vector<uint8_t> out_;
     std::vector<int> out_fds_;
     struct Held {
-        uint32_t surface, buffer, seq;
+        uint32_t surface, buffer, resource, seq;
         bool newest;       // the surface's current buffer, never released early
         uint32_t since_ms; // when it stopped being the newest
     };
@@ -267,10 +268,10 @@ private:
     bool broken_ = false;
 };
 
-void Client::hold(uint32_t surface, uint32_t buffer, uint32_t seq) {
+void Client::hold(uint32_t surface, uint32_t buffer, uint32_t resource, uint32_t seq) {
     supersede(surface);
     drop_held(buffer); // committed again
-    held_.push_back({surface, buffer, seq, true, 0});
+    held_.push_back({surface, buffer, resource, seq, true, 0});
 }
 
 void Client::supersede(uint32_t surface) {
@@ -290,6 +291,14 @@ void Client::drop_held(uint32_t buffer) {
             return;
         }
     }
+}
+
+bool Client::is_resource_held(uint32_t resource) const {
+    if (!resource) return false;
+    for (const Held& h : held_) {
+        if (h.resource == resource) return true;
+    }
+    return false;
 }
 
 void Client::feedback(uint32_t object, uint32_t seq) {
@@ -455,7 +464,15 @@ struct Shm : Object {
 // handle. The guest's GPU gralloc (gralloc_gpu.c) makes goldfish
 // cb_handle_t ones, whose host handle is the GPU resource id.
 constexpr uint32_t kCbMagic = 0xABFABF05u;
-constexpr size_t kCbInts = 17, kCbMagicInt = 7, kCbHostHandleInt = 8;
+constexpr size_t kCbInts = 17, kCbWidthInt = 3, kCbHeightInt = 4, kCbMagicInt = 7, kCbHostHandleInt = 8,
+                 kCbFormatInt = 9;
+
+// Inverse of hwcomposer.waydroid's hwc_transform_to_buffer_transform(0..7):
+// maps wl_output_transform (0..7) back to Android HAL_TRANSFORM_* (0..7).
+constexpr uint32_t wl_transform_to_hal(int32_t wl_transform) {
+    constexpr uint32_t kTable[8] = {0u, 4u, 3u, 7u, 2u, 6u, 1u, 5u};
+    return (wl_transform >= 0 && wl_transform < 8) ? kTable[wl_transform] : 0u;
+}
 
 struct WleglHandle : Object {
     int32_t num_fds = 0;
@@ -507,10 +524,14 @@ struct Wlegl : Object {
                 return;
             }
             if (Buffer* b = client->add<Buffer>(nid, 1)) {
-                b->width = w;
-                b->height = h;
+                const uint32_t cb_w = (uint32_t)handle->ints[kCbWidthInt];
+                const uint32_t cb_h = (uint32_t)handle->ints[kCbHeightInt];
+                const uint32_t cb_fmt = (uint32_t)handle->ints[kCbFormatInt];
+                const bool cb_dims_valid = cb_w > 0 && cb_w <= 16384 && cb_h > 0 && cb_h <= 16384;
+                b->width = cb_dims_valid ? (int32_t)cb_w : w;
+                b->height = cb_dims_valid ? (int32_t)cb_h : h;
                 b->stride = stride;
-                b->format = (uint32_t)format;
+                b->format = (cb_dims_valid && cb_fmt) ? cb_fmt : (uint32_t)format;
                 b->gpu_resource = (uint32_t)handle->ints[kCbHostHandleInt];
                 b->fds = std::move(handle->fds);
                 handle->fds.clear();
@@ -525,6 +546,7 @@ struct Toplevel;
 struct Surface : Object {
     uint32_t pending_buffer = 0;
     bool pending_attach = false;
+    int32_t pending_wl_transform = 0;
     std::vector<uint32_t> pending_frames, pending_feedback;
     uint32_t current_seq = 0;
     XdgSurface* xdg = nullptr;
@@ -622,7 +644,12 @@ void Surface::request(Msg& m) {
         break;
     }
     case 6: commit(); break;
-    default: break; // damage, regions, transform, scale, damage_buffer
+    case 7: { // set_buffer_transform
+        const int32_t t = m.i32();
+        if (m.ok) pending_wl_transform = t;
+        break;
+    }
+    default: break; // damage, regions, scale, damage_buffer
     }
 }
 
@@ -638,7 +665,8 @@ void Surface::commit() {
         if (b && xdg && xdg->toplevel) {
             if (b->gpu_resource) {
                 FrameSink* sink = client->server()->sink();
-                sink->gpu_frame(b->gpu_resource, (uint32_t)b->width, (uint32_t)b->height, b->format);
+                sink->gpu_frame(b->gpu_resource, (uint32_t)b->width, (uint32_t)b->height, b->format,
+                                wl_transform_to_hal(pending_wl_transform));
                 seq = sink->gpu_seq();
                 client->count_frame();
             } else if (const uint8_t* px = b->pixels()) {
@@ -649,7 +677,7 @@ void Surface::commit() {
         // Pixels are copied, the client may reuse the buffer right away. A
         // GPU buffer is shown as it is: it goes back once the host shows a
         // later frame, or the client would draw into what is on screen.
-        if (b && b->gpu_resource) client->hold(id, b->id, seq);
+        if (b && b->gpu_resource) client->hold(id, b->id, b->gpu_resource, seq);
         else client->supersede(id);
         if (b && !b->gpu_resource) client->event(b->id, 0);
         current_seq = seq;
@@ -956,6 +984,11 @@ Server::Server(FrameSink* sink, Log log) : sink_(sink), log_(std::move(log)) {
 
 Server::~Server() {
     clients_.clear();
+    for (auto& s : syncs_) close(s.fd);
+    if (sync_fd_ >= 0) {
+        close(sync_fd_);
+        unlink(sync_path_.c_str());
+    }
     for (auto& in : inputs_) close(in.fd);
     if (input_fd_ >= 0) {
         close(input_fd_);
@@ -990,6 +1023,24 @@ bool Server::listen(const std::string& path, std::string* error) {
     }
     listen_fd_ = fd;
     path_ = path;
+
+    // Companion event-driven GPU release barrier socket for guest HWC DEVICE passthrough.
+    const std::string spath = path + ".sync";
+    if (spath.size() < sizeof sa.sun_path) {
+        sockaddr_un ssa{};
+        ssa.sun_family = AF_UNIX;
+        memcpy(ssa.sun_path, spath.c_str(), spath.size() + 1);
+        const int sfd = socket(AF_UNIX, SOCK_STREAM | SOCK_CLOEXEC | SOCK_NONBLOCK, 0);
+        if (sfd >= 0) {
+            unlink(spath.c_str());
+            if (bind(sfd, reinterpret_cast<sockaddr*>(&ssa), sizeof ssa) == 0 && ::listen(sfd, 4) == 0) {
+                sync_fd_ = sfd;
+                sync_path_ = spath;
+            } else {
+                close(sfd);
+            }
+        }
+    }
     return true;
 }
 
@@ -1037,8 +1088,73 @@ bool Server::watching() const {
     return std::any_of(inputs_.begin(), inputs_.end(), [](const auto& c) { return c.watch; });
 }
 
+bool Server::is_gpu_resource_held(uint32_t resource) const {
+    if (!resource) return false;
+    for (const auto& client : clients_) {
+        if (client->is_resource_held(resource)) return true;
+    }
+    return false;
+}
+
+static bool reply_sync_resource(int fd, uint32_t resource) {
+    ssize_t n;
+    do { n = send(fd, &resource, sizeof resource, MSG_DONTWAIT | MSG_NOSIGNAL); } while (n < 0 && errno == EINTR);
+    return n == (ssize_t)sizeof resource;
+}
+
+void Server::service_sync_waiters() {
+    const bool detached = !watching();
+    for (auto it = syncs_.begin(); it != syncs_.end();) {
+        if (it->waiting_resource != 0 && (detached || !is_gpu_resource_held(it->waiting_resource))) {
+            const uint32_t res = it->waiting_resource;
+            it->waiting_resource = 0;
+            if (!reply_sync_resource(it->fd, res)) {
+                port_.cancel(it->key);
+                close(it->fd);
+                it = syncs_.erase(it);
+                continue;
+            }
+        }
+        ++it;
+    }
+}
+
+void Server::accept_sync() {
+    const int fd = accept4(sync_fd_, nullptr, nullptr, SOCK_CLOEXEC | SOCK_NONBLOCK);
+    if (fd < 0) return;
+    auto it = syncs_.insert(syncs_.end(), SyncConn{fd});
+    it->key = port_.watch(fd, EPOLLIN, [this, it](uint32_t events) {
+        if (!(events & EPOLLIN) || !read_sync(*it)) {
+            port_.cancel(it->key);
+            close(it->fd);
+            syncs_.erase(it);
+        }
+    });
+    if (!it->key) { close(fd); syncs_.erase(it); }
+}
+
+bool Server::read_sync(SyncConn& c) {
+    for (;;) {
+        const ssize_t n = read(c.fd, c.buf + c.have, sizeof c.buf - c.have);
+        if (n < 0) return errno == EAGAIN || errno == EINTR;
+        if (n == 0) return false;
+        c.have += (size_t)n;
+        if (c.have < sizeof c.buf) continue;
+        uint32_t resource = 0;
+        memcpy(&resource, c.buf, sizeof resource);
+        c.have = 0;
+        if (!resource || !watching() || !is_gpu_resource_held(resource)) {
+            c.waiting_resource = 0;
+            if (!reply_sync_resource(c.fd, resource)) return false;
+        } else {
+            c.waiting_resource = resource;
+        }
+    }
+}
+
 void Server::service_watchers() {
     for (size_t i = clients_.size(); i-- > 0;) service(clients_[i].get(), 0);
+    service_sync_waiters();
 }
 
 void Server::accept_input() {
@@ -1141,11 +1257,13 @@ void Server::service(Client* c, uint32_t events) {
         clients_.erase(std::find_if(clients_.begin(), clients_.end(), [c](auto& p) { return p.get() == c; }));
         log("wayland client gone");
     }
+    service_sync_waiters();
 }
 
 bool Server::run() {
     if (!port_.watch(wake_[0], EPOLLIN, [this](uint32_t) { port_.stop(); })) return false;
     if (!port_.watch(listen_fd_, EPOLLIN, [this](uint32_t) { accept_client(); })) return false;
+    if (sync_fd_ >= 0 && !port_.watch(sync_fd_, EPOLLIN, [this](uint32_t) { accept_sync(); })) return false;
     if (input_fd_ >= 0 && !port_.watch(input_fd_, EPOLLIN, [this](uint32_t) { accept_input(); })) return false;
     return port_.run();
 }

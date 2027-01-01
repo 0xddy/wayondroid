@@ -1,0 +1,396 @@
+diff --git a/common/base/include/gfxstream/containers/HybridEntityManager.h b/common/base/include/gfxstream/containers/HybridEntityManager.h
+index 1493e72..44f2113 100644
+--- a/common/base/include/gfxstream/containers/HybridEntityManager.h
++++ b/common/base/include/gfxstream/containers/HybridEntityManager.h
+@@ -88,6 +88,15 @@ public:
+         }
+     }
+ 
++    // Inserts a caller-assigned high-range handle directly into mMap without
++    // bumping mIndexForMap so host-allocated handles remain compact.
++    bool addFixedNoBump(IndexType index, const Data& data) {
++        const uint64_t index_u64 = (uint64_t)EM::getHandleIndex(index);
++        if (index_u64 < maxIndex) return false;
++        AutoLock lock(mMapLock);
++        return mMap.emplace(index_u64, data).second;
++    }
++
+     void clear() {
+         {
+             SeqLock::ScopedWrite sw(&mEntityManagerLock);
+diff --git a/host/vulkan/fence_status_table.h b/host/vulkan/fence_status_table.h
+index f0bba78..f0052e1 100644
+--- a/host/vulkan/fence_status_table.h
++++ b/host/vulkan/fence_status_table.h
+@@ -104,6 +104,26 @@ class FenceStatusSlotManager {
+         mPage->header.flags.fetch_or(flag, std::memory_order_release);
+     }
+ 
++    void setHandlePrefix(uint32_t prefix) { mPage->header.handle_prefix = prefix; }
++
++    void advanceAsyncResetSeq(uint64_t seq) {
++        auto& cell = mPage->header.completed_async_reset_seq;
++        uint64_t cur = cell.load(std::memory_order_relaxed);
++        while (cur < seq &&
++               !cell.compare_exchange_weak(cur, seq, std::memory_order_release,
++                                           std::memory_order_relaxed)) {
++        }
++    }
++
++    void advanceAsyncBufferSeq(uint64_t seq) {
++        auto& cell = mPage->header.completed_async_buffer_seq;
++        uint64_t cur = cell.load(std::memory_order_relaxed);
++        while (cur < seq &&
++               !cell.compare_exchange_weak(cur, seq, std::memory_order_release,
++                                           std::memory_order_relaxed)) {
++        }
++    }
++
+     void addPendingFd(int32_t slot) {
+         if (!validSlot(slot)) return;
+         std::lock_guard<std::mutex> lock(mMutex);
+@@ -160,6 +180,9 @@ class FenceStatusTable {
+     void completeCurrentGen(int32_t slot) { mSlots->completeCurrentGen(slot); }
+     void markSlotFallback(int32_t slot) { mSlots->markSlotFallback(slot); }
+     void setFlag(uint32_t flag) { mSlots->setFlag(flag); }
++    void setHandlePrefix(uint32_t prefix) { mSlots->setHandlePrefix(prefix); }
++    void advanceAsyncResetSeq(uint64_t seq) { mSlots->advanceAsyncResetSeq(seq); }
++    void advanceAsyncBufferSeq(uint64_t seq) { mSlots->advanceAsyncBufferSeq(seq); }
+ 
+     bool watchSyncFd(int32_t slot, uint64_t gen, int syncFd) {
+         if (syncFd < 0) {
+@@ -336,6 +359,9 @@ class FenceStatusTable {
+     void completeCurrentGen(int32_t) {}
+     void markSlotFallback(int32_t) {}
+     void setFlag(uint32_t) {}
++    void setHandlePrefix(uint32_t) {}
++    void advanceAsyncResetSeq(uint64_t) {}
++    void advanceAsyncBufferSeq(uint64_t) {}
+     bool watchSyncFd(int32_t, uint64_t, int) { return false; }
+     void stop() {}
+ };
+diff --git a/host/vulkan/vk_decoder.cpp b/host/vulkan/vk_decoder.cpp
+index a2c8b2a..76f20d8 100644
+--- a/host/vulkan/vk_decoder.cpp
++++ b/host/vulkan/vk_decoder.cpp
+@@ -38,6 +38,7 @@
+ #include "common/goldfish_vk_marshaling.h"
+ #include "common/goldfish_vk_reserved_marshaling.h"
+ #include "common/goldfish_vk_transform.h"
++#include "fence_status.h"
+ #include "frame_buffer.h"
+ #include "gfxstream/BumpPool.h"
+ #include "gfxstream/common/logging.h"
+@@ -22807,6 +22808,83 @@ size_t VkDecoder::Impl::decode(void* buf, size_t len, IOStream* ioStream,
+                 break;
+             }
+ #endif
++            case gfxstream::fence_status::kOpResetFencesAsync: {
++                GFXSTREAM_TRACE_EVENT(GFXSTREAM_TRACE_DECODER_CATEGORY,
++                                      "VkDecoder vkResetFencesAsyncVINE");
++                uint64_t rawDevice = 0;
++                uint64_t asyncSeq = 0;
++                uint32_t fenceCount = 0;
++                memcpy(&rawDevice, *readStreamPtrPtr, sizeof(uint64_t));
++                *readStreamPtrPtr += sizeof(uint64_t);
++                memcpy(&asyncSeq, *readStreamPtrPtr, sizeof(uint64_t));
++                *readStreamPtrPtr += sizeof(uint64_t);
++                memcpy(&fenceCount, *readStreamPtrPtr, sizeof(uint32_t));
++                *readStreamPtrPtr += sizeof(uint32_t);
++                VkDevice device = (VkDevice)rawDevice;
++                auto vk = dispatch_VkDevice(device);
++                VkFence* pFences = nullptr;
++                if (fenceCount) {
++                    vkReadStream->alloc((void**)&pFences, fenceCount * sizeof(VkFence));
++                    const uint8_t* fencePtr = *readStreamPtrPtr;
++                    *readStreamPtrPtr += 8 * fenceCount;
++                    for (uint32_t k = 0; k < fenceCount; ++k) {
++                        uint64_t tmpval = 0;
++                        memcpy(&tmpval, fencePtr + k * 8, sizeof(uint64_t));
++                        pFences[k] = tmpval ? unbox_VkFence((VkFence)tmpval) : VK_NULL_HANDLE;
++                    }
++                }
++                if (CC_LIKELY(vk)) {
++                    m_state->on_vkResetFencesAsyncVINE(&m_pool, snapshotApiCallHandle, device,
++                                                      fenceCount, pFences, asyncSeq);
++                }
++                vkStream->unsetHandleMapping();
++                vkReadStream->clearPool();
++                if (m_queueSubmitWithCommandsEnabled)
++                    seqnoPtr->fetch_add(1, std::memory_order_seq_cst);
++                break;
++            }
++            case gfxstream::fence_status::kOpCreateBufferAsync: {
++                GFXSTREAM_TRACE_EVENT(GFXSTREAM_TRACE_DECODER_CATEGORY,
++                                      "VkDecoder vkCreateBufferAsyncVINE");
++                uint64_t rawDevice = 0;
++                uint64_t asyncSeq = 0;
++                uint64_t preBoxedBuffer = 0;
++                uint32_t flags = 0;
++                uint32_t usage = 0;
++                uint64_t size = 0;
++                memcpy(&rawDevice, *readStreamPtrPtr, sizeof(uint64_t));
++                *readStreamPtrPtr += sizeof(uint64_t);
++                memcpy(&asyncSeq, *readStreamPtrPtr, sizeof(uint64_t));
++                *readStreamPtrPtr += sizeof(uint64_t);
++                memcpy(&preBoxedBuffer, *readStreamPtrPtr, sizeof(uint64_t));
++                *readStreamPtrPtr += sizeof(uint64_t);
++                memcpy(&flags, *readStreamPtrPtr, sizeof(uint32_t));
++                *readStreamPtrPtr += sizeof(uint32_t);
++                memcpy(&usage, *readStreamPtrPtr, sizeof(uint32_t));
++                *readStreamPtrPtr += sizeof(uint32_t);
++                memcpy(&size, *readStreamPtrPtr, sizeof(uint64_t));
++                *readStreamPtrPtr += sizeof(uint64_t);
++                VkDevice device = (VkDevice)rawDevice;
++                auto vk = dispatch_VkDevice(device);
++                VkBufferCreateInfo ci{};
++                ci.sType = VK_STRUCTURE_TYPE_BUFFER_CREATE_INFO;
++                ci.pNext = nullptr;
++                ci.flags = flags;
++                ci.size = size;
++                ci.usage = usage;
++                ci.sharingMode = VK_SHARING_MODE_EXCLUSIVE;
++                ci.queueFamilyIndexCount = 0;
++                ci.pQueueFamilyIndices = nullptr;
++                if (CC_LIKELY(vk)) {
++                    m_state->on_vkCreateBufferAsyncVINE(&m_pool, snapshotApiCallHandle, device,
++                                                        &ci, (VkBuffer)preBoxedBuffer, asyncSeq);
++                }
++                vkStream->unsetHandleMapping();
++                vkReadStream->clearPool();
++                if (m_queueSubmitWithCommandsEnabled)
++                    seqnoPtr->fetch_add(1, std::memory_order_seq_cst);
++                break;
++            }
+             default: {
+                 if (m_snapshotsEnabled) {
+                     m_state->snapshot()->destroyApiCallInfoIfUnused(snapshotApiCallHandle);
+diff --git a/host/vulkan/vk_decoder_global_state.cpp b/host/vulkan/vk_decoder_global_state.cpp
+index c83383c..eb459d6 100644
+--- a/host/vulkan/vk_decoder_global_state.cpp
++++ b/host/vulkan/vk_decoder_global_state.cpp
+@@ -2866,6 +2866,92 @@ class VkDecoderGlobalState::Impl {
+         return result;
+     }
+ 
++    void on_vkCreateBufferAsyncVINE(gfxstream::base::BumpPool*, VkSnapshotApiCallHandle,
++                                    VkDevice boxed_device, const VkBufferCreateInfo* pCreateInfo,
++                                    VkBuffer preBoxedBuffer, uint64_t asyncSeq) {
++        auto device = unbox_VkDevice(boxed_device);
++        auto vk = dispatch_VkDevice(boxed_device);
++        if (!vk || !pCreateInfo || preBoxedBuffer == VK_NULL_HANDLE) return;
++
++        VkBufferCreateInfo localCreateInfo;
++        if (snapshotsEnabled()) {
++            localCreateInfo = *pCreateInfo;
++            if (localCreateInfo.usage & VK_BUFFER_USAGE_TRANSFER_DST_BIT) {
++                localCreateInfo.usage |= VK_BUFFER_USAGE_TRANSFER_SRC_BIT;
++            }
++            pCreateInfo = &localCreateInfo;
++        }
++        VkExternalMemoryBufferCreateInfo externalCI = {
++            VK_STRUCTURE_TYPE_EXTERNAL_MEMORY_BUFFER_CREATE_INFO};
++        if (m_vkEmulation->getFeatures().VulkanAllocateHostMemory.enabled()) {
++            localCreateInfo = *pCreateInfo;
++            externalCI.handleTypes = VK_EXTERNAL_MEMORY_HANDLE_TYPE_HOST_ALLOCATION_BIT_EXT;
++            externalCI.pNext = localCreateInfo.pNext;
++            localCreateInfo.pNext = &externalCI;
++            pCreateInfo = &localCreateInfo;
++        }
++
++        VkBuffer unboxed = VK_NULL_HANDLE;
++        const VkResult result = vk->vkCreateBuffer(device, pCreateInfo, nullptr, &unboxed);
++        std::shared_ptr<FenceStatusTable> statusTable;
++        if (result == VK_SUCCESS) {
++            bool boxedOk = false;
++            {
++                std::lock_guard<std::mutex> lock(mMutex);
++                auto* deviceInfo = gfxstream::base::find(mDeviceInfo, device);
++                if (deviceInfo) statusTable = deviceInfo->fenceStatus;
++                boxedOk = add_fixed_boxed_non_dispatchable_VkBuffer(preBoxedBuffer, unboxed);
++                if (boxedOk) {
++                    VALIDATE_NEW_HANDLE_INFO_ENTRY(mBufferInfo, unboxed);
++                    auto& bufInfo = mBufferInfo[unboxed];
++                    bufInfo.device = device;
++                    bufInfo.usage = pCreateInfo->usage;
++                    bufInfo.size = pCreateInfo->size;
++                }
++            }
++            if (!boxedOk) {
++                vk->vkDestroyBuffer(device, unboxed, nullptr);
++                GFXSTREAM_ERROR("on_vkCreateBufferAsyncVINE: failed to bind pre-boxed handle %p",
++                                preBoxedBuffer);
++                if (statusTable) statusTable->setFlag(gfxstream::fence_status::kFlagDeviceLost);
++            } else if (statusTable && asyncSeq) {
++                statusTable->advanceAsyncBufferSeq(asyncSeq);
++            }
++        } else {
++            {
++                std::lock_guard<std::mutex> lock(mMutex);
++                auto* deviceInfo = gfxstream::base::find(mDeviceInfo, device);
++                if (deviceInfo) statusTable = deviceInfo->fenceStatus;
++            }
++            if (statusTable) statusTable->setFlag(gfxstream::fence_status::kFlagDeviceLost);
++            if (result == VK_ERROR_DEVICE_LOST) {
++                on_DeviceLost();
++            } else {
++                GFXSTREAM_ERROR("on_vkCreateBufferAsyncVINE failed: %d (size=%llu usage=0x%x)",
++                                result, (unsigned long long)pCreateInfo->size, pCreateInfo->usage);
++            }
++        }
++    }
++
++    void on_vkResetFencesAsyncVINE(gfxstream::base::BumpPool* pool,
++                                   VkSnapshotApiCallHandle apiCallHandle, VkDevice boxed_device,
++                                   uint32_t fenceCount, const VkFence* pFences, uint64_t asyncSeq) {
++        const VkResult res =
++            on_vkResetFences(pool, apiCallHandle, boxed_device, fenceCount, pFences);
++        std::shared_ptr<FenceStatusTable> statusTable;
++        {
++            std::lock_guard<std::mutex> lock(mMutex);
++            auto* deviceInfo = gfxstream::base::find(mDeviceInfo, unbox_VkDevice(boxed_device));
++            if (deviceInfo) statusTable = deviceInfo->fenceStatus;
++        }
++        if (res != VK_SUCCESS) {
++            if (statusTable) statusTable->setFlag(gfxstream::fence_status::kFlagDeviceLost);
++            if (res == VK_ERROR_DEVICE_LOST) on_DeviceLost();
++        } else if (statusTable && asyncSeq) {
++            statusTable->advanceAsyncResetSeq(asyncSeq);
++        }
++    }
++
+     void unbindFromBufferLocked(MemoryInfo* memoryInfo, VkBuffer buffer) {
+         memoryInfo->bufferMemoryRanges.erase(buffer);
+     }
+@@ -4061,6 +4147,11 @@ class VkDecoderGlobalState::Impl {
+         auto table = FenceStatusTable::create(
+             "vk-fence-status-" + std::to_string(sUniqueShmemId++), &dupFd);
+         if (!table || dupFd < 0) return VK_ERROR_OUT_OF_HOST_MEMORY;
++        static std::atomic<uint32_t> sNextHandlePrefix{1};
++        const uint32_t prefix = sNextHandlePrefix.fetch_add(1, std::memory_order_relaxed);
++        if (prefix >= 1 && prefix <= gfxstream::fence_status::kMaxAsyncBufferPrefix) {
++            table->setHandlePrefix(prefix);
++        }
+         if (!ExternalObjectManager::get()->addBlobDescriptorInfo(
+                 *deviceInfo->virtioGpuContextId, blobId, dupFd, STREAM_HANDLE_TYPE_MEM_SHM,
+                 MAP_CACHE_CACHED, std::nullopt)) {
+@@ -4068,8 +4159,10 @@ class VkDecoderGlobalState::Impl {
+             return VK_ERROR_INVALID_EXTERNAL_HANDLE;
+         }
+         deviceInfo->fenceStatus = std::move(table);
+-        GFXSTREAM_INFO("Enabled shared-memory GPU fence status table for VkDevice:%p (capacity=%u)",
+-                       device, gfxstream::fence_status::kCapacity);
++        GFXSTREAM_INFO(
++            "Enabled shared-memory GPU fence status table for VkDevice:%p (capacity=%u prefix=%u)",
++            device, gfxstream::fence_status::kCapacity,
++            prefix <= gfxstream::fence_status::kMaxAsyncBufferPrefix ? prefix : 0u);
+         return VK_SUCCESS;
+     }
+ 
+@@ -11533,6 +11626,22 @@ VkResult VkDecoderGlobalState::on_vkResetFences(gfxstream::base::BumpPool* pool,
+     return mImpl->on_vkResetFences(pool, apiCallHandle, device, fenceCount, pFences);
+ }
+ 
++void VkDecoderGlobalState::on_vkResetFencesAsyncVINE(gfxstream::base::BumpPool* pool,
++                                                     VkSnapshotApiCallHandle apiCallHandle,
++                                                     VkDevice device, uint32_t fenceCount,
++                                                     const VkFence* pFences, uint64_t asyncSeq) {
++    mImpl->on_vkResetFencesAsyncVINE(pool, apiCallHandle, device, fenceCount, pFences, asyncSeq);
++}
++
++void VkDecoderGlobalState::on_vkCreateBufferAsyncVINE(gfxstream::base::BumpPool* pool,
++                                                      VkSnapshotApiCallHandle apiCallHandle,
++                                                      VkDevice device,
++                                                      const VkBufferCreateInfo* pCreateInfo,
++                                                      VkBuffer preBoxedBuffer, uint64_t asyncSeq) {
++    mImpl->on_vkCreateBufferAsyncVINE(pool, apiCallHandle, device, pCreateInfo, preBoxedBuffer,
++                                      asyncSeq);
++}
++
+ void VkDecoderGlobalState::on_vkDestroyFence(gfxstream::base::BumpPool* pool,
+                                              VkSnapshotApiCallHandle apiCallHandle, VkDevice device,
+                                              VkFence fence,
+diff --git a/host/vulkan/vk_decoder_global_state.h b/host/vulkan/vk_decoder_global_state.h
+index bb9529d..c6f4152 100644
+--- a/host/vulkan/vk_decoder_global_state.h
++++ b/host/vulkan/vk_decoder_global_state.h
+@@ -245,6 +245,15 @@ class VkDecoderGlobalState {
+                                VkDevice device, const VkBufferCreateInfo* pCreateInfo,
+                                const VkAllocationCallbacks* pAllocator, VkBuffer* pBuffer);
+ 
++    void on_vkCreateBufferAsyncVINE(gfxstream::base::BumpPool* pool,
++                                    VkSnapshotApiCallHandle apiCallHandle, VkDevice device,
++                                    const VkBufferCreateInfo* pCreateInfo, VkBuffer preBoxedBuffer,
++                                    uint64_t asyncSeq);
++
++    void on_vkResetFencesAsyncVINE(gfxstream::base::BumpPool* pool,
++                                   VkSnapshotApiCallHandle apiCallHandle, VkDevice device,
++                                   uint32_t fenceCount, const VkFence* pFences, uint64_t asyncSeq);
++
+     void on_vkDestroyBuffer(gfxstream::base::BumpPool* pool, VkSnapshotApiCallHandle apiCallHandle,
+                             VkDevice device, VkBuffer buffer,
+                             const VkAllocationCallbacks* pAllocator);
+diff --git a/host/vulkan/vulkan_boxed_handles.cpp b/host/vulkan/vulkan_boxed_handles.cpp
+index 0a5c003..5a9c350 100644
+--- a/host/vulkan/vulkan_boxed_handles.cpp
++++ b/host/vulkan/vulkan_boxed_handles.cpp
+@@ -14,6 +14,7 @@
+ 
+ #include "vulkan_boxed_handles.h"
+ 
++#include "fence_status.h"
+ #include "vk_decoder_global_state.h"
+ #include "vk_decoder_internal_structs.h"
+ 
+@@ -87,6 +88,14 @@ BoxedHandle BoxedHandleManager::add(const BoxedHandleInfo& item, BoxedHandleType
+     return handle;
+ }
+ 
++bool BoxedHandleManager::addFixedNoBump(BoxedHandle handle, const BoxedHandleInfo& item,
++                                        BoxedHandleTypeTag) {
++    if (!handle || !mStore.addFixedNoBump(handle, item)) return false;
++    std::lock_guard<std::mutex> lock(mMutex);
++    mReverseMap[(UnboxedHandle)(item.underlying)] = handle;
++    return true;
++}
++
+ void BoxedHandleManager::update(BoxedHandle handle, const BoxedHandleInfo& item,
+                                 BoxedHandleTypeTag tag) {
+     auto storedItem = mStore.get(handle);
+@@ -752,6 +761,15 @@ VkBuffer new_boxed_non_dispatchable_VkBuffer(VkBuffer unboxed) {
+     return new_boxed_VkType<VkBuffer>(unboxed);
+ }
+ 
++bool add_fixed_boxed_non_dispatchable_VkBuffer(VkBuffer boxed, VkBuffer unboxed) {
++    static_assert(static_cast<uint16_t>(GetTag<VkBuffer>()) ==
++                      gfxstream::fence_status::kTagVkBuffer,
++                  "kTagVkBuffer must match BoxedHandleTypeTag::Tag_VkBuffer");
++    BoxedHandleInfo info;
++    info.underlying = (uint64_t)unboxed;
++    return sBoxedHandleManager.addFixedNoBump((uint64_t)boxed, info, Tag_VkBuffer);
++}
++
+ void delete_VkBuffer(VkBuffer boxed) {
+     delete_VkType(boxed);
+ }
+diff --git a/host/vulkan/vulkan_boxed_handles.h b/host/vulkan/vulkan_boxed_handles.h
+index da0a4a3..91ebdd0 100644
+--- a/host/vulkan/vulkan_boxed_handles.h
++++ b/host/vulkan/vulkan_boxed_handles.h
+@@ -93,6 +93,7 @@ class BoxedHandleManager {
+     using Store = gfxstream::base::HybridEntityManager<16000, BoxedHandle, BoxedHandleInfo>;
+ 
+     BoxedHandle add(const BoxedHandleInfo& item, BoxedHandleTypeTag tag);
++    bool addFixedNoBump(BoxedHandle handle, const BoxedHandleInfo& item, BoxedHandleTypeTag tag);
+ 
+     void update(BoxedHandle handle, const BoxedHandleInfo& item, BoxedHandleTypeTag tag);
+ 
+@@ -155,6 +156,8 @@ extern BoxedHandleManager sBoxedHandleManager;
+ GOLDFISH_VK_LIST_DISPATCHABLE_HANDLE_TYPES(DEFINE_BOXED_DISPATCHABLE_HANDLE_API_DECL)
+ GOLDFISH_VK_LIST_NON_DISPATCHABLE_HANDLE_TYPES(DEFINE_BOXED_NON_DISPATCHABLE_HANDLE_API_DECL)
+ 
++bool add_fixed_boxed_non_dispatchable_VkBuffer(VkBuffer boxed, VkBuffer unboxed);
++
+ }  // namespace vk
+ }  // namespace host
+ }  // namespace gfxstream

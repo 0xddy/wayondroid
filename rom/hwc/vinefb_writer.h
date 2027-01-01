@@ -26,7 +26,8 @@ struct Header {
     // Written by the host: frame_seq of the newest gpu_resource frame on
     // screen. Older GPU buffers are free to draw into again.
     uint32_t host_shown_seq;
-    uint32_t reserved;
+    // Android HAL_TRANSFORM_* / ANATIVEWINDOW_TRANSFORM_* bitmask (0..7)
+    uint32_t gpu_transform;
 };
 static_assert(sizeof(Header) == 64, "Header is part of the guest ABI");
 
@@ -92,13 +93,15 @@ public:
             for (uint32_t y = 0; y < h->height; ++y) memcpy(dst + (size_t)y * h->stride, src + (size_t)y * src_stride, row);
         }
         h->gpu_resource = 0;
+        h->gpu_transform = 0;
         h->frame_count = h->frame_count + 1;
         __atomic_store_n(&h->frame_seq, base_seq + 2, __ATOMIC_RELEASE);
         return true;
     }
 
     // Publishes a frame that stays on the host GPU
-    bool present_gpu(uint32_t resource, uint32_t width, uint32_t height, uint32_t format) {
+    bool present_gpu(uint32_t resource, uint32_t width, uint32_t height, uint32_t format,
+                     uint32_t transform = 0) {
         if (!base_ || !resource) return false;
         Header* h = hdr();
         const uint32_t base_seq = h->frame_seq & ~1u;
@@ -108,6 +111,7 @@ public:
         h->gpu_width = width;
         h->gpu_height = height;
         h->gpu_format = format;
+        h->gpu_transform = transform & 7u;
         h->frame_count = h->frame_count + 1;
         __atomic_store_n(&h->frame_seq, base_seq + 2, __ATOMIC_RELEASE);
         return true;
