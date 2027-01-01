@@ -16,6 +16,9 @@
 #include <ctime>
 #include <dlfcn.h>
 #include <unistd.h>
+#ifdef __ANDROID__
+#include <sys/syscall.h>
+#endif
 
 namespace vine::display {
 
@@ -61,6 +64,102 @@ SetFrameRate window_set_frame_rate() {
     }();
     return f;
 }
+
+#ifdef __ANDROID__
+// API 31+ ADPF performance hint session, loaded dynamically so devices without
+// ADPF HAL support (preferred update rate <= 0 or null session) cleanly no-op.
+struct APerformanceHintManager;
+struct APerformanceHintSession;
+
+class DisplayHintSession {
+public:
+    void start(int refresh_hz) {
+        const auto& api = load();
+        if (!api.ready) return;
+        APerformanceHintManager* mgr = api.get_manager();
+        if (!mgr) return;
+        if (api.get_preferred_rate(mgr) <= 0) return;
+        const int32_t tid = static_cast<int32_t>(syscall(SYS_gettid));
+        target_ns_ = frame_budget_ns(refresh_hz);
+        session_ = api.create_session(mgr, &tid, 1, target_ns_);
+        if (session_) {
+            VINE_LOGI("ADPF display hint session active (tid=%d, target=%lld ns)",
+                      tid, static_cast<long long>(target_ns_));
+        }
+    }
+
+    void update_rate(int refresh_hz) {
+        if (!session_) return;
+        const int64_t next_ns = frame_budget_ns(refresh_hz);
+        if (next_ns == target_ns_) return;
+        target_ns_ = next_ns;
+        load().update_target(session_, target_ns_);
+    }
+
+    void report(int64_t work_ns) {
+        if (!session_ || work_ns <= 0) return;
+        load().report_actual(session_, work_ns);
+    }
+
+    void close() {
+        if (!session_) return;
+        load().close_session(session_);
+        session_ = nullptr;
+    }
+
+    ~DisplayHintSession() { close(); }
+
+private:
+    struct Api {
+        APerformanceHintManager* (*get_manager)() = nullptr;
+        int64_t (*get_preferred_rate)(APerformanceHintManager*) = nullptr;
+        APerformanceHintSession* (*create_session)(
+            APerformanceHintManager*, const int32_t*, size_t, int64_t) = nullptr;
+        int (*update_target)(APerformanceHintSession*, int64_t) = nullptr;
+        int (*report_actual)(APerformanceHintSession*, int64_t) = nullptr;
+        void (*close_session)(APerformanceHintSession*) = nullptr;
+        bool ready = false;
+    };
+
+    static const Api& load() {
+        static const Api api = [] {
+            Api a;
+            void* lib = dlopen("libandroid.so", RTLD_NOW);
+            if (!lib) return a;
+            a.get_manager = reinterpret_cast<decltype(a.get_manager)>(
+                dlsym(lib, "APerformanceHint_getManager"));
+            a.get_preferred_rate = reinterpret_cast<decltype(a.get_preferred_rate)>(
+                dlsym(lib, "APerformanceHint_getPreferredUpdateRateNanos"));
+            a.create_session = reinterpret_cast<decltype(a.create_session)>(
+                dlsym(lib, "APerformanceHint_createSession"));
+            a.update_target = reinterpret_cast<decltype(a.update_target)>(
+                dlsym(lib, "APerformanceHint_updateTargetWorkDuration"));
+            a.report_actual = reinterpret_cast<decltype(a.report_actual)>(
+                dlsym(lib, "APerformanceHint_reportActualWorkDuration"));
+            a.close_session = reinterpret_cast<decltype(a.close_session)>(
+                dlsym(lib, "APerformanceHint_closeSession"));
+            a.ready = a.get_manager && a.get_preferred_rate && a.create_session &&
+                      a.update_target && a.report_actual && a.close_session;
+            return a;
+        }();
+        return api;
+    }
+
+    static int64_t frame_budget_ns(int refresh_hz) {
+        const int hz = refresh_hz >= 24 && refresh_hz <= 240 ? refresh_hz : 60;
+        return 1000000000LL / hz;
+    }
+
+    APerformanceHintSession* session_ = nullptr;
+    int64_t target_ns_ = 0;
+};
+
+int64_t monotonic_ns() {
+    timespec ts{};
+    clock_gettime(CLOCK_MONOTONIC, &ts);
+    return static_cast<int64_t>(ts.tv_sec) * 1000000000LL + ts.tv_nsec;
+}
+#endif
 }
 
 DisplayBridge::~DisplayBridge() {
@@ -176,6 +275,8 @@ void DisplayBridge::stop() {
 void DisplayBridge::loop() {
 #ifdef __ANDROID__
     pthread_setname_np(pthread_self(), "VineDisplay");
+    DisplayHintSession hint;
+    hint.start(refresh_hz_);
 #endif
     int frames = -1, listener = -1;
     CompletionPort loop;
@@ -188,7 +289,13 @@ void DisplayBridge::loop() {
     });
     std::vector<pollfd> transient;
     while (running_.load()) {
-        if (dirty) { consume_control(); dirty = false; }
+        if (dirty) {
+            consume_control();
+#ifdef __ANDROID__
+            hint.update_rate(refresh_hz_);
+#endif
+            dirty = false;
+        }
         if (frames < 0) {
             // Arm before connecting so a publication racing this attempt
             // either connects immediately or wakes the port. No retry timer.
@@ -237,7 +344,13 @@ void DisplayBridge::loop() {
                 callback();
             }
         }
+#ifdef __ANDROID__
+        const int64_t draw_start_ns = monotonic_ns();
+#endif
         if (draw_if_changed()) {
+#ifdef __ANDROID__
+            hint.report(monotonic_ns() - draw_start_ns);
+#endif
             std::function<void()> next;
             {
                 std::lock_guard<std::mutex> lock(control_mutex_);

@@ -11,11 +11,17 @@ set(CMAKE_POSITION_INDEPENDENT_CODE ON)
 # Disk images are far bigger than 2 GB, so off_t must be 64 bit on the 32 bit ABIs too
 add_compile_definitions(_FILE_OFFSET_BITS=64)
 
+# Enable -O2 across all build types (including Debug) so native runtime, display,
+# gralloc, and Wayland helpers always run with full optimization.
+string(REGEX REPLACE "(^| )-O[01s]?($| )" "\\1-O2\\2" CMAKE_C_FLAGS_DEBUG "${CMAKE_C_FLAGS_DEBUG}")
+string(REGEX REPLACE "(^| )-O[01s]?($| )" "\\1-O2\\2" CMAKE_CXX_FLAGS_DEBUG "${CMAKE_CXX_FLAGS_DEBUG}")
+
 if(CMAKE_BUILD_TYPE STREQUAL "Debug")
     add_compile_options(
         -Wall -Wextra -Wpedantic -Wshadow
         -Wno-unused-parameter
         -Wno-gnu-zero-variadic-macro-arguments
+        -O2
         -fstack-protector-strong
         -DVINE_DEBUG=1
     )

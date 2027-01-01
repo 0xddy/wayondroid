@@ -1,0 +1,363 @@
+diff --git a/host/vulkan/android_color_buffer.h b/host/vulkan/android_color_buffer.h
+index 4585fc4..b68020d 100644
+--- a/host/vulkan/android_color_buffer.h
++++ b/host/vulkan/android_color_buffer.h
+@@ -39,9 +39,14 @@ static VkResult bindAndroidColor(Dispatch* vk, VkDevice device,
+     if (!desc.format || !desc.width || !desc.height || desc.layers != 1 || ci.mipLevels != 1 ||
+         ci.tiling != VK_IMAGE_TILING_OPTIMAL || ci.samples != VK_SAMPLE_COUNT_1_BIT)
+         return VK_ERROR_FORMAT_NOT_SUPPORTED;
+-    desc.usage = AHARDWAREBUFFER_USAGE_GPU_FRAMEBUFFER | AHARDWAREBUFFER_USAGE_GPU_SAMPLED_IMAGE;
++    desc.usage = AHARDWAREBUFFER_USAGE_GPU_FRAMEBUFFER |
++                 AHARDWAREBUFFER_USAGE_GPU_SAMPLED_IMAGE |
++                 AHARDWAREBUFFER_USAGE_COMPOSER_OVERLAY;
+     AHardwareBuffer* raw = nullptr;
+-    if (AHardwareBuffer_allocate(&desc, &raw) || !raw) return VK_ERROR_FORMAT_NOT_SUPPORTED;
++    if (AHardwareBuffer_allocate(&desc, &raw) || !raw) {
++        desc.usage = AHARDWAREBUFFER_USAGE_GPU_FRAMEBUFFER | AHARDWAREBUFFER_USAGE_GPU_SAMPLED_IMAGE;
++        if (AHardwareBuffer_allocate(&desc, &raw) || !raw) return VK_ERROR_FORMAT_NOT_SUPPORTED;
++    }
+     std::unique_ptr<AHardwareBuffer, decltype(&AHardwareBuffer_release)> buffer(
+         raw, AHardwareBuffer_release);
+     VkAndroidHardwareBufferFormatPropertiesANDROID format{
+diff --git a/host/vulkan/device_op_tracker.cpp b/host/vulkan/device_op_tracker.cpp
+index c28b7e1..f080c1b 100644
+--- a/host/vulkan/device_op_tracker.cpp
++++ b/host/vulkan/device_op_tracker.cpp
+@@ -169,6 +169,51 @@ void DeviceOpTracker::OnDestroyDevice() {
+                               mPendingGarbage.size());
+         }
+     }
++
++    {
++        std::lock_guard<std::mutex> lock(mFencePoolMutex);
++        mDestroyed = true;
++        for (VkFence fence : mFencePool) {
++            mDeviceDispatch->vkDestroyFence(mDevice, fence, nullptr);
++        }
++        mFencePool.clear();
++    }
++}
++
++VkFence DeviceOpTracker::AcquireOpFence() {
++    {
++        std::lock_guard<std::mutex> lock(mFencePoolMutex);
++        if (!mFencePool.empty()) {
++            VkFence fence = mFencePool.back();
++            mFencePool.pop_back();
++            return fence;
++        }
++    }
++    const VkFenceCreateInfo fenceCreateInfo = {
++        .sType = VK_STRUCTURE_TYPE_FENCE_CREATE_INFO,
++        .pNext = nullptr,
++        .flags = 0,
++    };
++    VkFence fence = VK_NULL_HANDLE;
++    VkResult result =
++        mDeviceDispatch->vkCreateFence(mDevice, &fenceCreateInfo, nullptr, &fence);
++    if (result != VK_SUCCESS) {
++        GFXSTREAM_ERROR("DeviceOpBuilder failed to create VkFence!");
++        return VK_NULL_HANDLE;
++    }
++    return fence;
++}
++
++void DeviceOpTracker::ReleaseOpFence(VkFence fence, bool canReuse) {
++    if (fence == VK_NULL_HANDLE) return;
++    if (canReuse && mDeviceDispatch->vkResetFences(mDevice, 1, &fence) == VK_SUCCESS) {
++        std::lock_guard<std::mutex> lock(mFencePoolMutex);
++        if (!mDestroyed && mFencePool.size() < kMaxPooledFences) {
++            mFencePool.push_back(fence);
++            return;
++        }
++    }
++    mDeviceDispatch->vkDestroyFence(mDevice, fence, nullptr);
+ }
+ 
+ void DeviceOpTracker::AddPendingDeviceOp(DeviceOpWaitable waitable) {
+@@ -188,20 +233,8 @@ DeviceOpBuilder::~DeviceOpBuilder() {
+ }
+ 
+ VkFence DeviceOpBuilder::CreateFenceForOp() {
+-    const VkFenceCreateInfo fenceCreateInfo = {
+-        .sType = VK_STRUCTURE_TYPE_FENCE_CREATE_INFO,
+-        .pNext = nullptr,
+-        .flags = 0,
+-    };
+-    VkFence fence = VK_NULL_HANDLE;
+-    VkResult result = mTracker.mDeviceDispatch->vkCreateFence(mTracker.mDevice, &fenceCreateInfo,
+-                                                              nullptr, &fence);
+-
++    VkFence fence = mTracker.AcquireOpFence();
+     mCreatedFence = fence;
+-    if (result != VK_SUCCESS) {
+-        GFXSTREAM_ERROR("DeviceOpBuilder failed to create VkFence!");
+-        return VK_NULL_HANDLE;
+-    }
+     return fence;
+ }
+ 
+@@ -213,16 +246,23 @@ DeviceOpWaitable DeviceOpBuilder::OnQueueSubmittedWithFence(VkFence fence) {
+     }
+     mSubmittedFence = fence;
+ 
+-    const bool destroyFenceOnCompletion = mCreatedFence.has_value();
++    const bool recycleFenceOnCompletion = mCreatedFence.has_value();
++    std::weak_ptr<DeviceOpTracker> weakTracker = mTracker.weak_from_this();
+ 
+     auto completion = std::make_shared<DeviceOpCompletion>(
+-        [device = mTracker.mDevice, dispatch = mTracker.mDeviceDispatch, fence,
+-         destroyFenceOnCompletion](uint64_t timeout) {
++        [weakTracker = std::move(weakTracker), device = mTracker.mDevice,
++         dispatch = mTracker.mDeviceDispatch, fence,
++         recycleFenceOnCompletion](uint64_t timeout) {
+             if (fence == VK_NULL_HANDLE) return VK_SUCCESS;
+             auto status = timeout ? dispatch->vkWaitForFences(device, 1, &fence, VK_TRUE, timeout)
+                                   : dispatch->vkGetFenceStatus(device, fence);
+-            if (status != VK_TIMEOUT && status != VK_NOT_READY && destroyFenceOnCompletion)
+-                dispatch->vkDestroyFence(device, fence, nullptr);
++            if (status != VK_TIMEOUT && status != VK_NOT_READY && recycleFenceOnCompletion) {
++                if (auto tracker = weakTracker.lock()) {
++                    tracker->ReleaseOpFence(fence, status == VK_SUCCESS);
++                } else {
++                    dispatch->vkDestroyFence(device, fence, nullptr);
++                }
++            }
+             return status;
+         });
+     mTracker.AddPendingDeviceOp(completion);
+diff --git a/host/vulkan/device_op_tracker.h b/host/vulkan/device_op_tracker.h
+index 885b5ce..bf3e88b 100644
+--- a/host/vulkan/device_op_tracker.h
++++ b/host/vulkan/device_op_tracker.h
+@@ -26,6 +26,7 @@
+ #include <mutex>
+ #include <optional>
+ #include <variant>
++#include <vector>
+ 
+ #include "vulkan_dispatch.h"
+ #include "gfxstream/ThreadAnnotations.h"
+@@ -80,7 +81,7 @@ using DeviceOpWaitable = std::shared_ptr<DeviceOpCompletion>;
+ inline bool IsDone(const DeviceOpWaitable& waitable) { return waitable->done(); }
+ 
+ // Helper class to track the completion of host operations for a specific VkDevice.
+-class DeviceOpTracker {
++class DeviceOpTracker : public std::enable_shared_from_this<DeviceOpTracker> {
+    public:
+     DeviceOpTracker(VkDevice device, VulkanDispatch* deviceDispatch);
+ 
+@@ -110,7 +111,15 @@ class DeviceOpTracker {
+ 
+     friend class DeviceOpBuilder;
+ 
++    static constexpr size_t kMaxPooledFences = 32;
++
++    VkFence AcquireOpFence();
++    void ReleaseOpFence(VkFence fence, bool canReuse);
+     void AddPendingDeviceOp(DeviceOpWaitable waitable);
++
++    std::mutex mFencePoolMutex;
++    bool mDestroyed GUARDED_BY(mFencePoolMutex) = false;
++    std::vector<VkFence> mFencePool GUARDED_BY(mFencePoolMutex);
+     struct PollFunction {
+         DeviceOpWaitable waitable;
+         std::chrono::time_point<std::chrono::system_clock> timepoint;
+diff --git a/host/vulkan/vk_decoder_global_state.cpp b/host/vulkan/vk_decoder_global_state.cpp
+index 90ed2a6..c83383c 100644
+--- a/host/vulkan/vk_decoder_global_state.cpp
++++ b/host/vulkan/vk_decoder_global_state.cpp
+@@ -309,7 +309,11 @@ class VkDecoderGlobalState::Impl {
+         mQueueInfo.clear();
+         mBufferInfo.clear();
+         for (auto& entry : mMemoryInfo)
+-            if (entry.second.staging) entry.second.staging->retire();
++            if (entry.second.staging) {
++                entry.second.staging->retire();
++                entry.second.staging.reset();
++            }
++        mStagedBlobCount.store(0, std::memory_order_release);
+         mMemoryInfo.clear();
+         mShaderModuleInfo.clear();
+         mSamplerYcbcrConversionInfo.clear();
+@@ -3771,7 +3775,7 @@ class VkDecoderGlobalState::Impl {
+     }
+ 
+     void syncStaged(VkDevice device, bool upload) {
+-        if (!mHasStagedBlobs.load(std::memory_order_acquire)) return;
++        if (mStagedBlobCount.load(std::memory_order_acquire) == 0) return;
+         std::vector<std::shared_ptr<StagedMapping>> mappings;
+         {
+             std::lock_guard<std::mutex> lock(mMutex);
+@@ -4050,7 +4054,7 @@ class VkDecoderGlobalState::Impl {
+         if (!deviceInfo) return VK_ERROR_DEVICE_LOST;
+         if (!deviceInfo->canExportSyncFdFence || !deviceInfo->virtioGpuContextId ||
+             deviceInfo->fenceStatus || useAndroidStaging() ||
+-            mHasStagedBlobs.load(std::memory_order_acquire)) {
++            mStagedBlobCount.load(std::memory_order_acquire) != 0) {
+             return VK_ERROR_FEATURE_NOT_PRESENT;
+         }
+         int dupFd = -1;
+@@ -6818,7 +6822,11 @@ class VkDecoderGlobalState::Impl {
+             }
+         }
+ 
+-        if (memoryInfo.staging) memoryInfo.staging->retire();
++        if (memoryInfo.staging) {
++            memoryInfo.staging->retire();
++            memoryInfo.staging.reset();
++            mStagedBlobCount.fetch_sub(1, std::memory_order_release);
++        }
+         if (memoryInfo.needUnmap && memoryInfo.ptr) {
+             deviceDispatch->vkUnmapMemory(device, memory);
+         }
+@@ -7221,7 +7229,7 @@ class VkDecoderGlobalState::Impl {
+                 staging->guest = static_cast<uint8_t*>(info->sharedMemory->get());
+                 staging->size = info->size;
+                 info->staging = std::move(staging);
+-                mHasStagedBlobs.store(true, std::memory_order_release);
++                mStagedBlobCount.fetch_add(1, std::memory_order_release);
+                 if (deviceInfo->fenceStatus) {
+                     deviceInfo->fenceStatus->setFlag(gfxstream::fence_status::kFlagNeedsStaging);
+                 }
+@@ -7723,49 +7731,106 @@ class VkDecoderGlobalState::Impl {
+             GFXSTREAM_WARNING("Unsupported legacy Vulkan submission: %s", reason);
+             return VK_ERROR_FEATURE_NOT_PRESENT;
+         };
+-        struct Storage {
+-            std::vector<VkCommandBuffer> commands;
+-            std::vector<VkSemaphore> waits, signals;
+-            std::vector<VkPipelineStageFlags> stages;
+-        };
+-        auto binary = [&](VkSemaphore semaphore) {
+-            std::lock_guard<std::mutex> lock(mMutex);
+-            const auto* info = gfxstream::base::find(mSemaphoreInfo, semaphore);
+-            return info && !info->isTimelineSemaphore;
+-        };
+-        std::vector<Storage> storage(count);
+-        std::vector<VkSubmitInfo> legacy(count);
++        uint32_t totalCmds = 0, totalWaits = 0, totalSignals = 0;
+         for (uint32_t i = 0; i < count; ++i) {
+             const auto& src = submits[i];
+             if (src.pNext || src.flags) return unsupported("submit flags or pNext");
+-            auto& data = storage[i];
+             for (uint32_t j = 0; j < src.commandBufferInfoCount; ++j) {
+                 const auto& cmd = src.pCommandBufferInfos[j];
+                 if (cmd.pNext || cmd.deviceMask > 1) return unsupported("device mask or pNext");
+-                data.commands.push_back(cmd.commandBuffer);
+             }
+             for (uint32_t j = 0; j < src.waitSemaphoreInfoCount; ++j) {
+                 const auto& wait = src.pWaitSemaphoreInfos[j];
+-                if (wait.pNext || wait.deviceIndex || !binary(wait.semaphore)) return unsupported("wait semaphore");
+-                data.waits.push_back(wait.semaphore);
++                if (wait.pNext || wait.deviceIndex) return unsupported("wait semaphore");
++            }
++            for (uint32_t j = 0; j < src.signalSemaphoreInfoCount; ++j) {
++                const auto& signal = src.pSignalSemaphoreInfos[j];
++                if (signal.pNext || signal.deviceIndex) return unsupported("signal semaphore");
++            }
++            totalCmds += src.commandBufferInfoCount;
++            totalWaits += src.waitSemaphoreInfoCount;
++            totalSignals += src.signalSemaphoreInfoCount;
++        }
++        // Validate all wait/signal semaphores are binary under a single mutex acquisition.
++        if (totalWaits || totalSignals) {
++            std::lock_guard<std::mutex> lock(mMutex);
++            for (uint32_t i = 0; i < count; ++i) {
++                const auto& src = submits[i];
++                for (uint32_t j = 0; j < src.waitSemaphoreInfoCount; ++j) {
++                    const auto* info =
++                        gfxstream::base::find(mSemaphoreInfo, src.pWaitSemaphoreInfos[j].semaphore);
++                    if (!info || info->isTimelineSemaphore) return unsupported("wait semaphore");
++                }
++                for (uint32_t j = 0; j < src.signalSemaphoreInfoCount; ++j) {
++                    const auto* info =
++                        gfxstream::base::find(mSemaphoreInfo, src.pSignalSemaphoreInfos[j].semaphore);
++                    if (!info || info->isTimelineSemaphore) return unsupported("signal semaphore");
++                }
++            }
++        }
++        constexpr uint32_t kInlineSubmits = 4;
++        constexpr uint32_t kInlineCmds = 16;
++        constexpr uint32_t kInlineWaits = 8;
++        constexpr uint32_t kInlineSignals = 8;
++        VkSubmitInfo inlineLegacy[kInlineSubmits];
++        VkCommandBuffer inlineCmds[kInlineCmds];
++        VkSemaphore inlineWaits[kInlineWaits];
++        VkPipelineStageFlags inlineStages[kInlineWaits];
++        VkSemaphore inlineSignals[kInlineSignals];
++
++        std::vector<VkSubmitInfo> heapLegacy;
++        std::vector<VkCommandBuffer> heapCmds;
++        std::vector<VkSemaphore> heapWaits;
++        std::vector<VkPipelineStageFlags> heapStages;
++        std::vector<VkSemaphore> heapSignals;
++
++        VkSubmitInfo* legacy = inlineLegacy;
++        VkCommandBuffer* cmds = inlineCmds;
++        VkSemaphore* waits = inlineWaits;
++        VkPipelineStageFlags* stages = inlineStages;
++        VkSemaphore* signals = inlineSignals;
++
++        if (count > kInlineSubmits) { heapLegacy.resize(count); legacy = heapLegacy.data(); }
++        if (totalCmds > kInlineCmds) { heapCmds.resize(totalCmds); cmds = heapCmds.data(); }
++        if (totalWaits > kInlineWaits) {
++            heapWaits.resize(totalWaits);
++            heapStages.resize(totalWaits);
++            waits = heapWaits.data();
++            stages = heapStages.data();
++        }
++        if (totalSignals > kInlineSignals) { heapSignals.resize(totalSignals); signals = heapSignals.data(); }
++
++        uint32_t cmdOff = 0, waitOff = 0, sigOff = 0;
++        for (uint32_t i = 0; i < count; ++i) {
++            const auto& src = submits[i];
++            VkCommandBuffer* subCmds = src.commandBufferInfoCount ? cmds + cmdOff : nullptr;
++            for (uint32_t j = 0; j < src.commandBufferInfoCount; ++j) {
++                cmds[cmdOff++] = src.pCommandBufferInfos[j].commandBuffer;
++            }
++            VkSemaphore* subWaits = src.waitSemaphoreInfoCount ? waits + waitOff : nullptr;
++            VkPipelineStageFlags* subStages = src.waitSemaphoreInfoCount ? stages + waitOff : nullptr;
++            for (uint32_t j = 0; j < src.waitSemaphoreInfoCount; ++j) {
++                const auto& wait = src.pWaitSemaphoreInfos[j];
++                waits[waitOff] = wait.semaphore;
+                 // Preserve legacy wait stages. New high bits have no 1.1 equivalent.
+                 const auto stage = static_cast<VkPipelineStageFlags>(wait.stageMask);
+-                data.stages.push_back(stage && stage == wait.stageMask ? stage :
+-                                      static_cast<VkPipelineStageFlags>(VK_PIPELINE_STAGE_ALL_COMMANDS_BIT));
++                stages[waitOff] = stage && stage == wait.stageMask
++                                      ? stage
++                                      : static_cast<VkPipelineStageFlags>(VK_PIPELINE_STAGE_ALL_COMMANDS_BIT);
++                ++waitOff;
+             }
++            VkSemaphore* subSignals = src.signalSemaphoreInfoCount ? signals + sigOff : nullptr;
+             for (uint32_t j = 0; j < src.signalSemaphoreInfoCount; ++j) {
+-                const auto& signal = src.pSignalSemaphoreInfos[j];
+-                if (signal.pNext || signal.deviceIndex || !binary(signal.semaphore)) return unsupported("signal semaphore");
+                 // vkQueueSubmit signals binary semaphores at batch completion.
+                 // This may delay an early signal but never exposes unfinished work.
+-                data.signals.push_back(signal.semaphore);
++                signals[sigOff++] = src.pSignalSemaphoreInfos[j].semaphore;
+             }
+             legacy[i] = {VK_STRUCTURE_TYPE_SUBMIT_INFO, nullptr,
+-                         src.waitSemaphoreInfoCount, data.waits.data(), data.stages.data(),
+-                         src.commandBufferInfoCount, data.commands.data(),
+-                         src.signalSemaphoreInfoCount, data.signals.data()};
++                         src.waitSemaphoreInfoCount, subWaits, subStages,
++                         src.commandBufferInfoCount, subCmds,
++                         src.signalSemaphoreInfoCount, subSignals};
+         }
+-        return on_vkQueueSubmit(pool, call, queue, count, legacy.data(), fence);
++        return on_vkQueueSubmit(pool, call, queue, count, legacy, fence);
+     }
+ 
+     template <typename VkSubmitInfoType>
+@@ -10765,7 +10830,7 @@ class VkDecoderGlobalState::Impl {
+     bool mLogging = false;
+     bool mVerbosePrints = false;
+     bool mUseOldMemoryCleanupPath = false;
+-    std::atomic<bool> mHasStagedBlobs{false};
++    std::atomic<uint32_t> mStagedBlobCount{0};
+ 
+     std::mutex mMutex;
+ 

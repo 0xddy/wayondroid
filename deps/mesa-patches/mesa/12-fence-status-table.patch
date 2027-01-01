@@ -1,0 +1,320 @@
+diff --git a/src/gfxstream/guest/vulkan_enc/ResourceTracker.cpp b/src/gfxstream/guest/vulkan_enc/ResourceTracker.cpp
+index cef6dcf..2af42f0 100644
+--- a/src/gfxstream/guest/vulkan_enc/ResourceTracker.cpp
++++ b/src/gfxstream/guest/vulkan_enc/ResourceTracker.cpp
+@@ -2350,6 +2350,40 @@ VkResult ResourceTracker::on_vkCreateDevice(void* context, VkResult input_result
+     setDeviceInfo(*pDevice, physicalDevice, props, memProps, pCreateInfo->enabledExtensionCount,
+                   pCreateInfo->ppEnabledExtensionNames, pCreateInfo->pNext);
+ 
++#if defined(VK_USE_PLATFORM_ANDROID_KHR)
++    if (mFeatureInfo.hasVirtioGpuNext && !mCaps.params[kParamCreateGuestHandle]) {
++        const uint32_t blobId = ++mAtomicId;
++        if (blobId != 0 &&
++            enc->vkGetSemaphoreGOOGLE(*pDevice, VK_NULL_HANDLE,
++                                      gfxstream::fence_status::makeSetupId(blobId),
++                                      false /* no lock */) == VK_SUCCESS) {
++            struct VirtGpuCreateBlob createBlob = {};
++            createBlob.blobMem = kBlobMemHost3d;
++            createBlob.flags = kBlobFlagMappable;
++            createBlob.blobId = blobId;
++            createBlob.size = gfxstream::fence_status::kPageBytes;
++            auto blob = VirtGpuDevice::getInstance()->createBlob(createBlob);
++            if (blob) {
++                auto mapping = blob->createMapping();
++                if (mapping && mapping->asRawPtr()) {
++                    const auto* page =
++                        reinterpret_cast<const gfxstream::fence_status::Page*>(mapping->asRawPtr());
++                    if (page->header.magic == gfxstream::fence_status::kMagic &&
++                        page->header.version == gfxstream::fence_status::kVersion &&
++                        page->header.capacity == gfxstream::fence_status::kCapacity) {
++                        auto table = std::make_shared<GuestFenceStatusTable>();
++                        table->blob = std::move(blob);
++                        table->mapping = std::move(mapping);
++                        table->page = page;
++                        std::lock_guard<std::recursive_mutex> lock(mLock);
++                        info_VkDevice[*pDevice].fenceStatus = std::move(table);
++                    }
++                }
++            }
++        }
++    }
++#endif
++
+     return input_result;
+ }
+ 
+@@ -2360,6 +2394,7 @@ void ResourceTracker::on_vkDestroyDevice_pre(void* context, VkDevice device,
+ 
+     auto it = info_VkDevice.find(device);
+     if (it == info_VkDevice.end()) return;
++    it->second.fenceStatus.reset();
+ 
+     for (auto itr = info_VkDeviceMemory.cbegin(); itr != info_VkDeviceMemory.cend();) {
+         auto& memInfo = itr->second;
+@@ -4802,8 +4837,8 @@ VkResult ResourceTracker::on_vkCreateFence(void* context, VkResult input_result,
+     if (input_result != VK_SUCCESS) return input_result;
+ 
+ #if defined(VK_USE_PLATFORM_ANDROID_KHR) || DETECT_OS_LINUX
+-    if (exportSyncFd) {
+-        if (!mFeatureInfo.hasVirtioGpuNativeSync) {
++    {
++        if (exportSyncFd && !mFeatureInfo.hasVirtioGpuNativeSync) {
+             MESA_TRACE_SCOPE("%s: ensure sync device\n", __func__);
+             ensureSyncDeviceFd();
+         }
+@@ -4812,15 +4847,43 @@ VkResult ResourceTracker::on_vkCreateFence(void* context, VkResult input_result,
+         std::lock_guard<std::recursive_mutex> lock(mLock);
+         auto it = info_VkFence.find(*pFence);
+ 
+-        if (it == info_VkFence.end()) return VK_ERROR_INITIALIZATION_FAILED;
++        if (it == info_VkFence.end()) {
++            return exportSyncFd ? VK_ERROR_INITIALIZATION_FAILED : input_result;
++        }
+ 
+         auto& info = it->second;
+-
+-        info.external = true;
+-        info.exportFenceCreateInfo = *exportFenceInfoPtr;
+-        MESA_TRACE_SCOPE("%s: info set (fence still -1). fence: %p\n", __func__, (void*)(*pFence));
+-        // syncFd is still -1 because we expect user to explicitly
+-        // export it via vkGetFenceFdKHR
++        info.device = device;
++        info.signaledOnCreate = (pCreateInfo->flags & VK_FENCE_CREATE_SIGNALED_BIT) != 0;
++        info.inFlight = false;
++        info.statusSlot = -1;
++        info.statusPage = nullptr;
++        info.statusTable.reset();
++
++        if (exportSyncFd) {
++            info.external = true;
++            info.exportFenceCreateInfo = *exportFenceInfoPtr;
++            MESA_TRACE_SCOPE("%s: info set (fence still -1). fence: %p\n", __func__, (void*)(*pFence));
++            // syncFd is still -1 because we expect user to explicitly
++            // export it via vkGetFenceFdKHR
++        } else if (!exportFenceInfoPtr) {
++            auto devIt = info_VkDevice.find(device);
++            if (devIt != info_VkDevice.end() && devIt->second.fenceStatus &&
++                devIt->second.fenceStatus->page) {
++                const auto* page = devIt->second.fenceStatus->page;
++                const uint64_t hostHandle = get_host_u64_VkFence(*pFence);
++                if (hostHandle) {
++                    for (uint32_t i = 0; i < gfxstream::fence_status::kCapacity; ++i) {
++                        if (page->slots[i].handle.load(std::memory_order_acquire) == hostHandle) {
++                            info.statusSlot = static_cast<int32_t>(i);
++                            info.submitGen = info.signaledOnCreate ? 1 : 0;
++                            info.statusPage = page;
++                            info.statusTable = devIt->second.fenceStatus;
++                            break;
++                        }
++                    }
++                }
++            }
++        }
+     }
+ #endif
+ 
+@@ -4857,6 +4920,8 @@ VkResult ResourceTracker::on_vkResetFences(void* context, VkResult, VkDevice dev
+             mSyncHelper->close(*fd);
+         }
+         fd.reset();
++        it->second.inFlight = false;
++        it->second.signaledOnCreate = false;
+     }
+ #endif
+ 
+@@ -5041,6 +5106,23 @@ VkResult ResourceTracker::on_vkGetFenceStatus(void* context, VkResult input_resu
+             if (mSyncHelper->wait(*fenceInfo.syncFd, 0) == 0) return VK_SUCCESS;
+             return errno == ETIMEDOUT ? VK_NOT_READY : VK_ERROR_DEVICE_LOST;
+         }
++
++        if (fenceInfo.statusPage && fenceInfo.statusSlot >= 0 && !fenceInfo.external) {
++            const uint32_t flags =
++                fenceInfo.statusPage->header.flags.load(std::memory_order_acquire);
++            if ((flags & (gfxstream::fence_status::kFlagDeviceLost |
++                          gfxstream::fence_status::kFlagNeedsStaging)) == 0) {
++                if (!fenceInfo.inFlight) {
++                    return fenceInfo.signaledOnCreate ? VK_SUCCESS : VK_NOT_READY;
++                }
++                const uint64_t done =
++                    fenceInfo.statusPage->slots[fenceInfo.statusSlot].completed_gen.load(
++                        std::memory_order_acquire);
++                if ((done & gfxstream::fence_status::kGenFallbackBit) == 0) {
++                    return done >= fenceInfo.submitGen ? VK_SUCCESS : VK_NOT_READY;
++                }
++            }
++        }
+     }
+ #endif
+ 
+@@ -5054,6 +5136,7 @@ VkResult ResourceTracker::on_vkWaitForFences(void* context, VkResult, VkDevice d
+     (void)context;
+     std::vector<int> fencesExternalSyncFds;
+     std::vector<VkFence> fencesNonExternal;
++    bool hasUnsignaledTracked = false;
+ 
+     std::unique_lock<std::recursive_mutex> lock(mLock);
+ 
+@@ -5068,12 +5151,45 @@ VkResult ResourceTracker::on_vkWaitForFences(void* context, VkResult, VkDevice d
+                 return VK_SUCCESS;
+             }
+         } else {
+-            fencesNonExternal.push_back(pFences[i]);
++            bool resolved = false;
++            bool signaled = false;
++            if (info.statusPage && info.statusSlot >= 0 && !info.external) {
++                const uint32_t flags =
++                    info.statusPage->header.flags.load(std::memory_order_acquire);
++                if ((flags & (gfxstream::fence_status::kFlagDeviceLost |
++                              gfxstream::fence_status::kFlagNeedsStaging)) == 0) {
++                    if (!info.inFlight) {
++                        resolved = true;
++                        signaled = info.signaledOnCreate;
++                    } else {
++                        const uint64_t done =
++                            info.statusPage->slots[info.statusSlot].completed_gen.load(
++                                std::memory_order_acquire);
++                        if ((done & gfxstream::fence_status::kGenFallbackBit) == 0) {
++                            resolved = true;
++                            signaled = done >= info.submitGen;
++                        }
++                    }
++                }
++            }
++            if (resolved && signaled) {
++                if (!waitAll) return VK_SUCCESS;
++                // For waitAll, an already-signaled fence needs no host wait.
++            } else if (resolved && timeout == 0) {
++                hasUnsignaledTracked = true;
++            } else {
++                fencesNonExternal.push_back(pFences[i]);
++            }
+         }
+     }
+ 
+     lock.unlock();
+ 
++    if (timeout == 0 && hasUnsignaledTracked && fencesExternalSyncFds.empty() &&
++        fencesNonExternal.empty()) {
++        return VK_TIMEOUT;
++    }
++
+ #if defined(VK_USE_PLATFORM_ANDROID_KHR)
+     if (!waitAll && !fencesExternalSyncFds.empty() &&
+         (fencesNonExternal.empty() ? fencesExternalSyncFds.size() > 1 : timeout == 0)) {
+@@ -5140,12 +5256,14 @@ VkResult ResourceTracker::on_vkWaitForFences(void* context, VkResult, VkDevice d
+         auto hostConn = ResourceTracker::threadingCallbacks.hostConnectionGetFunc();
+         auto vkEncoder = ResourceTracker::threadingCallbacks.vkEncoderGetFunc(hostConn);
+         MESA_TRACE_SCOPE("vkWaitForFences to host");
+-        return vkEncoder->vkWaitForFences(device, fencesNonExternal.size(),
+-                                          fencesNonExternal.data(), waitAll, timeout,
+-                                          true /* do lock */);
++        const VkResult hostRes = vkEncoder->vkWaitForFences(
++            device, fencesNonExternal.size(), fencesNonExternal.data(), waitAll, timeout,
++            true /* do lock */);
++        if (hostRes != VK_SUCCESS) return hostRes;
++        return (waitAll && hasUnsignaledTracked) ? VK_TIMEOUT : VK_SUCCESS;
+     }
+ 
+-    return VK_SUCCESS;
++    return hasUnsignaledTracked ? VK_TIMEOUT : VK_SUCCESS;
+ 
+ #else
+     VkEncoder* enc = (VkEncoder*)context;
+@@ -6569,8 +6687,43 @@ VkResult ResourceTracker::on_vkQueueSubmitTemplate(void* context, VkResult input
+ #endif
+ 
+     // The main queue submission
++#if defined(VK_USE_PLATFORM_ANDROID_KHR) || DETECT_OS_LINUX
++    bool trackedFenceSubmit = false;
++    uint64_t prevSubmitGen = 0;
++    bool prevInFlight = false;
++    bool prevSignaledOnCreate = false;
++    if (fence != VK_NULL_HANDLE) {
++        lock.lock();
++        auto it = info_VkFence.find(fence);
++        if (it != info_VkFence.end() && it->second.statusPage && it->second.statusSlot >= 0 &&
++            !it->second.external && !it->second.syncFd) {
++            trackedFenceSubmit = true;
++            prevSubmitGen = it->second.submitGen;
++            prevInFlight = it->second.inFlight;
++            prevSignaledOnCreate = it->second.signaledOnCreate;
++            it->second.submitGen += 1;
++            it->second.inFlight = true;
++            it->second.signaledOnCreate = false;
++        }
++        lock.unlock();
++    }
++#endif
+     input_result = vkQueueSubmitEnc(enc, queue, submitCount, prunedSubmitInfos.data(), fence);
+-    if (input_result != VK_SUCCESS) return input_result;
++    if (input_result != VK_SUCCESS) {
++#if defined(VK_USE_PLATFORM_ANDROID_KHR) || DETECT_OS_LINUX
++        if (trackedFenceSubmit) {
++            lock.lock();
++            auto it = info_VkFence.find(fence);
++            if (it != info_VkFence.end()) {
++                it->second.submitGen = prevSubmitGen;
++                it->second.inFlight = prevInFlight;
++                it->second.signaledOnCreate = prevSignaledOnCreate;
++            }
++            lock.unlock();
++        }
++#endif
++        return input_result;
++    }
+ 
+     lock.lock();
+     int externalFenceFdToSignal = -1;
+diff --git a/src/gfxstream/guest/vulkan_enc/ResourceTracker.h b/src/gfxstream/guest/vulkan_enc/ResourceTracker.h
+index 608a42c..7113908 100644
+--- a/src/gfxstream/guest/vulkan_enc/ResourceTracker.h
++++ b/src/gfxstream/guest/vulkan_enc/ResourceTracker.h
+@@ -21,6 +21,7 @@
+ #include "VirtGpu.h"
+ #include "VulkanHandleMapping.h"
+ #include "VulkanHandles.h"
++#include "fence_status.h"
+ #include "goldfish_vk_transform_guest.h"
+ #include "util/perf/cpu_trace.h"
+ #include "util/detect_os.h"
+@@ -708,6 +709,12 @@ class ResourceTracker {
+         std::vector<VkPhysicalDevice> physicalDevices;
+     };
+ 
++    struct GuestFenceStatusTable {
++        VirtGpuResourcePtr blob;
++        VirtGpuResourceMappingPtr mapping;
++        const gfxstream::fence_status::Page* page = nullptr;
++    };
++
+     struct VkDevice_Info {
+         VkPhysicalDevice physdev;
+         VkPhysicalDeviceProperties props;
+@@ -715,6 +722,7 @@ class ResourceTracker {
+         uint32_t apiVersion;
+         std::vector<std::pair<PFN_vkDeviceMemoryReportCallbackEXT, void*>>
+             deviceMemoryReportCallbacks;
++        std::shared_ptr<GuestFenceStatusTable> fenceStatus;
+     };
+ 
+     struct VkDeviceMemory_Info {
+@@ -815,12 +823,18 @@ class ResourceTracker {
+     };
+ 
+     struct VkFence_Info {
+-        VkDevice device;
++        VkDevice device = VK_NULL_HANDLE;
+         bool external = false;
+         VkExportFenceCreateInfo exportFenceCreateInfo;
+ #if defined(VK_USE_PLATFORM_ANDROID_KHR) || DETECT_OS_LINUX
+         // Note: -1 means already signaled.
+         std::optional<int> syncFd;
++        int32_t statusSlot = -1;
++        uint64_t submitGen = 0;
++        bool inFlight = false;
++        bool signaledOnCreate = false;
++        const gfxstream::fence_status::Page* statusPage = nullptr;
++        std::shared_ptr<GuestFenceStatusTable> statusTable;
+ #endif
+     };
+ 

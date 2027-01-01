@@ -8,6 +8,7 @@
  * The cBPF dialect we generate is a strict subset:
  *
  *   BPF_LD | BPF_W | BPF_ABS  (k = byte offset into seccomp_data)
+ *   BPF_ALU | BPF_AND | BPF_K (A &= k)
  *   BPF_JMP | BPF_JEQ/JGE/JSET | BPF_K (jt / jf are pc-relative skips)
  *   BPF_JMP | BPF_JA          (k = pc-relative skip)
  *   BPF_RET | BPF_K           (return action verbatim)
@@ -80,6 +81,10 @@ static uint32_t run_filter(const struct sock_filter *prog, size_t len,
 			pc++;
 			break;
 		}
+		case BPF_ALU | BPF_AND | BPF_K:
+			A &= ins.k;
+			pc++;
+			break;
 		case BPF_JMP | BPF_JEQ | BPF_K: {
 			pc += 1 + (size_t)(A == ins.k ? ins.jt : ins.jf);
 			break;
@@ -582,4 +587,64 @@ test(filter_sigprocmask_traps_only_mask_growth)
 	/* The following NR still routes. */
 	d.nr = TAWC_SYS_openat;
 	test_int_eq(build_and_run(traps, 2, STUB_ADDR, 0, TEST_AUDIT_ARCH, &d), SECCOMP_RET_TRAP);
+}
+
+test(filter_ioctl_fast_allows_non_emulated_and_traps_emulated)
+{
+	int traps[] = { TAWC_SYS_close, TAWC_SYS_ioctl, TAWC_SYS_openat };
+	struct test_seccomp_data d = {
+		.nr = TAWC_SYS_ioctl, .arch = TEST_AUDIT_ARCH,
+		.instruction_pointer = OUT_OF_STUB,
+		.args = { 7, 0xC0303E03ULL /* SYNC_IOC_MERGE ('>') */, 0, 0, 0, 0 },
+	};
+	/* High-frequency non-emulated ioctls run natively. */
+	test_int_eq(build_and_run(traps, 3, STUB_ADDR, 1000, TEST_AUDIT_ARCH, &d),
+		    SECCOMP_RET_ALLOW);
+	d.args[1] = 0x40086200ULL;  /* DMA_BUF_IOCTL_SYNC ('b') on guest fd < floor */
+	test_int_eq(build_and_run(traps, 3, STUB_ADDR, 1000, TEST_AUDIT_ARCH, &d),
+		    SECCOMP_RET_ALLOW);
+	d.args[1] = 0x541BULL;      /* FIONREAD ('T', non-termios2) */
+	test_int_eq(build_and_run(traps, 3, STUB_ADDR, 1000, TEST_AUDIT_ARCH, &d),
+		    SECCOMP_RET_ALLOW);
+	d.args[1] = 0x5401ULL;      /* TCGETS (legacy) */
+	test_int_eq(build_and_run(traps, 3, STUB_ADDR, 1000, TEST_AUDIT_ARCH, &d),
+		    SECCOMP_RET_ALLOW);
+	/* Binder ('b') on reserved fd >= floor traps. */
+	d.args[0] = 1000;
+	d.args[1] = 0xC0306201ULL;  /* BINDER_WRITE_READ */
+	test_int_eq(build_and_run(traps, 3, STUB_ADDR, 1000, TEST_AUDIT_ARCH, &d),
+		    SECCOMP_RET_TRAP);
+	/* Negative fd with 'b' also traps so kernel sees EBADF via handler. */
+	d.args[0] = (uint64_t)-1;
+	test_int_eq(build_and_run(traps, 3, STUB_ADDR, 1000, TEST_AUDIT_ARCH, &d),
+		    SECCOMP_RET_TRAP);
+	/* dma_heap ('H'), ION ('I'), gamepad ('E'), netemu (0x89xx), termios2 all trap. */
+	d.args[0] = 7;
+	d.args[1] = 0xC0184800ULL;  /* DMA_HEAP_IOCTL_ALLOC */
+	test_int_eq(build_and_run(traps, 3, STUB_ADDR, 1000, TEST_AUDIT_ARCH, &d),
+		    SECCOMP_RET_TRAP);
+	d.args[1] = 0xC0104900ULL;  /* ION */
+	test_int_eq(build_and_run(traps, 3, STUB_ADDR, 1000, TEST_AUDIT_ARCH, &d),
+		    SECCOMP_RET_TRAP);
+	d.args[1] = 0x80084501ULL;  /* EVIOCGID (gamepad 'E') */
+	test_int_eq(build_and_run(traps, 3, STUB_ADDR, 1000, TEST_AUDIT_ARCH, &d),
+		    SECCOMP_RET_TRAP);
+	d.args[1] = 0x8912ULL;      /* SIOCGIFCONF (netemu) */
+	test_int_eq(build_and_run(traps, 3, STUB_ADDR, 1000, TEST_AUDIT_ARCH, &d),
+		    SECCOMP_RET_TRAP);
+	d.args[1] = 0x802C542AULL;  /* TCGETS2 */
+	test_int_eq(build_and_run(traps, 3, STUB_ADDR, 1000, TEST_AUDIT_ARCH, &d),
+		    SECCOMP_RET_TRAP);
+	d.args[1] = 0x402C542DULL;  /* TCSETSF2 */
+	test_int_eq(build_and_run(traps, 3, STUB_ADDR, 1000, TEST_AUDIT_ARCH, &d),
+		    SECCOMP_RET_TRAP);
+	/* Stub IP still allows trapped ioctls. */
+	d.instruction_pointer = STUB_ADDR;
+	test_int_eq(build_and_run(traps, 3, STUB_ADDR, 1000, TEST_AUDIT_ARCH, &d),
+		    SECCOMP_RET_ALLOW);
+	/* Neighbouring NRs remain intact. */
+	d.instruction_pointer = OUT_OF_STUB;
+	d.nr = TAWC_SYS_openat;
+	test_int_eq(build_and_run(traps, 3, STUB_ADDR, 1000, TEST_AUDIT_ARCH, &d),
+		    SECCOMP_RET_TRAP);
 }

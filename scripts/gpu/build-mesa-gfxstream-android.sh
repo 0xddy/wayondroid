@@ -30,6 +30,7 @@ else
     MESA_DIR="$(dep_dir mesa)"
     dep_apply_patches mesa "$REPO_DIR/deps/mesa-patches/mesa"
     cp "$REPO_DIR/gpu/asg_progress.h" "$MESA_DIR/src/gfxstream/guest/GoldfishAddressSpace/asg_progress.h"
+    cp "$REPO_DIR/gpu/fence_status.h" "$MESA_DIR/src/gfxstream/guest/vulkan_enc/fence_status.h"
     GFXSTREAM_DIR="$(dep_dir gfxstream)"
     dep_ensure gfxstream
 fi

@@ -1,0 +1,820 @@
+diff --git a/host/vulkan/fence_status_table.h b/host/vulkan/fence_status_table.h
+new file mode 100644
+index 0000000..f0bba78
+--- /dev/null
++++ b/host/vulkan/fence_status_table.h
+@@ -0,0 +1,346 @@
++// Per-device shared-memory GPU fence completion table and epoll watcher.
++#pragma once
++
++#include <atomic>
++#include <cstdint>
++#include <cstring>
++#include <memory>
++#include <mutex>
++#include <string>
++#include <thread>
++#include <unordered_map>
++
++#include "fence_status.h"
++
++#if defined(__linux__)
++#include <errno.h>
++#include <fcntl.h>
++#include <sys/epoll.h>
++#include <sys/eventfd.h>
++#include <unistd.h>
++#include "gfxstream/common/logging.h"
++#include "gfxstream/memory/SharedMemory.h"
++#endif
++
++namespace gfxstream {
++namespace host {
++namespace vk {
++
++// Platform-independent slot manager operating on a 16 KiB fence_status::Page.
++// Separated so offline CPU unit tests can exercise slot allocation, ABA guard,
++// monotonic completion, and fallback/flag semantics on macOS and Linux.
++class FenceStatusSlotManager {
++   public:
++    explicit FenceStatusSlotManager(gfxstream::fence_status::Page* page) : mPage(page) {
++        std::memset(mPage, 0, sizeof(*mPage));
++        mPage->header.magic = gfxstream::fence_status::kMagic;
++        mPage->header.version = gfxstream::fence_status::kVersion;
++        mPage->header.capacity = gfxstream::fence_status::kCapacity;
++        mPage->header.flags.store(0, std::memory_order_release);
++    }
++
++    int32_t allocSlot(uint64_t boxedHandle, bool signaled) {
++        if (!boxedHandle) return -1;
++        std::lock_guard<std::mutex> lock(mMutex);
++        for (uint32_t n = 0; n < gfxstream::fence_status::kCapacity; ++n) {
++            const uint32_t idx = (mNextHint + n) % gfxstream::fence_status::kCapacity;
++            if (!mUsed[idx] && mPendingFds[idx] == 0) {
++                mUsed[idx] = true;
++                mNextHint = (idx + 1) % gfxstream::fence_status::kCapacity;
++                const uint64_t initGen = signaled ? 1 : 0;
++                mHostGen[idx] = initGen;
++                mPage->slots[idx].completed_gen.store(initGen, std::memory_order_relaxed);
++                mPage->slots[idx].handle.store(boxedHandle, std::memory_order_release);
++                return static_cast<int32_t>(idx);
++            }
++        }
++        return -1;
++    }
++
++    void releaseSlot(int32_t slot) {
++        if (!validSlot(slot)) return;
++        std::lock_guard<std::mutex> lock(mMutex);
++        mPage->slots[slot].handle.store(0, std::memory_order_release);
++        mUsed[slot] = false;
++    }
++
++    uint64_t beginSubmit(int32_t slot) {
++        if (!validSlot(slot)) return 0;
++        std::lock_guard<std::mutex> lock(mMutex);
++        return ++mHostGen[slot];
++    }
++
++    void advanceCompleted(int32_t slot, uint64_t gen) {
++        if (!validSlot(slot)) return;
++        auto& cell = mPage->slots[slot].completed_gen;
++        uint64_t cur = cell.load(std::memory_order_relaxed);
++        while ((cur & gfxstream::fence_status::kGenMask) < gen) {
++            const uint64_t next = (cur & gfxstream::fence_status::kGenFallbackBit) | gen;
++            if (cell.compare_exchange_weak(cur, next, std::memory_order_release,
++                                           std::memory_order_relaxed)) {
++                break;
++            }
++        }
++    }
++
++    void completeCurrentGen(int32_t slot) {
++        if (!validSlot(slot)) return;
++        uint64_t gen = 0;
++        {
++            std::lock_guard<std::mutex> lock(mMutex);
++            if (!mUsed[slot]) return;
++            gen = mHostGen[slot];
++        }
++        advanceCompleted(slot, gen);
++    }
++
++    void markSlotFallback(int32_t slot) {
++        if (!validSlot(slot)) return;
++        mPage->slots[slot].completed_gen.fetch_or(gfxstream::fence_status::kGenFallbackBit,
++                                                  std::memory_order_release);
++    }
++
++    void setFlag(uint32_t flag) {
++        mPage->header.flags.fetch_or(flag, std::memory_order_release);
++    }
++
++    void addPendingFd(int32_t slot) {
++        if (!validSlot(slot)) return;
++        std::lock_guard<std::mutex> lock(mMutex);
++        ++mPendingFds[slot];
++    }
++
++    void finishPendingFd(int32_t slot, uint64_t gen, bool error) {
++        if (!validSlot(slot)) return;
++        if (error) {
++            setFlag(gfxstream::fence_status::kFlagDeviceLost);
++        } else {
++            advanceCompleted(slot, gen);
++        }
++        std::lock_guard<std::mutex> lock(mMutex);
++        if (mPendingFds[slot] > 0) --mPendingFds[slot];
++    }
++
++    void cancelPendingFd(int32_t slot) {
++        if (!validSlot(slot)) return;
++        std::lock_guard<std::mutex> lock(mMutex);
++        if (mPendingFds[slot] > 0) --mPendingFds[slot];
++    }
++
++   private:
++    static bool validSlot(int32_t slot) {
++        return slot >= 0 && static_cast<uint32_t>(slot) < gfxstream::fence_status::kCapacity;
++    }
++
++    gfxstream::fence_status::Page* mPage;
++    std::mutex mMutex;
++    uint32_t mNextHint = 0;
++    bool mUsed[gfxstream::fence_status::kCapacity] = {};
++    uint32_t mPendingFds[gfxstream::fence_status::kCapacity] = {};
++    uint64_t mHostGen[gfxstream::fence_status::kCapacity] = {};
++};
++
++#if defined(__linux__)
++class FenceStatusTable {
++   public:
++    static std::shared_ptr<FenceStatusTable> create(const std::string& name, int* outDupFd) {
++        auto table = std::shared_ptr<FenceStatusTable>(new FenceStatusTable(name));
++        if (!table->init(outDupFd)) return nullptr;
++        return table;
++    }
++
++    ~FenceStatusTable() { stop(); }
++
++    int32_t allocSlot(uint64_t boxedHandle, bool signaled) {
++        return mSlots->allocSlot(boxedHandle, signaled);
++    }
++    void releaseSlot(int32_t slot) { mSlots->releaseSlot(slot); }
++    uint64_t beginSubmit(int32_t slot) { return mSlots->beginSubmit(slot); }
++    void advanceCompleted(int32_t slot, uint64_t gen) { mSlots->advanceCompleted(slot, gen); }
++    void completeCurrentGen(int32_t slot) { mSlots->completeCurrentGen(slot); }
++    void markSlotFallback(int32_t slot) { mSlots->markSlotFallback(slot); }
++    void setFlag(uint32_t flag) { mSlots->setFlag(flag); }
++
++    bool watchSyncFd(int32_t slot, uint64_t gen, int syncFd) {
++        if (syncFd < 0) {
++            mSlots->advanceCompleted(slot, gen);
++            return true;
++        }
++        std::lock_guard<std::mutex> lock(mWatchMutex);
++        if (mStopped || mEpollFd < 0) {
++            close(syncFd);
++            mSlots->markSlotFallback(slot);
++            return false;
++        }
++        uint64_t token = ++mNextToken;
++        if (token == kWakeToken) token = ++mNextToken;
++        mSlots->addPendingFd(slot);
++        mWatches.emplace(token, WatchEntry{slot, gen, syncFd});
++        epoll_event ev{};
++        ev.events = EPOLLIN | EPOLLONESHOT;
++        ev.data.u64 = token;
++        if (epoll_ctl(mEpollFd, EPOLL_CTL_ADD, syncFd, &ev) != 0) {
++            mWatches.erase(token);
++            mSlots->cancelPendingFd(slot);
++            close(syncFd);
++            mSlots->markSlotFallback(slot);
++            return false;
++        }
++        return true;
++    }
++
++    void stop() {
++        {
++            std::lock_guard<std::mutex> lock(mWatchMutex);
++            if (mStopped) return;
++            mStopped = true;
++        }
++        if (mWakeFd >= 0) {
++            uint64_t one = 1;
++            const ssize_t ignored = write(mWakeFd, &one, sizeof(one));
++            (void)ignored;
++        }
++        if (mWatcher.joinable()) {
++            mWatcher.join();
++        }
++        std::lock_guard<std::mutex> lock(mWatchMutex);
++        for (auto& [token, entry] : mWatches) {
++            if (entry.fd >= 0) {
++                if (mEpollFd >= 0) epoll_ctl(mEpollFd, EPOLL_CTL_DEL, entry.fd, nullptr);
++                close(entry.fd);
++            }
++            mSlots->cancelPendingFd(entry.slot);
++        }
++        mWatches.clear();
++        if (mWakeFd >= 0) {
++            close(mWakeFd);
++            mWakeFd = -1;
++        }
++        if (mEpollFd >= 0) {
++            close(mEpollFd);
++            mEpollFd = -1;
++        }
++    }
++
++   private:
++    struct WatchEntry {
++        int32_t slot;
++        uint64_t gen;
++        int fd;
++    };
++
++    static constexpr uint64_t kWakeToken = 0;
++
++    explicit FenceStatusTable(const std::string& name)
++        : mShmem(name, gfxstream::fence_status::kPageBytes) {}
++
++    bool init(int* outDupFd) {
++        if (mShmem.create(0600) != 0) return false;
++        auto* page = static_cast<gfxstream::fence_status::Page*>(mShmem.get());
++        if (!page) return false;
++        mSlots = std::make_unique<FenceStatusSlotManager>(page);
++
++        mEpollFd = epoll_create1(EPOLL_CLOEXEC);
++        if (mEpollFd < 0) return false;
++
++        mWakeFd = eventfd(0, EFD_NONBLOCK | EFD_CLOEXEC);
++        if (mWakeFd < 0) {
++            close(mEpollFd);
++            mEpollFd = -1;
++            return false;
++        }
++
++        epoll_event ev{};
++        ev.events = EPOLLIN;
++        ev.data.u64 = kWakeToken;
++        if (epoll_ctl(mEpollFd, EPOLL_CTL_ADD, mWakeFd, &ev) != 0) {
++            close(mWakeFd);
++            close(mEpollFd);
++            mWakeFd = -1;
++            mEpollFd = -1;
++            return false;
++        }
++
++        const int dupFd = fcntl(mShmem.getFd(), F_DUPFD_CLOEXEC, 0);
++        if (dupFd < 0) {
++            close(mWakeFd);
++            close(mEpollFd);
++            mWakeFd = -1;
++            mEpollFd = -1;
++            return false;
++        }
++
++        mWatcher = std::thread([this]() { watcherLoop(); });
++        *outDupFd = dupFd;
++        return true;
++    }
++
++    void watcherLoop() {
++        constexpr int kMaxEvents = 32;
++        epoll_event events[kMaxEvents];
++        for (;;) {
++            const int n = epoll_wait(mEpollFd, events, kMaxEvents, -1);
++            if (n < 0) {
++                if (errno == EINTR) continue;
++                mSlots->setFlag(gfxstream::fence_status::kFlagDeviceLost);
++                return;
++            }
++            for (int i = 0; i < n; ++i) {
++                const uint64_t token = events[i].data.u64;
++                if (token == kWakeToken) {
++                    uint64_t drained = 0;
++                    while (read(mWakeFd, &drained, sizeof(drained)) > 0) {}
++                    std::lock_guard<std::mutex> lock(mWatchMutex);
++                    if (mStopped) return;
++                    continue;
++                }
++                WatchEntry entry{-1, 0, -1};
++                bool found = false;
++                {
++                    std::lock_guard<std::mutex> lock(mWatchMutex);
++                    auto it = mWatches.find(token);
++                    if (it != mWatches.end()) {
++                        entry = it->second;
++                        mWatches.erase(it);
++                        found = true;
++                        if (entry.fd >= 0 && mEpollFd >= 0) {
++                            epoll_ctl(mEpollFd, EPOLL_CTL_DEL, entry.fd, nullptr);
++                        }
++                    }
++                }
++                if (!found) continue;
++                if (entry.fd >= 0) close(entry.fd);
++                const bool isErr = (events[i].events & EPOLLERR) != 0;
++                mSlots->finishPendingFd(entry.slot, entry.gen, isErr);
++            }
++        }
++    }
++
++    gfxstream::base::SharedMemory mShmem;
++    std::unique_ptr<FenceStatusSlotManager> mSlots;
++    std::mutex mWatchMutex;
++    bool mStopped = false;
++    int mEpollFd = -1;
++    int mWakeFd = -1;
++    uint64_t mNextToken = 0;
++    std::unordered_map<uint64_t, WatchEntry> mWatches;
++    std::thread mWatcher;
++};
++#else
++class FenceStatusTable {
++   public:
++    int32_t allocSlot(uint64_t, bool) { return -1; }
++    void releaseSlot(int32_t) {}
++    uint64_t beginSubmit(int32_t) { return 0; }
++    void advanceCompleted(int32_t, uint64_t) {}
++    void completeCurrentGen(int32_t) {}
++    void markSlotFallback(int32_t) {}
++    void setFlag(uint32_t) {}
++    bool watchSyncFd(int32_t, uint64_t, int) { return false; }
++    void stop() {}
++};
++#endif
++
++}  // namespace vk
++}  // namespace host
++}  // namespace gfxstream
+diff --git a/host/vulkan/vk_decoder_global_state.cpp b/host/vulkan/vk_decoder_global_state.cpp
+index c547434..90ed2a6 100644
+--- a/host/vulkan/vk_decoder_global_state.cpp
++++ b/host/vulkan/vk_decoder_global_state.cpp
+@@ -2408,6 +2408,12 @@ class VkDecoderGlobalState::Impl {
+             }
+         }
+         configureAndroidDispatch(*dispatch, api, renderPassKHR, syncKHR, sync2);
++        deviceInfo.canExportSyncFdFence =
++            (deviceInfo.externalFenceInfo.supportedFenceHandleTypes &
++             VK_EXTERNAL_FENCE_HANDLE_TYPE_SYNC_FD_BIT) != 0 &&
++            dispatch->vkGetFenceFdKHR != nullptr &&
++            dispatch->vkImportFenceFdKHR != nullptr &&
++            enabled(VK_KHR_EXTERNAL_FENCE_FD_EXTENSION_NAME);
+         GFXSTREAM_INFO("Guest Vulkan dispatch %u.%u: renderPass2KHR=%d sync2KHR=%d "
+                        "synchronization2=%d legacySubmit=%d",
+                        VK_VERSION_MAJOR(api), VK_VERSION_MINOR(api), renderPassKHR,
+@@ -2761,6 +2767,11 @@ class VkDecoderGlobalState::Impl {
+         }
+         deviceInfo.externalFencePool.reset();
+ 
++        if (deviceInfo.fenceStatus) {
++            deviceInfo.fenceStatus->stop();
++            deviceInfo.fenceStatus.reset();
++        }
++
+         // Run the underlying API call.
+         {
+             AutoLock lock(*graphicsDriverLock());
+@@ -3669,6 +3680,7 @@ class VkDecoderGlobalState::Impl {
+         bool exportSyncFd = exportFenceInfoPtr && (exportFenceInfoPtr->handleTypes &
+                                                    VK_EXTERNAL_FENCE_HANDLE_TYPE_SYNC_FD_BIT);
+         bool fenceReused = false;
++        bool trackFenceStatus = false;
+ 
+         *pFence = VK_NULL_HANDLE;
+ 
+@@ -3687,12 +3699,35 @@ class VkDecoderGlobalState::Impl {
+             if (*pFence != VK_NULL_HANDLE) {
+                 fenceReused = true;
+             }
++        } else if (mSnapshotState != SnapshotState::Loading && !exportFenceInfoPtr) {
++            std::lock_guard<std::mutex> lock(mMutex);
++            auto* deviceInfo = gfxstream::base::find(mDeviceInfo, device);
++            if (deviceInfo && deviceInfo->fenceStatus && deviceInfo->canExportSyncFdFence) {
++                trackFenceStatus = true;
++            }
+         }
+ 
+         if (*pFence == VK_NULL_HANDLE) {
+-            VkResult res = vk->vkCreateFence(device, &localCreateInfo, pAllocator, pFence);
+-            if (res != VK_SUCCESS) {
+-                return res;
++            VkResult res = VK_ERROR_INITIALIZATION_FAILED;
++            if (trackFenceStatus) {
++                VkExportFenceCreateInfo syncFdExportCI{
++                    VK_STRUCTURE_TYPE_EXPORT_FENCE_CREATE_INFO,
++                    localCreateInfo.pNext,
++                    VK_EXTERNAL_FENCE_HANDLE_TYPE_SYNC_FD_BIT,
++                };
++                VkFenceCreateInfo exportableCI = localCreateInfo;
++                exportableCI.pNext = &syncFdExportCI;
++                res = vk->vkCreateFence(device, &exportableCI, pAllocator, pFence);
++                if (res != VK_SUCCESS) {
++                    trackFenceStatus = false;
++                    *pFence = VK_NULL_HANDLE;
++                }
++            }
++            if (!trackFenceStatus) {
++                res = vk->vkCreateFence(device, &localCreateInfo, pAllocator, pFence);
++                if (res != VK_SUCCESS) {
++                    return res;
++                }
+             }
+         }
+ 
+@@ -3710,6 +3745,21 @@ class VkDecoderGlobalState::Impl {
+             *pFence = new_boxed_non_dispatchable_VkFence(*pFence);
+             fenceInfo.boxed = *pFence;
+             fenceInfo.external = exportSyncFd;
++            fenceInfo.statusSlot = -1;
++            fenceInfo.fenceStatus.reset();
++
++            if (trackFenceStatus) {
++                auto* deviceInfo = gfxstream::base::find(mDeviceInfo, device);
++                if (deviceInfo && deviceInfo->fenceStatus) {
++                    const bool signaled = (localCreateInfo.flags & VK_FENCE_CREATE_SIGNALED_BIT) != 0;
++                    const int32_t slot = deviceInfo->fenceStatus->allocSlot(
++                        reinterpret_cast<uint64_t>(*pFence), signaled);
++                    if (slot >= 0) {
++                        fenceInfo.statusSlot = slot;
++                        fenceInfo.fenceStatus = deviceInfo->fenceStatus;
++                    }
++                }
++            }
+ 
+             if (fenceReused) fenceInfo.resetGeneration();
+             if (localCreateInfo.flags & VK_FENCE_CREATE_SIGNALED_BIT)
+@@ -3765,14 +3815,26 @@ class VkDecoderGlobalState::Impl {
+                                  VkDevice boxed_device, VkFence fence) {
+         auto device = unbox_VkDevice(boxed_device);
+         auto vk = dispatch_VkDevice(boxed_device);
++        std::shared_ptr<FenceStatusTable> statusTable;
++        int32_t statusSlot = -1;
+         {
+             std::lock_guard<std::mutex> lock(mMutex);
+             auto* fenceInfo = gfxstream::base::find(mFenceInfo, fence);
+             if (!fenceInfo || !fenceInfo->boxed || fenceInfo->device != device)
+                 return VK_ERROR_DEVICE_LOST;
++            statusTable = fenceInfo->fenceStatus;
++            statusSlot = fenceInfo->statusSlot;
+         }
+ 
+-        return completeStaging(device, vk->vkGetFenceStatus(device, fence));
++        const VkResult status = vk->vkGetFenceStatus(device, fence);
++        if (statusTable && statusSlot >= 0) {
++            if (status == VK_SUCCESS) {
++                statusTable->completeCurrentGen(statusSlot);
++            } else if (status == VK_ERROR_DEVICE_LOST) {
++                statusTable->setFlag(gfxstream::fence_status::kFlagDeviceLost);
++            }
++        }
++        return completeStaging(device, status);
+     }
+ 
+     VkResult on_vkWaitForFences(gfxstream::base::BumpPool*, VkSnapshotApiCallHandle,
+@@ -3782,16 +3844,30 @@ class VkDecoderGlobalState::Impl {
+         auto vk = dispatch_VkDevice(boxed_device);
+ 
+         if (!fenceCount) return VK_SUCCESS;
++        std::shared_ptr<FenceStatusTable> statusTable;
++        std::vector<int32_t> trackedSlots;
+         {
+             std::lock_guard<std::mutex> lock(mMutex);
+             for (uint32_t i = 0; i < fenceCount; ++i) {
+                 auto* info = gfxstream::base::find(mFenceInfo, pFences[i]);
+                 if (!info || !info->boxed || info->device != device || info->vk != vk)
+                     return VK_ERROR_DEVICE_LOST;
++                if (info->fenceStatus && info->statusSlot >= 0) {
++                    statusTable = info->fenceStatus;
++                    trackedSlots.push_back(info->statusSlot);
++                }
+             }
+         }
+         // Ordinary Vulkan waits preserve the driver's wait-any / wait-all semantics.
+-        return completeStaging(device, vk->vkWaitForFences(device, fenceCount, pFences, waitAll, timeout));
++        const VkResult status = vk->vkWaitForFences(device, fenceCount, pFences, waitAll, timeout);
++        if (statusTable) {
++            if (status == VK_SUCCESS && (waitAll || fenceCount == 1)) {
++                for (int32_t slot : trackedSlots) statusTable->completeCurrentGen(slot);
++            } else if (status == VK_ERROR_DEVICE_LOST) {
++                statusTable->setFlag(gfxstream::fence_status::kFlagDeviceLost);
++            }
++        }
++        return completeStaging(device, status);
+     }
+ 
+     VkResult on_vkResetFences(gfxstream::base::BumpPool* pool, VkSnapshotApiCallHandle,
+@@ -3966,9 +4042,130 @@ class VkDecoderGlobalState::Impl {
+         return result;
+     }
+ 
++#ifdef __ANDROID__
++    VkResult setupFenceStatusTable(VkDevice boxed_device, uint32_t blobId) {
++        auto device = unbox_VkDevice(boxed_device);
++        std::lock_guard<std::mutex> lock(mMutex);
++        auto* deviceInfo = gfxstream::base::find(mDeviceInfo, device);
++        if (!deviceInfo) return VK_ERROR_DEVICE_LOST;
++        if (!deviceInfo->canExportSyncFdFence || !deviceInfo->virtioGpuContextId ||
++            deviceInfo->fenceStatus || useAndroidStaging() ||
++            mHasStagedBlobs.load(std::memory_order_acquire)) {
++            return VK_ERROR_FEATURE_NOT_PRESENT;
++        }
++        int dupFd = -1;
++        auto table = FenceStatusTable::create(
++            "vk-fence-status-" + std::to_string(sUniqueShmemId++), &dupFd);
++        if (!table || dupFd < 0) return VK_ERROR_OUT_OF_HOST_MEMORY;
++        if (!ExternalObjectManager::get()->addBlobDescriptorInfo(
++                *deviceInfo->virtioGpuContextId, blobId, dupFd, STREAM_HANDLE_TYPE_MEM_SHM,
++                MAP_CACHE_CACHED, std::nullopt)) {
++            table->stop();
++            return VK_ERROR_INVALID_EXTERNAL_HANDLE;
++        }
++        deviceInfo->fenceStatus = std::move(table);
++        GFXSTREAM_INFO("Enabled shared-memory GPU fence status table for VkDevice:%p (capacity=%u)",
++                       device, gfxstream::fence_status::kCapacity);
++        return VK_SUCCESS;
++    }
++
++    void trackSubmittedFenceWithTable(VulkanDispatch* vk, VkDevice device, VkFence fence,
++                                      VkResult submitResult,
++                                      const std::shared_ptr<FenceStatusTable>& table,
++                                      int32_t slot) {
++        if (!table || slot < 0) return;
++        if (submitResult != VK_SUCCESS) {
++            if (submitResult == VK_ERROR_DEVICE_LOST) {
++                table->setFlag(gfxstream::fence_status::kFlagDeviceLost);
++            } else {
++                table->markSlotFallback(slot);
++            }
++            return;
++        }
++        const uint64_t gen = table->beginSubmit(slot);
++        int syncFd = -1;
++        VkFenceGetFdInfoKHR getFdInfo{
++            VK_STRUCTURE_TYPE_FENCE_GET_FD_INFO_KHR,
++            nullptr,
++            fence,
++            VK_EXTERNAL_FENCE_HANDLE_TYPE_SYNC_FD_BIT,
++        };
++        const VkResult exportRes = vk->vkGetFenceFdKHR(device, &getFdInfo, &syncFd);
++        if (exportRes != VK_SUCCESS) {
++            if (exportRes == VK_ERROR_DEVICE_LOST) {
++                table->setFlag(gfxstream::fence_status::kFlagDeviceLost);
++            } else {
++                table->markSlotFallback(slot);
++            }
++            return;
++        }
++        // Copy export of SYNC_FD resets the source fence payload per Vulkan spec.
++        // Restore the fence's pending/signaled state with a temporary SYNC_FD import
++        // so vkWaitForFences / vkGetFenceStatus / DeviceOpTracker stay 100% intact.
++        if (syncFd < 0) {
++            VkImportFenceFdInfoKHR importInfo{
++                VK_STRUCTURE_TYPE_IMPORT_FENCE_FD_INFO_KHR,
++                nullptr,
++                fence,
++                VK_FENCE_IMPORT_TEMPORARY_BIT,
++                VK_EXTERNAL_FENCE_HANDLE_TYPE_SYNC_FD_BIT,
++                -1,
++            };
++            const VkResult impRes = vk->vkImportFenceFdKHR(device, &importInfo);
++            if (impRes == VK_ERROR_DEVICE_LOST) {
++                table->setFlag(gfxstream::fence_status::kFlagDeviceLost);
++                return;
++            }
++            table->advanceCompleted(slot, gen);
++            return;
++        }
++        const int dupFd = fcntl(syncFd, F_DUPFD_CLOEXEC, 0);
++        if (dupFd < 0) {
++            VkImportFenceFdInfoKHR restoreInfo{
++                VK_STRUCTURE_TYPE_IMPORT_FENCE_FD_INFO_KHR,
++                nullptr,
++                fence,
++                VK_FENCE_IMPORT_TEMPORARY_BIT,
++                VK_EXTERNAL_FENCE_HANDLE_TYPE_SYNC_FD_BIT,
++                syncFd,
++            };
++            if (vk->vkImportFenceFdKHR(device, &restoreInfo) != VK_SUCCESS) {
++                close(syncFd);
++            }
++            table->markSlotFallback(slot);
++            return;
++        }
++        VkImportFenceFdInfoKHR importInfo{
++            VK_STRUCTURE_TYPE_IMPORT_FENCE_FD_INFO_KHR,
++            nullptr,
++            fence,
++            VK_FENCE_IMPORT_TEMPORARY_BIT,
++            VK_EXTERNAL_FENCE_HANDLE_TYPE_SYNC_FD_BIT,
++            dupFd,
++        };
++        const VkResult impRes = vk->vkImportFenceFdKHR(device, &importInfo);
++        if (impRes != VK_SUCCESS) {
++            close(dupFd);
++            close(syncFd);
++            if (impRes == VK_ERROR_DEVICE_LOST) {
++                table->setFlag(gfxstream::fence_status::kFlagDeviceLost);
++            } else {
++                table->markSlotFallback(slot);
++            }
++            return;
++        }
++        table->watchSyncFd(slot, gen, syncFd);
++    }
++#endif
++
+     VkResult on_vkGetSemaphoreGOOGLE(gfxstream::base::BumpPool* pool, VkSnapshotApiCallHandle,
+                                      VkDevice boxed_device, VkSemaphore semaphore,
+                                      uint64_t syncId) {
++#ifdef __ANDROID__
++        if (semaphore == VK_NULL_HANDLE && gfxstream::fence_status::isSetupId(syncId)) {
++            return setupFenceStatusTable(boxed_device, gfxstream::fence_status::setupBlobId(syncId));
++        }
++#endif
+         if (!m_vkEmulation->getFeatures().VulkanExternalSync.enabled()) {
+             return VK_ERROR_FEATURE_NOT_PRESENT;
+         }
+@@ -4212,9 +4409,15 @@ class VkDecoderGlobalState::Impl {
+                         }
+ 
+                         const auto submittedFence = pendingSubmitCall->mFence;
+-                        if (res == VK_SUCCESS) {
+-                            if (auto* info = gfxstream::base::find(mFenceInfo, submittedFence))
+-                                info->generation->submit();
++                        if (auto* info = gfxstream::base::find(mFenceInfo, submittedFence)) {
++#ifdef __ANDROID__
++                            if (info->fenceStatus && info->statusSlot >= 0) {
++                                trackSubmittedFenceWithTable(deviceDispatch, info->device,
++                                                             submittedFence, res,
++                                                             info->fenceStatus, info->statusSlot);
++                            }
++#endif
++                            if (res == VK_SUCCESS) info->generation->submit();
+                         }
+                         call_iter = pendingCalls.erase(call_iter);
+ 
+@@ -4271,6 +4474,11 @@ class VkDecoderGlobalState::Impl {
+                                                      const VkAllocationCallbacks* pAllocator,
+                                                      bool allowExternalFenceRecycling) {
+         fenceInfo.generation->retire();
++        if (fenceInfo.fenceStatus && fenceInfo.statusSlot >= 0) {
++            fenceInfo.fenceStatus->releaseSlot(fenceInfo.statusSlot);
++            fenceInfo.statusSlot = -1;
++            fenceInfo.fenceStatus.reset();
++        }
+         const bool alreadyPooled = !fenceInfo.boxed;
+         fenceInfo.boxed = VK_NULL_HANDLE;
+ 
+@@ -6831,6 +7039,9 @@ class VkDecoderGlobalState::Impl {
+             if (fenceInfo != nullptr) {
+                 fenceInfo->latestUse = aniCompletedWaitable;
+                 fenceInfo->generation->submit(aniCompletedWaitable);
++                if (fenceInfo->fenceStatus && fenceInfo->statusSlot >= 0) {
++                    fenceInfo->fenceStatus->markSlotFallback(fenceInfo->statusSlot);
++                }
+             }
+         }
+ 
+@@ -7011,6 +7222,9 @@ class VkDecoderGlobalState::Impl {
+                 staging->size = info->size;
+                 info->staging = std::move(staging);
+                 mHasStagedBlobs.store(true, std::memory_order_release);
++                if (deviceInfo->fenceStatus) {
++                    deviceInfo->fenceStatus->setFlag(gfxstream::fence_status::kFlagNeedsStaging);
++                }
+             }
+             const int fd = fcntl(info->sharedMemory->getFd(), F_DUPFD_CLOEXEC, 0);
+             if (fd < 0) return VK_ERROR_OUT_OF_HOST_MEMORY;
+@@ -7573,6 +7787,8 @@ class VkDecoderGlobalState::Impl {
+         PhysicalQueuePendingOps* pendingOps = nullptr;
+         bool sharedQueue = false;
+         DeviceOpTracker* deviceOpTracker = nullptr;
++        std::shared_ptr<FenceStatusTable> fenceStatusTable;
++        int32_t fenceStatusSlot = -1;
+ 
+         {
+             std::lock_guard<std::mutex> lock(mMutex);
+@@ -7632,6 +7848,14 @@ class VkDecoderGlobalState::Impl {
+ 
+             deviceOpTracker = deviceInfo->deviceOpTracker.get();
+ 
++            if (fence != VK_NULL_HANDLE) {
++                auto* fenceInfo = gfxstream::base::find(mFenceInfo, fence);
++                if (fenceInfo && fenceInfo->fenceStatus && fenceInfo->statusSlot >= 0) {
++                    fenceStatusTable = fenceInfo->fenceStatus;
++                    fenceStatusSlot = fenceInfo->statusSlot;
++                }
++            }
++
+             if (mRenderDocWithMultipleVkInstances && m_vkEmulation->supportsFrameBoundary()) {
+                 // Check if this is a frame boundary submission, only the first submit call
+                 // will be searched to initiate the frame delimiter on renderdoc capture
+@@ -7703,6 +7927,12 @@ class VkDecoderGlobalState::Impl {
+             std::lock_guard<std::mutex> queueLock(*queueMutex);
+             if (canDispatch) {
+                 auto result = dispatchVkQueueSubmit(vk, queue, submitCount, pSubmits, usedFence);
++#ifdef __ANDROID__
++                if (fenceStatusTable && fenceStatusSlot >= 0) {
++                    trackSubmittedFenceWithTable(vk, device, fence, result,
++                                                 fenceStatusTable, fenceStatusSlot);
++                }
++#endif
+                 if (result != VK_SUCCESS) {
+                     GFXSTREAM_WARNING("dispatchVkQueueSubmit failed: %s [%d]", string_VkResult(result),
+                                     result);
+@@ -9310,6 +9540,14 @@ class VkDecoderGlobalState::Impl {
+     }
+ 
+     void on_DeviceLost() {
++        {
++            std::lock_guard<std::mutex> lock(mMutex);
++            for (auto& [dev, info] : mDeviceInfo) {
++                if (info.fenceStatus) {
++                    info.fenceStatus->setFlag(gfxstream::fence_status::kFlagDeviceLost);
++                }
++            }
++        }
+         m_vkEmulation->getDeviceLostHelper().onDeviceLost();
+         GFXSTREAM_FATAL("Encountered device lost.");
+     }
+@@ -9681,6 +9919,10 @@ class VkDecoderGlobalState::Impl {
+             VK_KHR_EXTERNAL_SEMAPHORE_WIN32_EXTENSION_NAME,
+ #elif defined(__QNX__) || defined(__unix__)
+             VK_KHR_EXTERNAL_SEMAPHORE_FD_EXTENSION_NAME,
++#if defined(__ANDROID__)
++            VK_KHR_EXTERNAL_FENCE_EXTENSION_NAME,
++            VK_KHR_EXTERNAL_FENCE_FD_EXTENSION_NAME,
++#endif
+ #endif
+         };
+ 
+@@ -9702,7 +9944,9 @@ class VkDecoderGlobalState::Impl {
+ 
+         // Enable all the device extensions that should always be enabled on the host (if available)
+         for (auto extName : hostAlwaysDeviceExtensions) {
+-            if (hasDeviceExtension(properties, extName)) {
++            if (hasDeviceExtension(properties, extName) &&
++                std::none_of(res.begin(), res.end(),
++                             [extName](const char* existing) { return !strcmp(existing, extName); })) {
+                 res.push_back(extName);
+             }
+         }
+@@ -9851,6 +10095,13 @@ class VkDecoderGlobalState::Impl {
+             VK_EXTERNAL_FENCE_HANDLE_TYPE_SYNC_FD_BIT,
+         };
+ 
++        auto getFenceProps = vk->vkGetPhysicalDeviceExternalFenceProperties
++                                 ? vk->vkGetPhysicalDeviceExternalFenceProperties
++                                 : vk->vkGetPhysicalDeviceExternalFencePropertiesKHR;
++        if (!getFenceProps) {
++            return;
++        }
++
+         for (auto handleType : handleTypes) {
+             VkExternalFenceProperties externalFenceProps;
+             externalFenceProps.sType = VK_STRUCTURE_TYPE_EXTERNAL_FENCE_PROPERTIES;
+@@ -9859,8 +10110,7 @@ class VkDecoderGlobalState::Impl {
+             VkPhysicalDeviceExternalFenceInfo externalFenceInfo = {
+                 VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_EXTERNAL_FENCE_INFO, nullptr, handleType};
+ 
+-            vk->vkGetPhysicalDeviceExternalFenceProperties(physicalDevice, &externalFenceInfo,
+-                                                           &externalFenceProps);
++            getFenceProps(physicalDevice, &externalFenceInfo, &externalFenceProps);
+ 
+             if ((externalFenceProps.externalFenceFeatures &
+                  (VK_EXTERNAL_FENCE_FEATURE_IMPORTABLE_BIT)) == 0) {
+diff --git a/host/vulkan/vk_decoder_internal_structs.h b/host/vulkan/vk_decoder_internal_structs.h
+index a63bcd2..7162eac 100644
+--- a/host/vulkan/vk_decoder_internal_structs.h
++++ b/host/vulkan/vk_decoder_internal_structs.h
+@@ -33,6 +33,7 @@
+ 
+ #include "debug_utils_helper.h"
+ #include "device_op_tracker.h"
++#include "fence_status_table.h"
+ #include "handle.h"
+ #include "vk_emulated_physical_device_memory.h"
+ #include "vk_emulated_physical_device_queue.h"
+@@ -259,6 +260,8 @@ struct DeviceInfo {
+     std::unique_ptr<GpuDecompressionPipelineManager> decompPipelines = nullptr;
+     DeviceOpTrackerPtr deviceOpTracker = nullptr;
+     std::optional<uint32_t> virtioGpuContextId;
++    bool canExportSyncFdFence = false;
++    std::shared_ptr<FenceStatusTable> fenceStatus;
+ 
+     bool needEmulatedDecompression(VkFormat format) {
+         return (emulateTextureEtc2 && isEtc2(format)) ||
+@@ -464,6 +467,8 @@ struct FenceInfo {
+     }
+ 
+     bool external = false;
++    int32_t statusSlot = -1;
++    std::shared_ptr<FenceStatusTable> fenceStatus;
+ 
+     // If this fence was used in an additional host operation that must be waited
+     // upon before destruction (e.g. as part of a vkAcquireImageANDROID() call),

@@ -37,7 +37,7 @@ static uint32_t stub_lo_of(uint64_t a) { return (uint32_t)(a & 0xffffffffu); }
 static uint32_t stub_hi_of(uint64_t a) { return (uint32_t)(a >> 32); }
 
 /* Leaf actions of the NR search tree. */
-enum leaf_kind { LEAF_PLAIN, LEAF_CLOSE, LEAF_FCNTL, LEAF_CLONE, LEAF_SIGMASK, LEAF_MMAP };
+enum leaf_kind { LEAF_PLAIN, LEAF_CLOSE, LEAF_FCNTL, LEAF_IOCTL, LEAF_CLONE, LEAF_SIGMASK, LEAF_MMAP };
 
 struct build_ctx {
 	struct sock_filter *prog;
@@ -58,6 +58,7 @@ static enum leaf_kind leaf_kind(const struct build_ctx *c, int nr)
 	if (nr == TAWC_SYS_clone) return LEAF_CLONE;
 	if (nr == TAWC_SYS_close && c->close_floor > 0) return LEAF_CLOSE;
 	if (nr == TAWC_SYS_fcntl && c->close_floor > 0) return LEAF_FCNTL;
+	if (nr == TAWC_SYS_ioctl && c->close_floor > 0) return LEAF_IOCTL;
 	if (nr == TAWC_SYS_mmap && c->close_floor > 0) return LEAF_MMAP;
 	if (nr == TAWC_SYS_rt_sigprocmask) return LEAF_SIGMASK;
 	return LEAF_PLAIN;
@@ -69,6 +70,7 @@ static size_t action_len(enum leaf_kind k)
 	switch (k) {
 	case LEAF_CLOSE: return 4;  /* LD a0, JGE, JA ipcheck, RET ALLOW */
 	case LEAF_FCNTL: return 7;  /* + LD a1, JEQ, JEQ */
+	case LEAF_IOCTL: return 15; /* LD a1, 4xTC*S2, AND 0xff00, 5xtype, LD a0, JGE, JA, ALLOW */
 	case LEAF_CLONE: return 4;  /* LD a0, JSET, RET ALLOW, JA ipcheck */
 	case LEAF_SIGMASK: return 8;
 	case LEAF_MMAP:  return 5;  /* LD a4, JGE, JEQ -1, JA ipcheck, RET ALLOW */
@@ -137,6 +139,43 @@ static int emit_tree(struct build_ctx *c, size_t lo, size_t hi)
 						1033 /*F_ADD_SEALS*/, 1, 0)) ||
 				    !emit(c, (struct sock_filter)TAWC_BPF_J(BPF_JMP | BPF_JEQ | BPF_K,
 						1034 /*F_GET_SEALS*/, 0, 1)) ||
+				    !emit_ja_ipcheck(c) ||
+				    !emit(c, (struct sock_filter)TAWC_BPF_S(BPF_RET | BPF_K, SECCOMP_RET_ALLOW)))
+					return 0;
+				break;
+			case LEAF_IOCTL:
+				/* handle_ioctl only intercepts:
+				 *   - TCGETS2/TCSETS2/TCSETSW2/TCSETSF2 fallback
+				 *   - binder ('b' == 0x62) on fd >= close_floor
+				 *   - dma_heap ('H' == 0x48) and ION ('I' == 0x49)
+				 *   - gamepad ('E' == 0x45)
+				 *   - netemu SIOC* (0x89xx)
+				 * High-frequency ioctls (SYNC_IOC_*, DMA_BUF_IOCTL_SYNC
+				 * on normal fds < floor, ashmem, FIONREAD/TIOCGWINSZ,
+				 * DRM/GPU) run natively without SIGSYS round-trips. */
+				if (!emit(c, (struct sock_filter)TAWC_BPF_S(BPF_LD | BPF_W | BPF_ABS, 24)) ||
+				    !emit(c, (struct sock_filter)TAWC_BPF_J(BPF_JMP | BPF_JEQ | BPF_K,
+						0x802C542Au /*TCGETS2*/, 11, 0)) ||
+				    !emit(c, (struct sock_filter)TAWC_BPF_J(BPF_JMP | BPF_JEQ | BPF_K,
+						0x402C542Bu /*TCSETS2*/, 10, 0)) ||
+				    !emit(c, (struct sock_filter)TAWC_BPF_J(BPF_JMP | BPF_JEQ | BPF_K,
+						0x402C542Cu /*TCSETSW2*/, 9, 0)) ||
+				    !emit(c, (struct sock_filter)TAWC_BPF_J(BPF_JMP | BPF_JEQ | BPF_K,
+						0x402C542Du /*TCSETSF2*/, 8, 0)) ||
+				    !emit(c, (struct sock_filter)TAWC_BPF_S(BPF_ALU | BPF_AND | BPF_K, 0xFF00u)) ||
+				    !emit(c, (struct sock_filter)TAWC_BPF_J(BPF_JMP | BPF_JEQ | BPF_K,
+						0x6200u /*'b'*/, 4, 0)) ||
+				    !emit(c, (struct sock_filter)TAWC_BPF_J(BPF_JMP | BPF_JEQ | BPF_K,
+						0x4800u /*'H'*/, 5, 0)) ||
+				    !emit(c, (struct sock_filter)TAWC_BPF_J(BPF_JMP | BPF_JEQ | BPF_K,
+						0x4900u /*'I'*/, 4, 0)) ||
+				    !emit(c, (struct sock_filter)TAWC_BPF_J(BPF_JMP | BPF_JEQ | BPF_K,
+						0x4500u /*'E'*/, 3, 0)) ||
+				    !emit(c, (struct sock_filter)TAWC_BPF_J(BPF_JMP | BPF_JEQ | BPF_K,
+						0x8900u /*SIOC**/, 2, 3)) ||
+				    !emit(c, (struct sock_filter)TAWC_BPF_S(BPF_LD | BPF_W | BPF_ABS, 16)) ||
+				    !emit(c, (struct sock_filter)TAWC_BPF_J(BPF_JMP | BPF_JGE | BPF_K,
+						(uint32_t)c->close_floor, 0, 1)) ||
 				    !emit_ja_ipcheck(c) ||
 				    !emit(c, (struct sock_filter)TAWC_BPF_S(BPF_RET | BPF_K, SECCOMP_RET_ALLOW)))
 					return 0;

@@ -401,8 +401,9 @@ static struct thread_slot *get_thread(struct binder_slot *s)
 {
 	int index = (int)(s - g_binders) + 1;
 	int tid = (int)TAWC_RAW(TAWC_SYS_gettid, 0, 0, 0, 0, 0, 0);
-	for (int i = 0; i < MAX_THREADS; i++) {
-		struct thread_slot *t = &g_threads[i];
+	unsigned base = ((unsigned)tid * 2654435761u) & (MAX_THREADS - 1);
+	for (unsigned k = 0; k < MAX_THREADS; k++) {
+		struct thread_slot *t = &g_threads[(base + k) & (MAX_THREADS - 1)];
 		if (__atomic_load_n(&t->binder, __ATOMIC_ACQUIRE) == index && t->tid == tid) return t;
 	}
 
@@ -411,8 +412,8 @@ static struct thread_slot *get_thread(struct binder_slot *s)
 	long pid = tawc_getpid();
 	struct thread_slot *slot = 0;
 	lock();
-	for (int i = 0; i < MAX_THREADS; i++) {
-		struct thread_slot *t = &g_threads[i];
+	for (unsigned k = 0; k < MAX_THREADS; k++) {
+		struct thread_slot *t = &g_threads[(base + k) & (MAX_THREADS - 1)];
 		if (t->binder > 0 && TAWC_RAW(TAWC_SYS_tgkill, pid, t->tid, 0, 0, 0, 0) == TAWC_ESRCH)
 			free_thread_locked(t);
 		if (!t->binder && !slot) slot = t;
