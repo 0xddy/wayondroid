@@ -1,0 +1,45 @@
+From: OpenDroid
+Origin: own
+
+Publish ordered packets before handle cleanup can block on the resource tracker.
+
+diff --git a/src/gfxstream/codegen/scripts/cereal/encoder.py b/src/gfxstream/codegen/scripts/cereal/encoder.py
+--- a/src/gfxstream/codegen/scripts/cereal/encoder.py
++++ b/src/gfxstream/codegen/scripts/cereal/encoder.py
+@@ -403,26 +403,20 @@
+ def emit_post(typeInfo, api, cgen):
+     encodingParams = EncodingParameters(api)
+
++    # A fire-and-forget packet already owns a process-wide sequence number.
++    # Publish it before unregistering handles or invoking tracker callbacks.
++    # They can take mLock while a submitter holding mLock waits for the host
++    # to consume this packet. Reply-bearing calls flush when reading the reply.
++    needs_flush = (api.name in ENCODER_EXPLICIT_FLUSHED_APIS or
++                   (not is_cmdbuf_dispatch(api) and api.getRetTypeExpr() == "void"
++                    and not encodingParams.toRead))
++    if needs_flush:
++        cgen.stmt("stream->flush()")
++
+     emit_custom_resource_postprocess(typeInfo, api, cgen)
+
+     for p in encodingParams.toDestroy:
+         emit_handlemap_destroy(typeInfo, p, cgen)
+-
+-    doSeqno = True
+-    if is_cmdbuf_dispatch(api):
+-        doSeqno = False
+-
+-    retType = api.getRetTypeExpr()
+-
+-    if api.name in ENCODER_EXPLICIT_FLUSHED_APIS:
+-        cgen.stmt("stream->flush()");
+-        return
+-
+-    if doSeqno:
+-        if retType == "void":
+-            encodingParams = EncodingParameters(api)
+-            if 0 == len(encodingParams.toRead):
+-                cgen.stmt("stream->flush()");
+
+ def emit_pool_free(cgen):
+     cgen.stmt("++encodeCount")

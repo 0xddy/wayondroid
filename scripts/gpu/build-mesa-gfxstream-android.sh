@@ -5,24 +5,35 @@
 # cargo static library (Mesa patches 01/02, from TAWC).
 #
 # Usage: scripts/gpu/build-mesa-gfxstream-android.sh [--clean]
+# Or pass --prepared MESA GFXSTREAM OUT NDK for isolated, patched source
+# trees. In this mode do not fetch or reset either checkout.
 # Output: build/mesa-android-aarch64/vulkan.gfxstream.so
 set -euo pipefail
 SCRIPT_DIR="$(cd "$(dirname "$0")" && pwd)"
 REPO_DIR="$(cd "$SCRIPT_DIR/../.." && pwd)"
 source "$REPO_DIR/scripts/lib/deps.sh"
 
-CLEAN=0
-for arg in "$@"; do
-    case "$arg" in
-        --clean) CLEAN=1 ;;
-        *) echo "ERROR: unknown arg: $arg" >&2; exit 1 ;;
+if [[ ${1:-} == --prepared && $# == 5 ]]; then
+    MESA_DIR="$2"
+    GFXSTREAM_DIR="$3"
+    OUT_DIR="$4"
+    NDK_DIR="$5"
+else
+    OUT_DIR="$REPO_DIR/build/mesa-android-aarch64"
+    case "$*" in
+        --clean) rm -rf "$OUT_DIR" ;;
+        "") ;;
+        *) echo "ERROR: unexpected arguments: $*" >&2; exit 1 ;;
     esac
-done
-
-ANDROID_HOME="${ANDROID_HOME:-$HOME/Android/Sdk}"
-NDK_DIR="$(ls -d "$ANDROID_HOME"/ndk/* 2>/dev/null | sort -V | tail -1)"
-[ -d "$NDK_DIR" ] || { echo "ERROR: no NDK at $ANDROID_HOME/ndk/*" >&2; exit 1; }
-NDK_BIN="$NDK_DIR/toolchains/llvm/prebuilt/linux-x86_64/bin"
+    ANDROID_HOME="${ANDROID_HOME:-$HOME/Android/Sdk}"
+    NDK_DIR="$(ls -d "$ANDROID_HOME"/ndk/* 2>/dev/null | sort -V | tail -1)"
+    MESA_DIR="$(dep_dir mesa)"
+    dep_apply_patches mesa "$REPO_DIR/deps/mesa-patches/mesa"
+    GFXSTREAM_DIR="$(dep_dir gfxstream)"
+    dep_ensure gfxstream
+fi
+[ -d "$NDK_DIR" ] || { echo "ERROR: no NDK at $NDK_DIR" >&2; exit 1; }
+NDK_BIN="$(echo "$NDK_DIR"/toolchains/llvm/prebuilt/*/bin)"
 # The guest is Android 13
 API=33
 TRIPLE=aarch64-linux-android
@@ -34,26 +45,18 @@ for tool in meson ninja pkg-config cargo; do
     command -v "$tool" >/dev/null || { echo "ERROR: '$tool' not on PATH" >&2; exit 1; }
 done
 
-MESA_DIR="$(dep_dir mesa)"
-dep_apply_patches mesa "$REPO_DIR/deps/mesa-patches/mesa"
-GFXSTREAM_DIR="$(dep_dir gfxstream)"
-dep_ensure gfxstream
-
-OUT_DIR="$REPO_DIR/build/mesa-android-aarch64"
 BUILD_DIR="$OUT_DIR/build"
 PC_DIR="$OUT_DIR/pkgconfig"
 CARGO_DIR="$OUT_DIR/cargo"
 SHIM_DIR="$OUT_DIR/include-shims"
-[ "$CLEAN" = 1 ] && rm -rf "$OUT_DIR"
-mkdir -p "$PC_DIR" "$CARGO_DIR/.cargo" "$SHIM_DIR"
+mkdir -p "$PC_DIR" "$CARGO_DIR" "$SHIM_DIR"
 
 # ── kumquat FFI ──
-cat >"$CARGO_DIR/.cargo/config.toml" <<EOF
-[target.${RUST_TARGET}]
-linker = "$CC"
-EOF
-( cd "$MESA_DIR" && CARGO_TARGET_DIR="$CARGO_DIR/target" CARGO_HOME="$CARGO_DIR" \
-    cargo build -p virtgpu_kumquat_ffi --target="$RUST_TARGET" --release )
+if [[ ! -e "$MESA_DIR/Cargo.lock" ]]; then
+    cp "$REPO_DIR/deps/mesa-patches/Cargo.lock" "$MESA_DIR/Cargo.lock"
+fi
+( cd "$MESA_DIR" && CARGO_TARGET_DIR="$CARGO_DIR/target" CARGO_TARGET_AARCH64_LINUX_ANDROID_LINKER="$CC" \
+    cargo build --locked -p virtgpu_kumquat_ffi --target="$RUST_TARGET" --release )
 FFI_A="$CARGO_DIR/target/$RUST_TARGET/release/libvirtgpu_kumquat_ffi.a"
 FFI_INC="$MESA_DIR/src/virtio/virtgpu_kumquat_ffi/include"
 cat >"$PC_DIR/virtgpu_kumquat_ffi.pc" <<EOF
@@ -97,7 +100,8 @@ pkg_config_libdir = '$PC_DIR'
 c_args = ['-Wno-error=nonnull', '-DANDROID=1']
 cpp_args = ['-Wno-error=nonnull', '-DANDROID=1']
 # The guest has no libc++_shared
-cpp_link_args = ['-static-libstdc++']
+c_link_args = ['-Wl,-z,max-page-size=16384']
+cpp_link_args = ['-static-libstdc++', '-Wl,-z,max-page-size=16384']
 
 [host_machine]
 system = 'android'
@@ -119,7 +123,7 @@ if [ ! -f "$BUILD_DIR/build.ninja" ]; then
         -Dallow-fallback-for=libdrm -Dlibdrm:intel=disabled -Dlibdrm:radeon=disabled -Dlibdrm:amdgpu=disabled -Dlibdrm:nouveau=disabled -Dlibdrm:vmwgfx=disabled -Dlibdrm:tests=false \
         --buildtype release -Ddefault_library=shared
 fi
-ninja -C "$BUILD_DIR" src/gfxstream/guest/vulkan/libvulkan_gfxstream.so
+ninja -j6 -C "$BUILD_DIR" src/gfxstream/guest/vulkan/libvulkan_gfxstream.so
 cp "$BUILD_DIR/src/gfxstream/guest/vulkan/libvulkan_gfxstream.so" "$OUT_DIR/vulkan.gfxstream.so"
 "$NDK_BIN/llvm-strip" "$OUT_DIR/vulkan.gfxstream.so"
 ls -la "$OUT_DIR/vulkan.gfxstream.so"
