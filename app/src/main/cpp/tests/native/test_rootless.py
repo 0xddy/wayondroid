@@ -374,7 +374,7 @@ def main():
     ok, text = h.call("exec", name, "5000", "sh", "-c", "exit 7")
     check(ok and text.startswith("exit=7"), "exec exit code: " + repr(text))
     ok, text = h.call("exec", name, "300", "sleep", "5")
-    check(ok and text.startswith("exit=-1"), "exec timeout: " + repr(text))
+    check(ok and text.startswith("exit=timeout\n"), "exec timeout: " + repr(text))
     ok, text = h.call("apps", name)
     check(ok and text == "com.android.settings\tcom.android.settings\ncom.example.app\tcom.example.app\n", "apps: " + repr(text))
     ok, text = h.call("launch", name, "com.example.app")
