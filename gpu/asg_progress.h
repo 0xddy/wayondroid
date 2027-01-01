@@ -57,15 +57,48 @@ inline int64_t nowNs() {
     return int64_t(ts.tv_sec) * 1000000000 + ts.tv_nsec;
 }
 
-// Adjacent synchronous Vulkan operations often finish within a scheduler
-// handoff. Bound the active part by both time and iterations.
+// A miss means the peer made no progress during the active wait. Avoid
+// training on the duration of a subsequent sleep: it includes scheduler
+// delay. Two consecutive misses halve the budget. A hit restores two
+// levels, and an occasional full window detects a change in workload.
+class SpinHistory {
+public:
+    constexpr int64_t budget(int64_t ceiling) const {
+        return misses_ == 15 ? ceiling : ceiling >> shift_;
+    }
+
+    void record(bool hit) {
+        if (hit) {
+            shift_ = shift_ > 2 ? shift_ - 2 : 0;
+            misses_ = 0;
+        } else {
+            misses_ = (misses_ + 1) & 15;
+            if ((misses_ & 1) == 0 && shift_ < 4) ++shift_;
+        }
+    }
+
+private:
+    uint8_t shift_ = 0;
+    uint8_t misses_ = 0;
+};
+
+// One history per worker and predicate type. The call sites use distinct
+// lambdas so a blocked upload cannot shorten the reply or idle budget.
+// No metrics or new fields are written to the peer's shared cache line.
 template<class Predicate>
-inline bool spinUntil(Predicate progressed, int64_t budgetNs = 48000) {
-    const auto limit = nowNs() + budgetNs;
+inline bool spinUntil(Predicate progressed, int64_t ceilingNs = 48000) {
+    static thread_local SpinHistory history;
+    const auto limit = nowNs() + history.budget(ceilingNs);
     for (int batch = 0; batch < 512; ++batch) {
-        for (int i = 0; i < 32; ++i) if (progressed()) return true;
+        for (int i = 0; i < 32; ++i) {
+            if (progressed()) {
+                history.record(true);
+                return true;
+            }
+        }
         if (nowNs() >= limit) break;
     }
+    history.record(false);
     return false;
 }
 
