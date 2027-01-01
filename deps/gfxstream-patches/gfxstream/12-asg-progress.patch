@@ -48,7 +48,7 @@
 -                }
 -            }
 +            if (__atomic_load_n(mContext.host_state, __ATOMIC_ACQUIRE) == ASG_HOST_STATE_EXIT ||
-+                mShouldExit || mContext.ring_config->in_error) return sent;
++                mShouldExit || __atomic_load_n(&mContext.ring_config->in_error, __ATOMIC_ACQUIRE)) return sent;
 +            asg_progress::wait(replies.ring->unused1[0], [&] {
 +                return ring_buffer_available_write(replies.ring, &replies.view) != 0;
 +            });
@@ -76,7 +76,7 @@
      uint32_t ringLargeXferAvailable = 0;
 
 -    const uint32_t maxSpins = 30;
-+    const uint32_t maxSpins = 64;
++    const uint32_t maxSpins = 4;
      uint32_t spins = 0;
      bool inLargeXfer = true;
 
@@ -85,15 +85,19 @@
 
      while (count < wanted) {
 
-@@ -162,7 +150,7 @@
+@@ -162,9 +150,9 @@
              break;
          }
 
 -        *(mContext.host_state) = ASG_HOST_STATE_CAN_CONSUME;
+-
+-        if (mShouldExit) {
 +        __atomic_store_n(mContext.host_state, ASG_HOST_STATE_CAN_CONSUME, __ATOMIC_RELEASE);
-
-         if (mShouldExit) {
++
++        if (mShouldExit || __atomic_load_n(&mContext.ring_config->in_error, __ATOMIC_ACQUIRE)) {
              return nullptr;
+         }
+
 @@ -199,15 +187,21 @@
                      //     transferMode);
                      break;
@@ -116,7 +120,7 @@
                  continue;
              }
 
-@@ -216,7 +210,7 @@
+@@ -216,13 +210,13 @@
              }
 
              if (++spins < maxSpins) {
@@ -125,11 +129,23 @@
                  continue;
              } else {
                  spins = 0;
-@@ -232,18 +226,23 @@
+             }
+
+-            if (mShouldExit) {
++            if (mShouldExit || __atomic_load_n(&mContext.ring_config->in_error, __ATOMIC_ACQUIRE)) {
+                 return nullptr;
+             }
+
+@@ -232,18 +226,28 @@
 
              ++mUnavailableReadCount;
              if (mUnavailableReadCount >= kMaxUnavailableReads) {
 -                *(mContext.host_state) = ASG_HOST_STATE_NEED_NOTIFY;
++                if (asg_progress::spinUntil([&] {
++                    return ring_buffer_available_read(mContext.to_host, nullptr) ||
++                           ring_buffer_available_read(mContext.to_host_large_xfer.ring,
++                                                      &mContext.to_host_large_xfer.view);
++                })) continue;
 +                // Publish before the final empty check. The producer either
 +                // sees NEED_NOTIFY or its write is visible to this consumer.
 +                __atomic_store_n(mContext.host_state, ASG_HOST_STATE_NEED_NOTIFY, __ATOMIC_SEQ_CST);
@@ -152,11 +168,101 @@
                              mShouldExit = true;
                              break;
                          }
-@@ -270,6 +269,6 @@
+@@ -270,7 +274,7 @@
      ++mXmits;
      mTotalRecv += count;
 
 -    *(mContext.host_state) = ASG_HOST_STATE_RENDERING;
 +    __atomic_store_n(mContext.host_state, ASG_HOST_STATE_RENDERING, __ATOMIC_RELEASE);
      return (const unsigned char*)buf;
+ }
+
+--- a/host/address_space/address_space_graphics.cpp
++++ b/host/address_space/address_space_graphics.cpp
+@@ -14,6 +14,7 @@
+
+ #include "gfxstream/host/address_space_graphics.h"
+
++#include "../asg_progress.h"
+ #include <memory>
+ #include <optional>
+
+@@ -558,10 +559,27 @@
+     }
+ }
+
++// A control message and a direct guest wakeup must both release a
++// consumer sleeping on the shared word, including shutdown and snapshots.
++static void wakeConsumer(char* storage) {
++    if (storage) asg_progress::signal(reinterpret_cast<ring_buffer*>(storage)->unused0[0]);
++}
++
+ AddressSpaceGraphicsContext::~AddressSpaceGraphicsContext() {
+     if (mCurrentConsumer) {
+         mExiting = 1;
+-        mConsumerMessages.send(ConsumerCommand::Exit);
++        if (mVirtioGpuInfo && mRingAllocation.buffer &&
++            asg_progress::supported(reinterpret_cast<ring_buffer*>(mRingAllocation.buffer)->unused1[0])) {
++            auto* ring = reinterpret_cast<ring_buffer*>(mRingAllocation.buffer);
++            auto* config = reinterpret_cast<asg_ring_config*>(ring->config);
++            __atomic_store_n(&config->in_error, 1u, __ATOMIC_RELEASE);
++            // A full queue already has a wakeup. The consumer will
++            // see in_error even when the nonblocking send fails.
++            mConsumerMessages.trySend(ConsumerCommand::Exit);
++        } else {
++            mConsumerMessages.send(ConsumerCommand::Exit);
++        }
++        wakeConsumer(mRingAllocation.buffer);
+         mConsumerInterface.destroy(mCurrentConsumer);
+     }
+
+@@ -611,6 +629,7 @@
+     }
+     case ASG_NOTIFY_AVAILABLE:
+         mConsumerMessages.trySend(ConsumerCommand::Wakeup);
++        wakeConsumer(mRingAllocation.buffer);
+         info->metadata = 0;
+         break;
+     case ASG_GET_CONFIG:
+@@ -621,7 +640,24 @@
+
+ AsgOnUnavailableReadStatus AddressSpaceGraphicsContext::onUnavailableRead() {
+     ConsumerCommand cmd;
+-    mConsumerMessages.receive(&cmd);
++    auto* ring = reinterpret_cast<ring_buffer*>(mRingAllocation.buffer);
++    if (mVirtioGpuInfo && ring && asg_progress::supported(ring->unused1[0])) {
++        bool received = false;
++        const bool supported = asg_progress::waitForInput(ring->unused0[0], [&] {
++            received = mConsumerMessages.tryReceive(&cmd);
++            return received || __atomic_load_n(&ring->state, __ATOMIC_SEQ_CST) != ASG_HOST_STATE_NEED_NOTIFY;
++        });
++        if (!received && !mConsumerMessages.tryReceive(&cmd)) {
++            if (supported || __atomic_load_n(&ring->state, __ATOMIC_SEQ_CST) != ASG_HOST_STATE_NEED_NOTIFY) {
++                return AsgOnUnavailableReadStatus::kContinue;
++            }
++            // FUTEX_WAIT failed permanently. The word is now disabled,
++            // so the guest will send the original notification instead.
++            mConsumerMessages.receive(&cmd);
++        }
++    } else {
++        mConsumerMessages.receive(&cmd);
++    }
+     switch (cmd) {
+         case ConsumerCommand::Wakeup:
+             return AsgOnUnavailableReadStatus::kContinue;
+@@ -644,6 +680,7 @@
+     if (mCurrentConsumer) {
+         mConsumerInterface.preSave(mCurrentConsumer);
+         mConsumerMessages.send(ConsumerCommand::PausePreSnapshot);
++        wakeConsumer(mRingAllocation.buffer);
+     }
+ }
+
+@@ -681,6 +718,7 @@
+ void AddressSpaceGraphicsContext::postSave() const {
+     if (mCurrentConsumer) {
+         mConsumerMessages.send(ConsumerCommand::ResumePostSnapshot);
++        wakeConsumer(mRingAllocation.buffer);
+         mConsumerInterface.postSave(mCurrentConsumer);
+     }
  }

@@ -79,7 +79,7 @@
          actuallyRead += stepsRead * toRead;
 
          if (isInError()) {
-@@ -408,10 +423,19 @@
+@@ -408,10 +423,22 @@
 
  void AddressSpaceStream::notifyAvailable() {
      MESA_TRACE_SCOPE("PING");
@@ -89,6 +89,9 @@
 +        auto expected = ASG_HOST_STATE_NEED_NOTIFY;
 +        if (!__atomic_compare_exchange_n(m_context.host_state, &expected,
 +                ASG_HOST_STATE_CAN_CONSUME, false, __ATOMIC_SEQ_CST, __ATOMIC_SEQ_CST)) return;
++        // A paired consumer sleeps directly on this shared word. Keep
++        // the control-socket ping for legacy or unsupported mappings.
++        if (asg_progress::signal(m_context.to_host->unused0[0])) return;
 +    }
      struct address_space_ping request;
      request.metadata = ASG_NOTIFY_AVAILABLE;
@@ -100,7 +103,7 @@
      ++m_notifs;
  }
 
-@@ -431,15 +455,17 @@
+@@ -431,15 +458,17 @@
      uint32_t currAvailRead = ring_buffer_available_read(m_context.to_host, 0);
 
      while (currAvailRead) {
@@ -121,7 +124,7 @@
              notifyAvailable();
              break;
          }
-@@ -455,8 +481,9 @@
+@@ -455,8 +484,9 @@
          ring_buffer_available_read(m_context.to_host, 0);
 
      while (currAvailRead) {
@@ -133,7 +136,7 @@
          currAvailRead = ring_buffer_available_read(m_context.to_host, 0);
          if (isInError()) {
              return;
-@@ -471,14 +498,16 @@
+@@ -471,14 +501,16 @@
              m_context.to_host_large_xfer.ring,
              &m_context.to_host_large_xfer.view);
      while (availReadLarge) {
@@ -154,7 +157,7 @@
              notifyAvailable();
          }
          if (isInError()) {
-@@ -511,6 +540,10 @@
+@@ -511,6 +543,10 @@
      uint32_t ringAvailReadNow = ring_buffer_available_read(m_context.to_host, 0);
 
      while (ringAvailReadNow >= maxOutstanding * sizeForRing) {
@@ -165,7 +168,7 @@
          ringAvailReadNow = ring_buffer_available_read(m_context.to_host, 0);
      }
 
-@@ -523,15 +556,16 @@
+@@ -523,15 +559,16 @@
              sizeForRing - sent, 1);
 
          if (!hostPinged &&

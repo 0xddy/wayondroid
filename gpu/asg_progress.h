@@ -26,17 +26,52 @@ inline bool supported(uint32_t& word) {
 
 // Cursor publication in both ASG implementations is seq_cst. An unarmed
 // peer costs one load, with no syscall or write to the peer's cache line.
-inline void signal(uint32_t& word) {
-    if (__atomic_load_n(&word, __ATOMIC_SEQ_CST) != armed) return;
+inline bool signal(uint32_t& word) {
+    const auto value = __atomic_load_n(&word, __ATOMIC_SEQ_CST);
+    if (value != armed) return value == ready;
     if (__atomic_exchange_n(&word, ready, __ATOMIC_SEQ_CST) == armed) {
-        syscall(SYS_futex, &word, FUTEX_WAKE, 1, nullptr, nullptr, 0);
+        return syscall(SYS_futex, &word, FUTEX_WAKE, 1, nullptr, nullptr, 0) >= 0;
     }
+    return true;
+}
+
+// The normal input ring has two sources of work: graphics submissions and
+// host control messages. Both change their predicate before calling signal.
+// Arm first so a racing notification either changes the predicate or makes
+// FUTEX_WAIT fail with EAGAIN. An idle renderer needs no timer.
+template<class Predicate>
+inline bool waitForInput(uint32_t& word, Predicate pending) {
+    __atomic_store_n(&word, armed, __ATOMIC_SEQ_CST);
+    if (!pending() && syscall(SYS_futex, &word, FUTEX_WAIT, armed, nullptr, nullptr, 0) < 0 &&
+        errno != EAGAIN && errno != EINTR) {
+        __atomic_store_n(&word, 0u, __ATOMIC_SEQ_CST);
+        return false;
+    }
+    __atomic_store_n(&word, ready, __ATOMIC_SEQ_CST);
+    return true;
+}
+
+inline int64_t nowNs() {
+    timespec ts{};
+    clock_gettime(CLOCK_MONOTONIC, &ts);
+    return int64_t(ts.tv_sec) * 1000000000 + ts.tv_nsec;
+}
+
+// Adjacent synchronous Vulkan operations often finish within a scheduler
+// handoff. Bound the active part by both time and iterations.
+template<class Predicate>
+inline bool spinUntil(Predicate progressed) {
+    const auto limit = nowNs() + 24000;
+    for (int batch = 0; batch < 128; ++batch) {
+        for (int i = 0; i < 32; ++i) if (progressed()) return true;
+        if (nowNs() >= limit) break;
+    }
+    return false;
 }
 
 template<class Predicate>
 inline void wait(uint32_t& word, Predicate progressed) {
-    // A short transfer often completes before the scheduler can park us.
-    for (int i = 0; i < 32; ++i) if (progressed()) return;
+    if (spinUntil(progressed)) return;
     uint32_t expected = ready;
     if (!__atomic_compare_exchange_n(&word, &expected, armed, false,
                                      __ATOMIC_SEQ_CST, __ATOMIC_SEQ_CST)) {
