@@ -2,7 +2,7 @@ diff --git a/host/vulkan/android_color_buffer.h b/host/vulkan/android_color_buff
 new file mode 100644
 --- /dev/null
 +++ b/host/vulkan/android_color_buffer.h
-@@ -0,0 +1,100 @@
+@@ -0,0 +1,104 @@
 +#pragma once
 +
 +#include <android/hardware_buffer.h>
@@ -74,6 +74,10 @@ new file mode 100644
 +        VK_STRUCTURE_TYPE_IMPORT_ANDROID_HARDWARE_BUFFER_INFO_ANDROID, &dedicated, raw};
 +    VkMemoryAllocateInfo alloc{
 +        VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_INFO, &importInfo, props.allocationSize, index};
++    VkExportMemoryAllocateInfo exportInfo{
++        VK_STRUCTURE_TYPE_EXPORT_MEMORY_ALLOCATE_INFO, &dedicated,
++        VK_EXTERNAL_MEMORY_HANDLE_TYPE_ANDROID_HARDWARE_BUFFER_BIT_ANDROID};
++    if (exportImage) alloc.pNext = &exportInfo;
 +    VkDeviceMemory handle = VK_NULL_HANDLE;
 +    result = vk->vkAllocateMemory(device, &alloc, nullptr, &handle);
 +    if (result != VK_SUCCESS) return result;
