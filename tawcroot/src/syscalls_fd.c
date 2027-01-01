@@ -37,6 +37,10 @@
 #include "tawc_string.h"
 #include "tawc_uapi.h"
 #include "usercopy.h"
+#ifdef __ANDROID__
+#include <linux/dma-heap.h>
+#include "ion_system.h"
+#endif
 
 int    tawcroot_reserved_fds[TAWCROOT_MAX_RESERVED_FDS];
 size_t tawcroot_n_reserved_fds;
@@ -727,11 +731,72 @@ static long handle_tcsets2_fallback(long fd, unsigned int cmd, long arg)
 	                (long)legacy, (long)buf, 0, 0, 0);
 }
 
+#ifdef __ANDROID__
+/* Only translate the explicitly bound ION system heap. Native dma_heap
+ * descriptors and unrelated ioctls must keep their kernel behavior. */
+static int is_ion_system_heap(int fd)
+{
+	for (size_t i = 0; i < tawcroot_n_binds; ++i) {
+		const struct tawcroot_bind *b = &tawcroot_binds[i];
+		if (!b->active || !b->read_only || !tawc_streq(b->src, "/dev/ion") ||
+		    !tawc_streq(b->dst, "dev/dma_heap/system")) continue;
+		char host[32];
+		return tawcroot_proc_fd_to_host_path(fd, host, sizeof host) > 0 &&
+		       tawc_streq(host, "/dev/ion");
+	}
+	return 0;
+}
+
+static long ion_system_alloc(int fd, long arg)
+{
+	struct dma_heap_allocation_data a;
+	if (tawc_copy_from_guest(&a, sizeof a, (void *)arg)) return TAWC_EFAULT;
+	/* ION returns read/write dma-bufs. Never silently widen a request
+	 * for narrower permissions. The Android allocator requests RDWR. */
+	if (a.fd || a.heap_flags || !a.len || a.len > UINT64_MAX - 65535 ||
+	    (a.fd_flags & ~O_CLOEXEC) != O_RDWR) return TAWC_EINVAL;
+
+	/* The heap list is immutable for the life of the device. Keep the
+	 * query buffer off the signal stack, and cache only a successful id. */
+	static uint32_t system_mask;
+	uint32_t mask = __atomic_load_n(&system_mask, __ATOMIC_RELAXED);
+	if (!mask) {
+		TAWCROOT_PATH_SCRATCH_AUTO(scratch);
+		_Static_assert(TAWCROOT_PATH_SCRATCH_SIZE >=
+		               TAWC_ION_MAX_HEAPS * sizeof(struct tawc_ion_heap), "ION query too large");
+		struct tawc_ion_heap *heaps = (void *)scratch->buf[0];
+		struct tawc_ion_query q = {.count = TAWC_ION_MAX_HEAPS, .entries = (uintptr_t)heaps};
+		long rc = TAWC_RAW(TAWC_SYS_ioctl, fd, TAWC_ION_QUERY, (long)&q, 0, 0, 0);
+		if (rc < 0) return rc;
+		mask = tawc_ion_system_mask(heaps, q.count);
+		if (!mask) return TAWC_ENODEV;
+		__atomic_store_n(&system_mask, mask, __ATOMIC_RELAXED);
+	}
+
+	struct tawc_ion_allocation req = {.length = a.len, .mask = mask, .flags = TAWC_ION_CACHED};
+	long rc = TAWC_RAW(TAWC_SYS_ioctl, fd, TAWC_ION_ALLOC, (long)&req, 0, 0, 0);
+	if (rc < 0) return rc;
+	a.fd = req.fd;
+	if (!(a.fd_flags & O_CLOEXEC))
+		rc = TAWC_RAW(TAWC_SYS_fcntl, req.fd, F_SETFD, 0, 0, 0, 0);
+	if (!rc) rc = tawc_copy_to_guest((void *)arg, &a, sizeof a);
+	if (rc) tawc_close((int)req.fd);
+	return rc;
+}
+#endif
+
 static long handle_ioctl(const tawcroot_syscall_args *args, ucontext_t *uc)
 {
 	long fd  = args->a;
 	unsigned int cmd = (unsigned int)args->b;
 	long arg = args->c;
+#ifdef __ANDROID__
+	if ((cmd == DMA_HEAP_IOCTL_ALLOC || _IOC_TYPE(cmd) == 'I') && is_ion_system_heap((int)fd)) {
+		/* The guest requested a system heap, not access to other ION heaps. */
+		if (cmd != DMA_HEAP_IOCTL_ALLOC) return TAWC_EOPNOTSUPP;
+		return ion_system_alloc((int)fd, arg);
+	}
+#endif
 	long ne = tawcroot_netemu_ioctl((int)fd, cmd, arg);
 	if (ne != TAWC_ENOSYS) return ne;
 	long gamepad = tawcroot_gamepad_ioctl((int)fd, cmd, arg);

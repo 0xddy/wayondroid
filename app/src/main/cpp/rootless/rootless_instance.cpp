@@ -12,6 +12,8 @@
 #include <fcntl.h>
 #include <poll.h>
 #ifdef __ANDROID__
+#include "ion_system.h"
+#include <linux/dma-buf.h>
 #include <linux/dma-heap.h>
 #include <sys/ioctl.h>
 #include <sys/mman.h>
@@ -33,26 +35,58 @@ const char* const kStateNames[] = {"stopped", "booting", "running", "error", "pa
 const int64_t kBinderdStartMs = 10000;
 constexpr char kSystemHeap[] = "/dev/dma_heap/system";
 
-// App SELinux policies vary. An existing device node is insufficient: try
-// one real, page-sized allocation and CPU mapping before sharing the heap.
-bool can_allocate_dma_buf() {
 #ifdef __ANDROID__
-    const int heap = open(kSystemHeap, O_RDONLY | O_CLOEXEC | O_NOFOLLOW);
-    if (heap < 0) return false;
+int allocate_system_buffer(int heap, bool ion, size_t size) {
+    if (ion) {
+        tawc_ion_heap heaps[TAWC_ION_MAX_HEAPS]{};
+        tawc_ion_query query{TAWC_ION_MAX_HEAPS, 0, reinterpret_cast<uintptr_t>(heaps), {}};
+        if (ioctl(heap, TAWC_ION_QUERY, &query)) return -1;
+        const uint32_t mask = tawc_ion_system_mask(heaps, query.count);
+        if (!mask) return -1;
+        tawc_ion_allocation request{size, mask, TAWC_ION_CACHED, 0, 0};
+        if (ioctl(heap, TAWC_ION_ALLOC, &request)) return -1;
+        return static_cast<int>(request.fd);
+    }
     dma_heap_allocation_data request{};
-    request.len = getpagesize();
+    request.len = size;
     request.fd_flags = O_RDWR | O_CLOEXEC;
-    const int result = ioctl(heap, DMA_HEAP_IOCTL_ALLOC, &request);
+    if (ioctl(heap, DMA_HEAP_IOCTL_ALLOC, &request)) return -1;
+    return static_cast<int>(request.fd);
+}
+
+// Test in the helper's own SELinux domain. A visible character device alone
+// says nothing about allocation, DMA-BUF synchronization or CPU access.
+bool can_allocate_dma_buf(const char* path, bool ion) {
+    const int heap = open(path, O_RDONLY | O_CLOEXEC | O_NOFOLLOW);
+    if (heap < 0) return false;
+    const size_t size = getpagesize();
+    const int fd = allocate_system_buffer(heap, ion, size);
     close(heap);
-    if (result != 0) return false;
-    void* data = mmap(nullptr, request.len, PROT_READ | PROT_WRITE, MAP_SHARED, request.fd, 0);
-    close(request.fd);
-    if (data == MAP_FAILED) return false;
-    munmap(data, request.len);
-    return true;
-#else
-    return false;
+    if (fd < 0) return false;
+    void* data = mmap(nullptr, size, PROT_READ | PROT_WRITE, MAP_SHARED, fd, 0);
+    bool ok = false;
+    if (data != MAP_FAILED) {
+        dma_buf_sync sync{DMA_BUF_SYNC_RW | DMA_BUF_SYNC_START};
+        if (ioctl(fd, DMA_BUF_IOCTL_SYNC, &sync) == 0) {
+            auto* bytes = static_cast<volatile unsigned char*>(data);
+            bytes[size - 1] = 0x5a;
+            const bool matches = bytes[size - 1] == 0x5a;
+            sync.flags = DMA_BUF_SYNC_RW | DMA_BUF_SYNC_END;
+            ok = ioctl(fd, DMA_BUF_IOCTL_SYNC, &sync) == 0 && matches;
+        }
+        munmap(data, size);
+    }
+    close(fd);
+    return ok;
+}
 #endif
+
+const char* system_heap_device() {
+#ifdef __ANDROID__
+    if (can_allocate_dma_buf(kSystemHeap, false)) return kSystemHeap;
+    if (can_allocate_dma_buf("/dev/ion", true)) return "/dev/ion";
+#endif
+    return nullptr;
 }
 
 // Android's default PATH (init sets it, init.environ.rc does not)
@@ -329,7 +363,7 @@ bool Instance::start(std::string* error) {
     booted_ = false;
     const std::string log_path = layout_.logs + "/prepare.log";
     const int log = open_log(log_path, true);
-    dma_heap_ = can_allocate_dma_buf();
+    dma_heap_ = system_heap_device();
     prep_pid_ = fork();
     if (prep_pid_ == 0) {
         prctl(PR_SET_PDEATHSIG, SIGKILL);
@@ -340,8 +374,8 @@ bool Instance::start(std::string* error) {
         o.dpi = cfg_.dpi;
         o.host_has_32bit = cfg_.host_has_32bit;
         o.gpu = cfg_.gpu;
-        o.dma_heap = dma_heap_;
-        fprintf(stderr, "Host DMA-BUF system heap: %s\n", dma_heap_ ? "allocation and mmap passed" : "unavailable");
+        o.dma_heap = dma_heap_ != nullptr;
+        fprintf(stderr, "Host DMA-BUF system heap: %s\n", dma_heap_ ? dma_heap_ : "unavailable");
         o.ram_mb = cfg_.ram_mb;
         std::string why;
         const bool ok = extract_rootfs(layout_, &why) && prepare_rootfs(layout_, o, &why);
@@ -382,7 +416,7 @@ bool Instance::launch_services(std::string* error) {
     return true;
 }
 
-static std::vector<std::string> binds(const Layout& l, bool dma_heap, bool launching_init = false) {
+static std::vector<std::string> binds(const Layout& l, const char* dma_heap, bool launching_init = false) {
     std::vector<std::string> out;
     for (const auto& b : std::vector<std::string>{
              l.binderfs + ":/dev/binderfs", l.data + ":/data", "/proc:/proc", "/sys:/sys", "/dev/null:/dev/null",
@@ -391,9 +425,9 @@ static std::vector<std::string> binds(const Layout& l, bool dma_heap, bool launc
         out.push_back("-b");
         out.push_back(b);
     }
-    if (dma_heap && is_packaged_waydroid(l.rootfs)) {
+    if (dma_heap) {
         out.push_back("-b");
-        out.push_back(std::string(kSystemHeap) + ":" + kSystemHeap + ":ro");
+        out.push_back(std::string(dma_heap) + ":" + kSystemHeap + ":ro");
     }
     if (is_regular_file(l.rootfs + "/system/etc/init/init.waydroid.rc")) {
         // A debug host can supply read-only snapshots when app SELinux

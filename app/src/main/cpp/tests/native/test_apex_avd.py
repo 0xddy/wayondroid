@@ -17,6 +17,7 @@ def compile_runner(ndk, out):
     cc = next(ndk.glob("toolchains/llvm/prebuilt/*/bin/aarch64-linux-android29-clang"))
     subprocess.run([str(cc) + "++", "-std=c++17", "-O2", "-ffunction-sections", "-fdata-sections",
                     "-Wl,--gc-sections", "-Wl,-z,max-page-size=16384", "-static-libstdc++",
+                    "-I", CPP.parents[3] / "tawcroot/include",
                     CPP / "tests/native/test_init_guard.cpp", CPP / "utils/vine_utils.cpp",
                     "-llog", "-o", out / "guard"], check=True)
     subprocess.run([cc, "-O2", "-I", CPP.parents[3] / "tawcroot/include", "-c", CPP / "rootless/ext4_extract.c",
@@ -129,13 +130,13 @@ def main():
                   f"echo padded >{instance}/libvine_gralloc.so")
             for _ in range(2):
                 shell(f"{instance}/runner {instance} dma")
-                shell(f"test -d {root}/dev/dma_heap && test -L {codecs} && grep -qx ffmpeg {codecs}")
+                shell(f"test -f {root}/dev/dma_heap/system && test -L {codecs} && grep -qx ffmpeg {codecs}")
                 shell(f"grep -qx rgb {hw}/gralloc.default_real.so && grep -qx extended {hw}/gralloc.default.so")
                 if "c2-poolmask" in shell(f"cat {props}"):
                     raise RuntimeError("Codec2 defaults overridden despite working DMA heap")
             shell(f"rm {codecs} {hw}/gralloc.sw_ext.so && echo vendor >{codecs}")
             shell(f"{instance}/runner {instance}")
-            shell(f"grep -qx {pool} {props} && grep -qx vendor {codecs} && grep -qx padded {hw}/gralloc.default.so")
+            shell(f"test ! -e {root}/dev/dma_heap/system && grep -qx {pool} {props} && grep -qx vendor {codecs} && grep -qx padded {hw}/gralloc.default.so")
             expected = modules(shell("cat /apex/apex-info-list.xml"))
             actual = modules(shell(f"cat {root}/apex/apex-info-list.xml"))
             if not actual or actual != expected:

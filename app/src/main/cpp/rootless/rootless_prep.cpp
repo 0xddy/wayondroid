@@ -718,8 +718,7 @@ bool prepare_rootfs(const Layout& l, const PrepOptions& o, std::string* error) {
     // $R/product is an absolute symlink, its files are in system/product
     const std::string product_init = R + "/system/product/etc/init";
     if (!mkdirs_or_fail(product_init, error) || !write_mode(product_init + "/vine-rootless.rc", rootless_rc(own_audio_hal, o.gpu, o.ram_mb), 0644, error)) return false;
-    const bool dma_heap = packaged_waydroid && o.dma_heap;
-    auto props = waydroid_prop(o.dpi, o.gpu, dma_heap);
+    auto props = waydroid_prop(o.dpi, o.gpu, o.dma_heap);
     // This rootless guest has a file-backed BPF map implementation.
     // Select the Lineage 25Q2 loader's 5.4 ABI for this subsystem alone.
     // Run the original loader so it creates the GPU and tethering maps.
@@ -731,7 +730,22 @@ bool prepare_rootfs(const Layout& l, const PrepOptions& o, std::string* error) {
         props += "ro.bpf.kver_override=5.4.186\n";
         fprintf(stderr, "Guest userspace BPF map ABI 5.4.186 (host %s)\n", kernel.release);
     }
-    if (dma_heap && !mkdirs_or_fail(R + "/dev/dma_heap", error)) return false;
+    // tawcroot resolves a file bind on lookup. readdir (including
+    // libdmabufheap's GetDmabufHeapList) also needs a mount point.
+    const std::string heap_dir = R + "/dev/dma_heap";
+    const std::string heap_target = heap_dir + "/system";
+    if (o.dma_heap && !mkdirs_or_fail(heap_dir, error)) return false;
+    struct stat heap_stat{};
+    if (lstat(heap_dir.c_str(), &heap_stat) == 0 && !S_ISDIR(heap_stat.st_mode))
+        return fail(error, "invalid DMA heap directory");
+    if (o.dma_heap) {
+        const int fd = open(heap_target.c_str(), O_CREAT | O_EXCL | O_CLOEXEC | O_NOFOLLOW, 0000);
+        if (fd >= 0) close(fd);
+        else if (errno != EEXIST) return fail_errno(error, "create DMA heap mount point");
+    } else if (lstat(heap_target.c_str(), &heap_stat) == 0 && S_ISREG(heap_stat.st_mode) &&
+               heap_stat.st_size == 0 && !(heap_stat.st_mode & 0777)) {
+        if (unlink(heap_target.c_str())) return fail_errno(error, "remove stale DMA heap mount point");
+    }
     // Compiling every shader at boot can block the first
     // display query past system_server's pre-watchdog. Compile on demand.
     if (has_packaged_apex(R)) props += "service.sf.prime_shader_cache=false\n";
