@@ -1,0 +1,13 @@
+diff --git a/host/virtio_gpu_gfxstream_renderer.cpp b/host/virtio_gpu_gfxstream_renderer.cpp
+--- a/host/virtio_gpu_gfxstream_renderer.cpp
++++ b/host/virtio_gpu_gfxstream_renderer.cpp
+@@ -322,6 +322,9 @@
+         renderer = InitRenderer(displayWidth, displayHeight, rendererFlags, features);
+     }
+
++    // Failed initialization cannot signal framebuffer readiness. Let
++    // stream_renderer_init return its error to the GPU server immediately.
++    if (!renderer) return nullptr;
+     FrameBuffer::waitUntilInitialized();
+
+     return renderer;
