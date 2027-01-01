@@ -1,0 +1,200 @@
+--- a/src/gfxstream/guest/vulkan_enc/ResourceTracker.cpp
++++ b/src/gfxstream/guest/vulkan_enc/ResourceTracker.cpp
+@@ -24,6 +24,7 @@
+ #ifdef VK_USE_PLATFORM_ANDROID_KHR
+ #include "vk_format_info.h"
+ #include <vndk/hardware_buffer.h>
++#include <poll.h>
+ #endif
+ #include <stdlib.h>
+ #include <stdint.h>
+@@ -4841,25 +4842,23 @@
+
+     if (!fenceCount) return res;
+
+-    // Permanence: temporary
+-    // on fence reset, close the fence fd
+-    // and act like we need to GetFenceFdKHR/ImportFenceFdKHR again
++#if defined(VK_USE_PLATFORM_ANDROID_KHR) || DETECT_OS_LINUX
++    // A temporary import is independent of the fence's export flags.
++    // Only a successful host reset retires it, including the -1 sentinel.
+     std::lock_guard<std::recursive_mutex> lock(mLock);
+     for (uint32_t i = 0; i < fenceCount; ++i) {
+-        VkFence fence = pFences[i];
+-        auto it = info_VkFence.find(fence);
+-        auto& info = it->second;
+-        if (!info.external) continue;
+-
++        auto it = info_VkFence.find(pFences[i]);
++        if (it == info_VkFence.end()) continue;
++        auto& fd = it->second.syncFd;
++        if (fd && *fd >= 0) {
+ #if GFXSTREAM_ENABLE_GUEST_GOLDFISH
+-        if (info.syncFd && *info.syncFd >= 0) {
+-            MESA_TRACE_SCOPE("%s: resetting fence. make fd -1\n", __func__);
+-            goldfish_sync_signal(*info.syncFd);
+-            mSyncHelper->close(*info.syncFd);
+-        }
+-        info.syncFd.reset();
+-#endif
+-    }
++            goldfish_sync_signal(*fd);
++#endif
++            mSyncHelper->close(*fd);
++        }
++        fd.reset();
++    }
++#endif
+
+     return res;
+ }
+@@ -4870,9 +4869,8 @@
+     (void)device;
+     (void)pImportFenceFdInfo;
+
+-    // Transference: copy
+-    // meaning dup() the incoming fd
+-
++    // On success the driver owns the incoming descriptor. Copy transference
++    // describes the fence payload, not a requirement to dup() the descriptor.
+     bool hasFence = pImportFenceFdInfo->fence != VK_NULL_HANDLE;
+
+     if (!hasFence) return VK_ERROR_OUT_OF_HOST_MEMORY;
+@@ -4893,32 +4891,20 @@
+         return VK_ERROR_OUT_OF_HOST_MEMORY;
+     }
+
+-    auto& info = it->second;
+-
++    const int incoming = pImportFenceFdInfo->fd;
++    if (incoming < -1 || !(pImportFenceFdInfo->flags & VK_FENCE_IMPORT_TEMPORARY_BIT)) {
++        return VK_ERROR_INVALID_EXTERNAL_HANDLE;
++    }
++    // Android's presentation path can replace a previous temporary payload
++    // on an ordinary VkFence. Keep the old one until validation succeeds.
++    auto& fd = it->second.syncFd;
++    if (fd && *fd >= 0) {
+ #if GFXSTREAM_ENABLE_GUEST_GOLDFISH
+-    if (info.syncFd && *info.syncFd >= 0) {
+-        MESA_TRACE_SCOPE("%s: previous sync fd exists, close it\n", __func__);
+-        goldfish_sync_signal(*info.syncFd);
+-        mSyncHelper->close(*info.syncFd);
+-    }
+-#endif
+-
+-    if (pImportFenceFdInfo->fd < 0) {
+-        MESA_TRACE_SCOPE("%s: import -1, set to -1 and exit\n", __func__);
+-        info.syncFd = -1;
+-    } else {
+-        MESA_TRACE_SCOPE("%s: import actual fd, dup and close()\n", __func__);
+-
+-        int fenceCopy = mSyncHelper->dup(pImportFenceFdInfo->fd);
+-        if (fenceCopy < 0) {
+-            mesa_loge("Failed to dup() import sync fd.");
+-            return VK_ERROR_OUT_OF_HOST_MEMORY;
+-        }
+-
+-        info.syncFd = fenceCopy;
+-
+-        mSyncHelper->close(pImportFenceFdInfo->fd);
+-    }
++        goldfish_sync_signal(*fd);
++#endif
++        mSyncHelper->close(*fd);
++    }
++    fd = incoming;
+     return VK_SUCCESS;
+ #else
+     return VK_ERROR_OUT_OF_HOST_MEMORY;
+@@ -4948,6 +4934,26 @@
+         mesa_loge("%s: VK_ERROR_OUT_OF_HOST_MEMORY: no sync fd fence\n", __func__);
+         return VK_ERROR_OUT_OF_HOST_MEMORY;
+     }
++
++    // A re-export of an imported SYNC_FD transfers that payload, not the
++    // unrelated permanent host fence. A copy export also resets the fence.
++    std::unique_lock<std::recursive_mutex> payloadLock(mLock);
++    auto payload = info_VkFence.find(pGetFdInfo->fence);
++    if (payload != info_VkFence.end() && payload->second.syncFd) {
++        if (!payload->second.external) return VK_ERROR_INVALID_EXTERNAL_HANDLE;
++        const int fd = *payload->second.syncFd;
++        payloadLock.unlock();
++        const VkResult reset = enc->vkResetFences(device, 1, &pGetFdInfo->fence, true);
++        if (reset != VK_SUCCESS) return reset;
++        payloadLock.lock();
++        payload = info_VkFence.find(pGetFdInfo->fence);
++        if (payload == info_VkFence.end() || payload->second.syncFd != fd)
++            return VK_ERROR_DEVICE_LOST;
++        payload->second.syncFd.reset();
++        *pFd = fd;
++        return VK_SUCCESS;
++    }
++    payloadLock.unlock();
+
+     VkResult currentFenceStatus =
+         enc->vkGetFenceStatus(device, pGetFdInfo->fence, true /* do lock */);
+@@ -4999,9 +5005,6 @@
+ #endif
+         }
+
+-        // relinquish ownership
+-        info.syncFd.reset();
+-
+         MESA_TRACE_SCOPE("%s: got fd: %d\n", __func__, *pFd);
+         return VK_SUCCESS;
+     }
+@@ -5035,8 +5038,8 @@
+                 return VK_SUCCESS;
+             }
+
+-            int syncFdSignaled = mSyncHelper->wait(*fenceInfo.syncFd, /*timeout=*/0) == 0;
+-            return syncFdSignaled ? VK_SUCCESS : VK_NOT_READY;
++            if (mSyncHelper->wait(*fenceInfo.syncFd, 0) == 0) return VK_SUCCESS;
++            return errno == ETIMEDOUT ? VK_NOT_READY : VK_ERROR_DEVICE_LOST;
+         }
+     }
+ #endif
+@@ -5070,6 +5073,43 @@
+     }
+
+     lock.unlock();
++
++#if defined(VK_USE_PLATFORM_ANDROID_KHR)
++    if (!waitAll && !fencesExternalSyncFds.empty() &&
++        (fencesNonExternal.empty() ? fencesExternalSyncFds.size() > 1 : timeout == 0)) {
++        // A later import can become ready first. Observe the entire set
++        // without reading any descriptor or holding the tracker mutex.
++        using namespace std::chrono;
++        const auto start = steady_clock::now();
++        if (!fencesNonExternal.empty()) {
++            auto conn = ResourceTracker::threadingCallbacks.hostConnectionGetFunc();
++            auto encoder = ResourceTracker::threadingCallbacks.vkEncoderGetFunc(conn);
++            const VkResult ready = encoder->vkWaitForFences(
++                device, fencesNonExternal.size(), fencesNonExternal.data(), VK_FALSE, 0, true);
++            if (ready != VK_TIMEOUT) return ready;
++        }
++        std::vector<pollfd> requests;
++        requests.reserve(fencesExternalSyncFds.size());
++        for (int fd : fencesExternalSyncFds) requests.push_back({fd, POLLIN, 0});
++        int rc;
++        do {
++            const uint64_t used = duration_cast<nanoseconds>(steady_clock::now() - start).count();
++            const uint64_t left = timeout - std::min(used, timeout);
++            const timespec limit{static_cast<time_t>(left / 1000000000),
++                                 static_cast<long>(left % 1000000000)};
++            rc = ppoll(requests.data(), requests.size(), timeout == UINT64_MAX ? nullptr : &limit,
++                       nullptr);
++        } while (rc < 0 && errno == EINTR);
++        if (rc < 0) return VK_ERROR_DEVICE_LOST;
++        if (rc > 0) {
++            for (const auto& request : requests) {
++                if (request.revents == POLLIN) return VK_SUCCESS;
++            }
++            return VK_ERROR_DEVICE_LOST;
++        }
++        return VK_TIMEOUT;
++    }
++#endif
+
+     for (auto fd : fencesExternalSyncFds) {
+         MESA_TRACE_SCOPE("Waiting on sync fd: %d", fd);
