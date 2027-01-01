@@ -60,6 +60,7 @@ done
 
 # ── Vendored gfxstream + patches ──
 dep_apply_patches gfxstream "$PATCH_DIR"
+cp "$REPO_DIR/gpu/asg_progress.h" "$GFXSTREAM_DIR/host/asg_progress.h"
 
 build_one() {
     local abi="$1"

@@ -1,0 +1,162 @@
+--- a/host/ring_stream.cpp
++++ b/host/ring_stream.cpp
+@@ -13,6 +13,7 @@
+ // limitations under the License.
+
+ #include "ring_stream.h"
++#include "asg_progress.h"
+
+ #include <assert.h>
+ #include <memory.h>
+@@ -67,7 +68,11 @@
+     IOStream(bufsize),
+     mContext(CreateContext(info)),
+     mSavedRingConfig(*mContext.ring_config),
+-    mCallbacks(info.callbacks) {}
++    mCallbacks(info.callbacks) {
++    asg_progress::enable(mContext.to_host->unused1[0]);
++    asg_progress::enable(mContext.to_host_large_xfer.ring->unused1[0]);
++    asg_progress::enable(mContext.from_host_large_xfer.ring->unused0[0]);
++}
+
+ RingStream::~RingStream() = default;
+
+@@ -86,26 +91,15 @@
+     size_t sent = 0;
+     auto data = mWriteBuffer.data();
+
+-    size_t iters = 0;
+-    size_t backedOffIters = 0;
+-    const size_t kBackoffIters = 10000000ULL;
++    auto& replies = mContext.from_host_large_xfer;
+     while (sent < size) {
+-        ++iters;
+-        auto avail = ring_buffer_available_write(
+-            mContext.from_host_large_xfer.ring,
+-            &mContext.from_host_large_xfer.view);
+-
+-        // Check if the guest process crashed.
++        auto avail = ring_buffer_available_write(replies.ring, &replies.view);
+         if (!avail) {
+-            if (*(mContext.host_state) == ASG_HOST_STATE_EXIT) {
+-                return sent;
+-            } else {
+-                ring_buffer_yield();
+-                if (iters > kBackoffIters) {
+-                    gfxstream::base::sleepUs(10);
+-                    ++backedOffIters;
+-                }
+-            }
++            if (__atomic_load_n(mContext.host_state, __ATOMIC_ACQUIRE) == ASG_HOST_STATE_EXIT ||
++                mShouldExit || mContext.ring_config->in_error) return sent;
++            asg_progress::wait(replies.ring->unused1[0], [&] {
++                return ring_buffer_available_write(replies.ring, &replies.view) != 0;
++            });
+             continue;
+         }
+
+@@ -117,14 +111,8 @@
+             &mContext.from_host_large_xfer.view,
+             data + sent, todo, 1);
+
++        asg_progress::signal(replies.ring->unused0[0]);
+         sent += todo;
+-    }
+-
+-    if (backedOffIters > 0) {
+-        GFXSTREAM_WARNING(
+-            "Backed off %zu times to avoid overloading the guest system. This "
+-            "may indicate resource constraints or performance issues.",
+-            backedOffIters);
+     }
+     return sent;
+ }
+@@ -137,11 +125,11 @@
+     uint32_t ringAvailable = 0;
+     uint32_t ringLargeXferAvailable = 0;
+
+-    const uint32_t maxSpins = 30;
++    const uint32_t maxSpins = 64;
+     uint32_t spins = 0;
+     bool inLargeXfer = true;
+
+-    *(mContext.host_state) = ASG_HOST_STATE_CAN_CONSUME;
++    __atomic_store_n(mContext.host_state, ASG_HOST_STATE_CAN_CONSUME, __ATOMIC_RELEASE);
+
+     while (count < wanted) {
+
+@@ -162,7 +150,7 @@
+             break;
+         }
+
+-        *(mContext.host_state) = ASG_HOST_STATE_CAN_CONSUME;
++        __atomic_store_n(mContext.host_state, ASG_HOST_STATE_CAN_CONSUME, __ATOMIC_RELEASE);
+
+         if (mShouldExit) {
+             return nullptr;
+@@ -199,15 +187,21 @@
+                     //     transferMode);
+                     break;
+             }
++            asg_progress::signal(mContext.to_host->unused1[0]);
+         } else if (ringLargeXferAvailable) {
+             type3Read(ringLargeXferAvailable,
+                       &count, &current, ptrEnd);
++            asg_progress::signal(mContext.to_host_large_xfer.ring->unused1[0]);
+             inLargeXfer = true;
+             if (0 == __atomic_load_n(&mContext.ring_config->transfer_size, __ATOMIC_ACQUIRE)) {
+                 inLargeXfer = false;
+             }
+         } else {
+             if (inLargeXfer && 0 != __atomic_load_n(&mContext.ring_config->transfer_size, __ATOMIC_ACQUIRE)) {
++                auto& large = mContext.to_host_large_xfer;
++                asg_progress::wait(large.ring->unused0[0], [&] {
++                    return ring_buffer_available_read(large.ring, &large.view) != 0;
++                });
+                 continue;
+             }
+
+@@ -216,7 +210,7 @@
+             }
+
+             if (++spins < maxSpins) {
+-                ring_buffer_yield();
++                __atomic_signal_fence(__ATOMIC_SEQ_CST);
+                 continue;
+             } else {
+                 spins = 0;
+@@ -232,18 +226,23 @@
+
+             ++mUnavailableReadCount;
+             if (mUnavailableReadCount >= kMaxUnavailableReads) {
+-                *(mContext.host_state) = ASG_HOST_STATE_NEED_NOTIFY;
++                // Publish before the final empty check. The producer either
++                // sees NEED_NOTIFY or its write is visible to this consumer.
++                __atomic_store_n(mContext.host_state, ASG_HOST_STATE_NEED_NOTIFY, __ATOMIC_SEQ_CST);
++                if (ring_buffer_available_read(mContext.to_host, nullptr) ||
++                    ring_buffer_available_read(mContext.to_host_large_xfer.ring,
++                                               &mContext.to_host_large_xfer.view)) continue;
+
+                 bool sleeping = false;
+                 do {
+                     const AsgOnUnavailableReadStatus status = mCallbacks.onUnavailableRead();
+                     switch (status) {
+                         case AsgOnUnavailableReadStatus::kContinue: {
+-                            *(mContext.host_state) = ASG_HOST_STATE_CAN_CONSUME;
++                            __atomic_store_n(mContext.host_state, ASG_HOST_STATE_CAN_CONSUME, __ATOMIC_RELEASE);
+                             break;
+                         }
+                         case AsgOnUnavailableReadStatus::kExit: {
+-                            *(mContext.host_state) = ASG_HOST_STATE_EXIT;
++                            __atomic_store_n(mContext.host_state, ASG_HOST_STATE_EXIT, __ATOMIC_RELEASE);
+                             mShouldExit = true;
+                             break;
+                         }
+@@ -270,6 +269,6 @@
+     ++mXmits;
+     mTotalRecv += count;
+
+-    *(mContext.host_state) = ASG_HOST_STATE_RENDERING;
++    __atomic_store_n(mContext.host_state, ASG_HOST_STATE_RENDERING, __ATOMIC_RELEASE);
+     return (const unsigned char*)buf;
+ }

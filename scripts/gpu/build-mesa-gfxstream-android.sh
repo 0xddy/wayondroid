@@ -29,6 +29,7 @@ else
     NDK_DIR="$(ls -d "$ANDROID_HOME"/ndk/* 2>/dev/null | sort -V | tail -1)"
     MESA_DIR="$(dep_dir mesa)"
     dep_apply_patches mesa "$REPO_DIR/deps/mesa-patches/mesa"
+    cp "$REPO_DIR/gpu/asg_progress.h" "$MESA_DIR/src/gfxstream/guest/GoldfishAddressSpace/asg_progress.h"
     GFXSTREAM_DIR="$(dep_dir gfxstream)"
     dep_ensure gfxstream
 fi
