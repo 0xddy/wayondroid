@@ -123,6 +123,21 @@ static const struct tawcroot_bind *route_through_binds(
 		if (!best || b->dst_len >= best->dst_len) best = b;
 	}
 	if (!best) return 0;
+	/* Android's UsbService probes this directory to decide whether to
+	 * bring up the gadget HAL. An Android guest with emulated binderfs
+	 * shares host sysfs but does not own the phone's gadget controller.
+	 * A more specific guest USB bind still takes precedence. */
+	static const char gadget[] = "sys/class/android_usb";
+	if (suf[0] == 's' && prefix_component(suf, gadget, sizeof gadget - 1) &&
+	    tawc_streq(best->dst, "sys") && tawc_streq(best->src, "/sys")) {
+		for (size_t i = 0; i < n_binds; i++) {
+			if (binds[i].active && tawc_streq(binds[i].dst, "dev/binderfs") &&
+			    !tawc_streq(binds[i].src, "/dev/binderfs")) {
+				r->err = TAWC_ENOENT;
+				return best;
+			}
+		}
+	}
 	if (best->leaf[0]) {
 		if (suf[best->dst_len] != 0) r->err = TAWC_ENOTDIR;
 		else {

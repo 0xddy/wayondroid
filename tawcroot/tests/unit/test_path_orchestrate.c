@@ -107,6 +107,34 @@ static void mk_bind(struct tawcroot_bind *b, int fd, const char *dst)
 	b->src_len = 0;
 }
 
+test(orch_android_guest_does_not_own_host_usb_gadget)
+{
+	struct tawcroot_bind binds[3];
+	mk_bind(&binds[0], 200, "sys");
+	strcpy(binds[0].src, "/sys");
+	binds[0].src_len = 4;
+	mk_bind(&binds[1], 201, "dev/binderfs");
+	strcpy(binds[1].src, "/guest/binderfs");
+	binds[1].src_len = strlen(binds[1].src);
+	mk_bind(&binds[2], 202, "sys/class/android_usb");
+	struct tawcroot_path_translate_ctx ctx = {
+		.rootfs_base_fd = TEST_ROOTFS_FD, .binds = binds,
+		.n_binds = 2, .oracle = &ora_empty,
+	};
+	char out[256];
+#define LOOKUP(p) tawcroot_path_translate_with_ctx(&ctx, p, out, sizeof out, \
+		TAWCROOT_PATH_FOLLOW, TAWCROOT_PATH_INTENT_READ)
+	test_int_eq(LOOKUP("/sys/class/android_usb").err, -2);
+	test_int_eq(LOOKUP("/sys/class/./android_usb/android0").err, -2);
+	test_int_eq(LOOKUP("/sys/class/android_usb_other").err, 0);
+	test_int_eq(LOOKUP("/sys/class/power_supply").err, 0);
+	ctx.n_binds = 1;
+	test_int_eq(LOOKUP("/sys/class/android_usb").err, 0);
+	ctx.n_binds = 3;
+	test_int_eq(LOOKUP("/sys/class/android_usb").base_fd, 202);
+#undef LOOKUP
+}
+
 /* ----- Direct fold tests (was: covered only via resolver) ----- */
 
 test(fold_basic_strips_leading_slash)
