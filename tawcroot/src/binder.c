@@ -11,11 +11,12 @@
  * with binderd that carries requests and responses, so nothing large
  * lives on the handler stack.
  *
- * Async-signal-safe: raw syscalls, one spinlock around the tables.
+ * Async-signal-safe: raw syscalls, one futex mutex around the tables.
  */
 
 #include <stddef.h>
 #include <stdint.h>
+#include <sys/uio.h>
 
 #include <asm/unistd.h>
 #include <linux/android/binder.h>
@@ -105,12 +106,13 @@ struct thread_slot {
 	int tid;
 	int sock;             /* reserved */
 	int sigfd;            /* reserved, -1 until needed */
+	uint64_t sigmask;     /* last mask successfully installed on this sigfd */
 	uint8_t *stage;
 };
 
 static struct binder_slot g_binders[MAX_BINDERS];
 static struct thread_slot g_threads[MAX_THREADS];
-static volatile int g_lock;
+static int g_lock;
 
 /* Pid whose tables this memory is. A MADV_WIPEONFORK page: a fork
  * child reads 0 and takes over its private copy, while a CLONE_VM child
@@ -121,12 +123,21 @@ static volatile long *g_owner;
 
 static void lock(void)
 {
-	while (__atomic_test_and_set(&g_lock, __ATOMIC_ACQUIRE)) {}
+	/* 0 free, 1 held, 2 held with possible sleepers. Never spin while
+	 * another thread is closing or mapping a binder slot. */
+	int expected = 0;
+	if (__atomic_compare_exchange_n(&g_lock, &expected, 1, 0,
+					__ATOMIC_ACQUIRE, __ATOMIC_RELAXED)) return;
+	while (__atomic_exchange_n(&g_lock, 2, __ATOMIC_ACQUIRE) != 0)
+		(void)TAWC_RAW(TAWC_SYS_futex, (long)&g_lock,
+			       128 /* FUTEX_WAIT_PRIVATE */, 2, 0, 0, 0);
 }
 
 static void unlock(void)
 {
-	__atomic_clear(&g_lock, __ATOMIC_RELEASE);
+	if (__atomic_exchange_n(&g_lock, 0, __ATOMIC_RELEASE) == 2)
+		(void)TAWC_RAW(TAWC_SYS_futex, (long)&g_lock,
+			       129 /* FUTEX_WAKE_PRIVATE */, 1, 0, 0, 0);
 }
 
 /* ---- helpers ------------------------------------------------------------ */
@@ -504,15 +515,21 @@ static long round_trip(struct thread_slot *t, int nsend, int *nfds, ucontext_t *
 		if (uc && !cancelled) {
 			uint64_t mask = ~*(uint64_t *)&uc->uc_sigmask;
 			mask &= ~((1ull << (SIGSYS_ - 1)) | (1ull << (SIGKILL_ - 1)) | (1ull << (SIGSTOP_ - 1)));
-			long sfd = TAWC_RAW(__NR_signalfd4, t->sigfd, (long)&mask, 8,
-					    O_CLOEXEC | O_NONBLOCK, 0, 0);
-			if (t->sigfd < 0 && sfd >= 0) {
-				sfd = reserve(sfd);
-				if (sfd >= 0) t->sigfd = (int)sfd;
+			if (t->sigfd < 0 || mask != t->sigmask) {
+				long sfd = TAWC_RAW(__NR_signalfd4, t->sigfd, (long)&mask, 8,
+						    O_CLOEXEC | O_NONBLOCK, 0, 0);
+				if (t->sigfd < 0 && sfd >= 0) {
+					sfd = reserve(sfd);
+					if (sfd >= 0) t->sigfd = (int)sfd;
+				}
+				if (sfd >= 0) t->sigmask = mask;
 			}
 			pf[1].fd = t->sigfd;
 		}
-		long n = TAWC_RAW(__NR_ppoll, (long)pf, pf[1].fd >= 0 ? 2 : 1, 0, 0, 8, 0);
+		/* A private blocking socket is the only source after CANCEL
+		 * or for an ioctl without a guest signal context. */
+		if (pf[1].fd < 0) break;
+		long n = TAWC_RAW(__NR_ppoll, (long)pf, 2, 0, 0, 8, 0);
 		if (n < 0 && n != TAWC_EINTR) return n;
 		if (pf[0].revents) break;
 		if (pf[1].fd >= 0 && pf[1].revents && !cancelled) {
@@ -521,7 +538,10 @@ static long round_trip(struct thread_slot *t, int nsend, int *nfds, ucontext_t *
 			cancelled = 1;
 		}
 	}
-	long n = recv_msg(t->sock, &m, fds, nfds, BW_MAX_FDS, 0);
+	long n;
+	do {
+		n = recv_msg(t->sock, &m, fds, nfds, BW_MAX_FDS, 0);
+	} while (n == TAWC_EINTR);
 	if (n != (long)sizeof m || m.magic != BW_MAGIC || m.type != BW_DONE) {
 		for (int i = 0; i < *nfds; i++) tawc_close(fds[i]);
 		*nfds = 0;
@@ -570,9 +590,21 @@ static void stage_transaction(uint8_t *stage, uint64_t *pos, const struct binder
 	int nptrs = 0;
 	struct ptr_copy *ptrs = (struct ptr_copy *)(stage + SCRATCH_PTRS);
 	int *fds = (int *)(stage + SCRATCH_FDS);
-	if (tr->offsets_size % 8 ||
-	    copy_in(stage, pos, tr->data.ptr.buffer, tr->data_size) ||
-	    copy_in(stage, pos, tr->data.ptr.offsets, tr->offsets_size))
+	if (tr->offsets_size % 8) goto bad;
+	/* Aligned Parcels have consecutive payload and object-table slots.
+	 * Gather both in one checked usercopy, retaining the wire layout. */
+	if (tr->offsets_size && tr->data_size && !(tr->data_size % 8)) {
+		if (tr->data_size > REQ_LIMIT - data_at ||
+		    tr->offsets_size > REQ_LIMIT - data_at - tr->data_size) goto bad;
+		const struct iovec parts[] = {
+			{ (void *)(uintptr_t)tr->data.ptr.buffer, tr->data_size },
+			{ (void *)(uintptr_t)tr->data.ptr.offsets, tr->offsets_size },
+		};
+		long size = (long)(tr->data_size + tr->offsets_size);
+		if (tawc_readv_from_guest(stage + data_at, parts, 2) != size) goto bad;
+		*pos += size;
+	} else if (copy_in(stage, pos, tr->data.ptr.buffer, tr->data_size) ||
+		   copy_in(stage, pos, tr->data.ptr.offsets, tr->offsets_size))
 		goto bad;
 	const uint8_t *data = stage + data_at;
 	const uint8_t *offsets = stage + data_at + BW_ALIGN8(tr->data_size);

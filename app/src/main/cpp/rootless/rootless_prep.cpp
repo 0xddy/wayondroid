@@ -731,6 +731,10 @@ bool prepare_rootfs(const Layout& l, const PrepOptions& o, std::string* error) {
     const std::string product_init = R + "/system/product/etc/init";
     if (!mkdirs_or_fail(product_init, error) || !write_mode(product_init + "/vine-rootless.rc", rootless_rc(own_audio_hal, o.gpu, o.ram_mb), 0644, error)) return false;
     auto props = waydroid_prop(o.dpi, o.gpu, o.dma_heap);
+    // Waydroid advertises PC features. Let fullscreen games request landscape
+    // instead of compositing a letterboxed portrait display. An explicit
+    // user rotation policy still takes precedence in DisplayRotation.
+    if (packaged_waydroid) props += "config.override_forced_orient=true\n";
     // This rootless guest has a file-backed BPF map implementation.
     // Select the Lineage 25Q2 loader's 5.4 ABI for this subsystem alone.
     // Run the original loader so it creates the GPU and tethering maps.
