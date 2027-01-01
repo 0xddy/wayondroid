@@ -1,0 +1,422 @@
+diff --git a/host/vulkan/android_color_buffer.h b/host/vulkan/android_color_buffer.h
+new file mode 100644
+--- /dev/null
++++ b/host/vulkan/android_color_buffer.h
+@@ -0,0 +1,100 @@
++#pragma once
++
++#include <android/hardware_buffer.h>
++#include <vulkan/vulkan.h>
++#include <vulkan/vulkan_android.h>
++#include <memory>
++
++namespace gfxstream::host::vk {
++
++// ColorBuffers used by the Android compositor must also be real AHB
++// images. Do not infer a YUV plane layout from a flexible gralloc format.
++static uint32_t androidColorFormat(VkFormat format) {
++    switch (format) {
++        case VK_FORMAT_R8G8B8A8_UNORM: return AHARDWAREBUFFER_FORMAT_R8G8B8A8_UNORM;
++        case VK_FORMAT_B8G8R8A8_UNORM: return 5;  // HAL_PIXEL_FORMAT_BGRA_8888
++        case VK_FORMAT_R5G6B5_UNORM_PACK16: return AHARDWAREBUFFER_FORMAT_R5G6B5_UNORM;
++        case VK_FORMAT_R16G16B16A16_SFLOAT: return AHARDWAREBUFFER_FORMAT_R16G16B16A16_FLOAT;
++        case VK_FORMAT_A2B10G10R10_UNORM_PACK32: return AHARDWAREBUFFER_FORMAT_R10G10B10A2_UNORM;
++        case VK_FORMAT_R8_UNORM: return AHARDWAREBUFFER_FORMAT_R8_UNORM;
++        default: return 0;
++    }
++}
++
++// A Vulkan image with an Android external handle must be bound before
++// querying its memory requirements. Ask gralloc for the actual allocation
++// and use its Vulkan properties for a dedicated import instead.
++template <typename Dispatch, typename Memory>
++static VkResult bindAndroidColor(Dispatch* vk, VkDevice device,
++                                 const VkPhysicalDeviceMemoryProperties& memory,
++                                 const VkImageCreateInfo& ci, VkImage image,
++                                 VkMemoryPropertyFlags required, Memory& out) {
++    if (!vk->vkGetAndroidHardwareBufferPropertiesANDROID)
++        return VK_ERROR_EXTENSION_NOT_PRESENT;
++    AHardwareBuffer_Desc desc{};
++    desc.width = ci.extent.width;
++    desc.height = ci.extent.height;
++    desc.layers = ci.arrayLayers;
++    desc.format = androidColorFormat(ci.format);
++    if (!desc.format || !desc.width || !desc.height || desc.layers != 1 || ci.mipLevels != 1 ||
++        ci.tiling != VK_IMAGE_TILING_OPTIMAL || ci.samples != VK_SAMPLE_COUNT_1_BIT)
++        return VK_ERROR_FORMAT_NOT_SUPPORTED;
++    desc.usage = AHARDWAREBUFFER_USAGE_GPU_FRAMEBUFFER | AHARDWAREBUFFER_USAGE_GPU_SAMPLED_IMAGE;
++    AHardwareBuffer* raw = nullptr;
++    if (AHardwareBuffer_allocate(&desc, &raw) || !raw) return VK_ERROR_FORMAT_NOT_SUPPORTED;
++    std::unique_ptr<AHardwareBuffer, decltype(&AHardwareBuffer_release)> buffer(
++        raw, AHardwareBuffer_release);
++    VkAndroidHardwareBufferFormatPropertiesANDROID format{
++        VK_STRUCTURE_TYPE_ANDROID_HARDWARE_BUFFER_FORMAT_PROPERTIES_ANDROID};
++    VkAndroidHardwareBufferPropertiesANDROID props{
++        VK_STRUCTURE_TYPE_ANDROID_HARDWARE_BUFFER_PROPERTIES_ANDROID, &format};
++    VkResult result = vk->vkGetAndroidHardwareBufferPropertiesANDROID(device, raw, &props);
++    if (result != VK_SUCCESS) return result;
++    if (format.format != ci.format) return VK_ERROR_FORMAT_NOT_SUPPORTED;
++    // Some drivers report zero allocation size even for an otherwise
++    // valid gralloc image. They only support dedicated Vulkan export.
++    const bool exportImage = !props.allocationSize;
++    if (exportImage && !vk->vkGetMemoryAndroidHardwareBufferANDROID)
++        return VK_ERROR_EXTENSION_NOT_PRESENT;
++    uint32_t index = 0;
++    for (; index < memory.memoryTypeCount; ++index) {
++        if ((props.memoryTypeBits & (1u << index)) &&
++            (memory.memoryTypes[index].propertyFlags & required) == required) break;
++    }
++    if (index == memory.memoryTypeCount) return VK_ERROR_INVALID_EXTERNAL_HANDLE;
++
++    VkMemoryDedicatedAllocateInfo dedicated{
++        VK_STRUCTURE_TYPE_MEMORY_DEDICATED_ALLOCATE_INFO, nullptr, image, VK_NULL_HANDLE};
++    VkImportAndroidHardwareBufferInfoANDROID importInfo{
++        VK_STRUCTURE_TYPE_IMPORT_ANDROID_HARDWARE_BUFFER_INFO_ANDROID, &dedicated, raw};
++    VkMemoryAllocateInfo alloc{
++        VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_INFO, &importInfo, props.allocationSize, index};
++    VkDeviceMemory handle = VK_NULL_HANDLE;
++    result = vk->vkAllocateMemory(device, &alloc, nullptr, &handle);
++    if (result != VK_SUCCESS) return result;
++    result = vk->vkBindImageMemory(device, image, handle, 0);
++    if (result != VK_SUCCESS) {
++        vk->vkFreeMemory(device, handle, nullptr);
++        return result;
++    }
++    out.typeIndex = index;
++    out.memory = handle;
++    out.dedicatedAllocation = true;
++    out.size = props.allocationSize;
++    // After binding, the caller owns the image and its memory even if
++    // the driver declines the final export.
++    if (exportImage) {
++        VkMemoryGetAndroidHardwareBufferInfoANDROID query{
++            VK_STRUCTURE_TYPE_MEMORY_GET_ANDROID_HARDWARE_BUFFER_INFO_ANDROID, nullptr, handle};
++        AHardwareBuffer* exported = nullptr;
++        result = vk->vkGetMemoryAndroidHardwareBufferANDROID(device, &query, &exported);
++        if (result != VK_SUCCESS) return result;
++        if (!exported) return VK_ERROR_INVALID_EXTERNAL_HANDLE;
++        buffer.reset(exported);
++    }
++    out.handleInfo = ExternalHandleInfo{reinterpret_cast<ExternalHandleType>(buffer.release()),
++                                        STREAM_HANDLE_TYPE_PLATFORM_AHB};
++    return VK_SUCCESS;
++}
++
++}  // namespace gfxstream::host::vk
+diff --git a/host/vulkan/vk_common_operations.cpp b/host/vulkan/vk_common_operations.cpp
+--- a/host/vulkan/vk_common_operations.cpp
++++ b/host/vulkan/vk_common_operations.cpp
+@@ -56,6 +56,10 @@
+
+ #if defined(__QNX__)
+ #include "platform_helper_qnx.h"
++#endif
++
++#ifdef __ANDROID__
++#include "android_color_buffer.h"
+ #endif
+
+ namespace gfxstream {
+@@ -2880,6 +2884,7 @@
+     if (!internalFormatOpt) {
+         const std::string formatString = ToString(format);
+         GFXSTREAM_ERROR("Unsupported format %s.", formatString.c_str());
++        return false;
+     }
+     const GfxstreamFormat internalFormat = *internalFormatOpt;
+
+@@ -2903,7 +2908,7 @@
+         return false;
+     }
+
+-    VkEmulation::ColorBufferInfo res;
++    VkEmulation::ColorBufferInfo res{};
+
+     res.handle = colorBufferHandle;
+     res.width = width;
+@@ -2916,8 +2921,8 @@
+         res.vulkanMode = VkEmulation::VulkanMode::VulkanOnly;
+     }
+
+-    mColorBuffers[colorBufferHandle] = res;
+-    auto infoPtr = &mColorBuffers[colorBufferHandle];
++    // Publish only a complete image. A rejected probe can retry its handle.
++    auto infoPtr = &res;
+
+     VkImageTiling tiling = (infoPtr->memoryProperty & VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT)
+                                ? VK_IMAGE_TILING_LINEAR
+@@ -2956,76 +2961,95 @@
+         return false;
+     }
+
+-    bool useDedicated = mUseDedicatedAllocations;
+-
+     infoPtr->imageCreateInfoShallow = vk_make_orphan_copy(*imageCi);
+     infoPtr->currentQueueFamilyIndex = mQueueFamilyIndex;
+
+-    if (!useDedicated && vk->vkGetImageMemoryRequirements2KHR) {
+-        VkMemoryDedicatedRequirements dedicated_reqs{
+-            VK_STRUCTURE_TYPE_MEMORY_DEDICATED_REQUIREMENTS, nullptr};
+-        VkMemoryRequirements2 reqs{VK_STRUCTURE_TYPE_MEMORY_REQUIREMENTS_2, &dedicated_reqs};
+-
+-        VkImageMemoryRequirementsInfo2 info{VK_STRUCTURE_TYPE_IMAGE_MEMORY_REQUIREMENTS_INFO_2,
+-                                            nullptr, infoPtr->image};
+-        vk->vkGetImageMemoryRequirements2KHR(mDevice, &info, &reqs);
+-        useDedicated = dedicated_reqs.requiresDedicatedAllocation;
+-        infoPtr->imageMemReqs = reqs.memoryRequirements;
+-    } else {
++    const VkFormat imageVkFormat = infoPtr->imageCreateInfoShallow.format;
++
++#ifdef __ANDROID__
++    if (getExternalMemoryMode() == ExternalMemory::Mode::AndroidAHB) {
++        const VkResult status = bindAndroidColor(vk, mDevice, mDeviceInfo.memProps, *imageCi,
++                                                 infoPtr->image, memoryProperty, infoPtr->memory);
++        if (status != VK_SUCCESS) {
++            GFXSTREAM_ERROR("ColorBuffer %u: Android import failed for %s %ux%u: %s",
++                            colorBufferHandle, string_VkFormat(vkFormat), width, height,
++                            string_VkResult(status));
++            vk->vkDestroyImage(mDevice, infoPtr->image, nullptr);
++            if (infoPtr->memory.memory) freeExternalMemoryLocked(vk, &infoPtr->memory);
++            return false;
++        }
++        infoPtr->externalMemoryCompatible = true;
+         vk->vkGetImageMemoryRequirements(mDevice, infoPtr->image, &infoPtr->imageMemReqs);
+-    }
+-
+-    // Currently we only care about two memory properties: DEVICE_LOCAL
+-    // and HOST_VISIBLE; other memory properties specified in
+-    // rcSetColorBufferVulkanMode2() call will be ignored for now.
+-    infoPtr->memoryProperty = infoPtr->memoryProperty & (VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT |
+-                                                         VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT);
+-
+-    infoPtr->memory.size = infoPtr->imageMemReqs.size;
+-
+-    // Determine memory type.
+-    infoPtr->memory.typeIndex =
+-        getValidMemoryTypeIndex(infoPtr->imageMemReqs.memoryTypeBits, infoPtr->memoryProperty);
+-
+-    const VkFormat imageVkFormat = infoPtr->imageCreateInfoShallow.format;
+-    GFXSTREAM_DEBUG(
+-        "ColorBuffer %u, %ux%u, %s, "
+-        "Memory [size: %llu, type: %d, props: %u / %u]",
+-        colorBufferHandle, infoPtr->width, infoPtr->height, string_VkFormat(imageVkFormat),
+-        infoPtr->memory.size, infoPtr->memory.typeIndex,
+-        mDeviceInfo.memProps.memoryTypes[infoPtr->memory.typeIndex].propertyFlags,
+-        infoPtr->memoryProperty);
+-
+-    const bool isHostVisible = (infoPtr->memoryProperty & VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT);
+-    Optional<uint64_t> deviceAlignment = isHostVisible ? Optional<uint64_t>(infoPtr->imageMemReqs.alignment) : kNullopt;
+-    if (getExternalMemoryMode() == ExternalMemory::Mode::AndroidAHB) useDedicated = true;
+-    Optional<VkImage> dedicatedImage = useDedicated ? Optional<VkImage>(infoPtr->image) : kNullopt;
+-
+-    // Allocate (ideally) external memory. Note: This funciton will set ColorBufferInfo::externalMemoryCompatible to denote if the allocation actually resulted in a memory allocation
+-    // that is external-able.
+-    bool allocRes = allocExternalMemory(vk, &infoPtr->memory,
+-                                        deviceAlignment, kNullopt, dedicatedImage, infoPtr);
+-    if (!allocRes) {
+-        GFXSTREAM_ERROR("Failed to allocate ColorBuffer with Vulkan backing.");
+-        return false;
+-    }
+-
+-    infoPtr->memory.pageOffset = reinterpret_cast<uint64_t>(infoPtr->memory.mappedPtr) % kPageSize;
+-    if (deviceAlignment.hasValue()) {
+-        infoPtr->memory.bindOffset =
+-            infoPtr->memory.pageOffset ? kPageSize - infoPtr->memory.pageOffset : 0u;
+-    } else {
+-        // Allocated as aligned..
+-        infoPtr->memory.bindOffset = 0;
+-    }
+-
+-    VkResult bindImageMemoryRes = vk->vkBindImageMemory(
+-        mDevice, infoPtr->image, infoPtr->memory.memory, infoPtr->memory.bindOffset);
+-
+-    if (bindImageMemoryRes != VK_SUCCESS) {
+-        GFXSTREAM_ERROR("Failed to bind image memory. Error: %s",
+-                        string_VkResult(bindImageMemoryRes));
+-        return false;
++        if (!infoPtr->memory.size) infoPtr->memory.size = infoPtr->imageMemReqs.size;
++    } else
++#endif
++    {
++        bool useDedicated = mUseDedicatedAllocations;
++
++        if (!useDedicated && vk->vkGetImageMemoryRequirements2KHR) {
++            VkMemoryDedicatedRequirements dedicated_reqs{
++                VK_STRUCTURE_TYPE_MEMORY_DEDICATED_REQUIREMENTS, nullptr};
++            VkMemoryRequirements2 reqs{VK_STRUCTURE_TYPE_MEMORY_REQUIREMENTS_2, &dedicated_reqs};
++
++            VkImageMemoryRequirementsInfo2 info{VK_STRUCTURE_TYPE_IMAGE_MEMORY_REQUIREMENTS_INFO_2,
++                                                nullptr, infoPtr->image};
++            vk->vkGetImageMemoryRequirements2KHR(mDevice, &info, &reqs);
++            useDedicated = dedicated_reqs.requiresDedicatedAllocation;
++            infoPtr->imageMemReqs = reqs.memoryRequirements;
++        } else {
++            vk->vkGetImageMemoryRequirements(mDevice, infoPtr->image, &infoPtr->imageMemReqs);
++        }
++
++        // Currently we only care about two memory properties: DEVICE_LOCAL
++        // and HOST_VISIBLE; other memory properties specified in
++        // rcSetColorBufferVulkanMode2() call will be ignored for now.
++        infoPtr->memoryProperty = infoPtr->memoryProperty & (VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT |
++                                                             VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT);
++
++        infoPtr->memory.size = infoPtr->imageMemReqs.size;
++
++        // Determine memory type.
++        infoPtr->memory.typeIndex =
++            getValidMemoryTypeIndex(infoPtr->imageMemReqs.memoryTypeBits, infoPtr->memoryProperty);
++
++        GFXSTREAM_DEBUG(
++            "ColorBuffer %u, %ux%u, %s, "
++            "Memory [size: %llu, type: %d, props: %u / %u]",
++            colorBufferHandle, infoPtr->width, infoPtr->height, string_VkFormat(imageVkFormat),
++            infoPtr->memory.size, infoPtr->memory.typeIndex,
++            mDeviceInfo.memProps.memoryTypes[infoPtr->memory.typeIndex].propertyFlags,
++            infoPtr->memoryProperty);
++
++        const bool isHostVisible = (infoPtr->memoryProperty & VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT);
++        Optional<uint64_t> deviceAlignment = isHostVisible ? Optional<uint64_t>(infoPtr->imageMemReqs.alignment) : kNullopt;
++        Optional<VkImage> dedicatedImage = useDedicated ? Optional<VkImage>(infoPtr->image) : kNullopt;
++
++        // Allocate (ideally) external memory. Note: This funciton will set ColorBufferInfo::externalMemoryCompatible to denote if the allocation actually resulted in a memory allocation
++        // that is external-able.
++        bool allocRes = allocExternalMemory(vk, &infoPtr->memory,
++                                            deviceAlignment, kNullopt, dedicatedImage, infoPtr);
++        if (!allocRes) {
++            GFXSTREAM_ERROR("Failed to allocate ColorBuffer with Vulkan backing.");
++            return false;
++        }
++
++        infoPtr->memory.pageOffset = reinterpret_cast<uint64_t>(infoPtr->memory.mappedPtr) % kPageSize;
++        if (deviceAlignment.hasValue()) {
++            infoPtr->memory.bindOffset =
++                infoPtr->memory.pageOffset ? kPageSize - infoPtr->memory.pageOffset : 0u;
++        } else {
++            // Allocated as aligned..
++            infoPtr->memory.bindOffset = 0;
++        }
++
++        VkResult bindImageMemoryRes = vk->vkBindImageMemory(
++            mDevice, infoPtr->image, infoPtr->memory.memory, infoPtr->memory.bindOffset);
++
++        if (bindImageMemoryRes != VK_SUCCESS) {
++            GFXSTREAM_ERROR("Failed to bind image memory. Error: %s",
++                            string_VkResult(bindImageMemoryRes));
++            return false;
++        }
+     }
+
+     VkSamplerYcbcrConversionInfo ycbcrInfo = {
+@@ -3072,6 +3096,8 @@
+     if (createRes != VK_SUCCESS) {
+         GFXSTREAM_ERROR("Failed to create Vulkan image view for ColorBuffer %d, Error: %s",
+                         colorBufferHandle, string_VkResult(createRes));
++        vk->vkDestroyImage(mDevice, infoPtr->image, nullptr);
++        freeExternalMemoryLocked(vk, &infoPtr->memory);
+         return false;
+     }
+
+@@ -3080,7 +3106,7 @@
+     mDebugUtilsHelper.addDebugLabel(infoPtr->memory.memory, "ColorBuffer:%d", colorBufferHandle);
+
+     infoPtr->initialized = true;
+-
++    mColorBuffers.emplace(colorBufferHandle, std::move(res));
+     return true;
+ }
+
+diff --git a/host/frame_buffer.h b/host/frame_buffer.h
+--- a/host/frame_buffer.h
++++ b/host/frame_buffer.h
+@@ -149,7 +149,7 @@
+     // Variant of createColorBuffer except with a particular
+     // handle already assigned. This is for use with
+     // virtio-gpu's RESOURCE_CREATE ioctl.
+-    void createColorBufferWithResourceHandle(int p_width, int p_height,
++    bool createColorBufferWithResourceHandle(int p_width, int p_height,
+                                              GfxstreamFormat format,
+                                              HandleType handle);
+
+diff --git a/host/frame_buffer.cpp b/host/frame_buffer.cpp
+--- a/host/frame_buffer.cpp
++++ b/host/frame_buffer.cpp
+@@ -391,7 +391,7 @@
+     HandleType createColorBufferDeprecated(int width, int height,
+                                            GLenum internalFormat,
+                                            FrameworkFormat frameworkFormat);
+-    void createColorBufferWithResourceHandle(int p_width, int p_height,
++    bool createColorBufferWithResourceHandle(int p_width, int p_height,
+                                              GfxstreamFormat format, HandleType handle);
+     void createColorBufferWithResourceHandleDeprecated(int width, int height,
+                                                        GLenum internalFormat,
+@@ -2120,7 +2120,7 @@
+     return createColorBuffer(width, height, format);
+ }
+
+-void FrameBuffer::Impl::createColorBufferWithResourceHandle(int p_width, int p_height,
++bool FrameBuffer::Impl::createColorBufferWithResourceHandle(int p_width, int p_height,
+                                                             GfxstreamFormat format,
+                                                             HandleType handle) {
+     {
+@@ -2131,10 +2131,11 @@
+
+         // Check for handle collision
+         if (m_colorbuffers.count(handle) != 0) {
+-            GFXSTREAM_FATAL("ColorBuffer:%d already exists!", handle);
+-        }
+-
+-        createColorBufferWithResourceHandleLocked(p_width, p_height, format, handle);
++            GFXSTREAM_ERROR("ColorBuffer:%d already exists!", handle);
++            return false;
++        }
++
++        return createColorBufferWithResourceHandleLocked(p_width, p_height, format, handle) != 0;
+     }
+ }
+
+@@ -2151,7 +2152,7 @@
+         return;
+     }
+     auto format = *formatOpt;
+-    return createColorBufferWithResourceHandle(width, height, format, handle);
++    createColorBufferWithResourceHandle(width, height, format, handle);
+ }
+
+ HandleType FrameBuffer::Impl::createColorBufferWithResourceHandleLocked(
+@@ -2161,8 +2162,9 @@
+         ColorBuffer::create(m_emulationGl.get(), m_emulationVk.get(), p_width, p_height,
+                             format, handle, nullptr /*stream*/);
+     if (cb.get() == nullptr) {
+-        GFXSTREAM_FATAL("Failed to create ColorBuffer:%d format:%d with:%d height:%d",
++        GFXSTREAM_ERROR("Failed to create ColorBuffer:%d format:%d width:%d height:%d",
+                         handle, format, p_width, p_height);
++        return 0;
+     }
+
+     assert(m_colorbuffers.count(handle) == 0);
+@@ -5116,10 +5118,10 @@
+     return mImpl->createColorBufferDeprecated(width, height, internalFormat, frameworkFormat);
+ }
+
+-void FrameBuffer::createColorBufferWithResourceHandle(int width, int height,
++bool FrameBuffer::createColorBufferWithResourceHandle(int width, int height,
+                                                       GfxstreamFormat format,
+                                                       HandleType handle) {
+-    mImpl->createColorBufferWithResourceHandle(width, height, format, handle);
++    return mImpl->createColorBufferWithResourceHandle(width, height, format, handle);
+ }
+
+ void FrameBuffer::createColorBufferWithResourceHandleDeprecated(int width, int height,
+diff --git a/host/virtio_gpu_resource.cpp b/host/virtio_gpu_resource.cpp
+--- a/host/virtio_gpu_resource.cpp
++++ b/host/virtio_gpu_resource.cpp
+@@ -151,7 +151,8 @@
+         }
+         auto format = *formatOpt;
+
+-        FrameBuffer::getFB()->createColorBufferWithResourceHandle(args->width, args->height, format, args->handle);
++        if (!args->handle || !FrameBuffer::getFB()->createColorBufferWithResourceHandle(
++                args->width, args->height, format, args->handle)) return std::nullopt;
+         FrameBuffer::getFB()->setGuestManagedColorBufferLifetime(true /* guest manages lifetime */);
+         FrameBuffer::getFB()->openColorBuffer(args->handle);
+     } else {

@@ -1,0 +1,265 @@
+diff --git a/host/vulkan/android_blob.h b/host/vulkan/android_blob.h
+new file mode 100644
+--- /dev/null
++++ b/host/vulkan/android_blob.h
+@@ -0,0 +1,53 @@
++#pragma once
++
++#include <cstdint>
++#include <fcntl.h>
++#include <sys/mman.h>
++#include <sys/stat.h>
++#include <unistd.h>
++#ifdef __ANDROID__
++#include <linux/dma-buf.h>
++#include <sys/ioctl.h>
++#endif
++
++namespace gfxstream::host::vk {
++
++// A gralloc native handle can include metadata and multiple allocations.
++// The guest can map just one file, starting at offset zero. Only duplicate
++// an unambiguous writable backing store. Never take ownership of the input.
++static int duplicateBlobFd(const int* fds, int count, size_t bytes) {
++    if (!fds || count <= 0 || !bytes) return -1;
++    const size_t page = getpagesize();
++    if (bytes > SIZE_MAX - (page - 1)) return -1;
++    const size_t rounded = (bytes + page - 1) & ~(page - 1);
++    int selected = -1;
++    for (int i = 0; i < count; ++i) {
++        int fd = fds[i];
++        int flags = fcntl(fd, F_GETFL);
++        if (flags < 0 || (flags & O_ACCMODE) != O_RDWR) continue;
++        struct stat st{};
++        if (fstat(fd, &st) || st.st_size <= 0 || static_cast<uint64_t>(st.st_size) < bytes)
++            continue;
++        // Larger metadata allocations can themselves be valid DMA-BUFs.
++        // A multi-fd export with vendor padding is safer to stage.
++        if (count > 1 && static_cast<uint64_t>(st.st_size) != rounded) continue;
++        void* view = mmap(nullptr, bytes, PROT_READ | PROT_WRITE, MAP_SHARED, fd, 0);
++        if (view == MAP_FAILED) continue;
++        munmap(view, bytes);
++#ifdef __ANDROID__
++        // An auxiliary metadata file may also be large and writable.
++        // Verify the DMA-BUF CPU access protocol on multi-fd exports.
++        if (count > 1) {
++            dma_buf_sync sync{DMA_BUF_SYNC_START | DMA_BUF_SYNC_RW};
++            if (ioctl(fd, DMA_BUF_IOCTL_SYNC, &sync)) continue;
++            sync.flags = DMA_BUF_SYNC_END | DMA_BUF_SYNC_RW;
++            if (ioctl(fd, DMA_BUF_IOCTL_SYNC, &sync)) return -1;
++        }
++#endif
++        if (selected >= 0) return -1;
++        selected = fd;
++    }
++    return selected < 0 ? -1 : fcntl(selected, F_DUPFD_CLOEXEC, 0);
++}
++
++}  // namespace gfxstream::host::vk
+diff --git a/host/vulkan/vk_decoder_internal_structs.h b/host/vulkan/vk_decoder_internal_structs.h
+--- a/host/vulkan/vk_decoder_internal_structs.h
++++ b/host/vulkan/vk_decoder_internal_structs.h
+@@ -189,6 +189,8 @@
+     std::optional<gfxstream::base::SharedMemory> sharedMemory;
+
+     std::shared_ptr<PrivateMemory> privateMemory;
++    // Only host-visible exports may be mapped as linear Android BLOBs.
++    bool androidBlob = false;
+     // Previous synchronized contents of a staged host-visible allocation.
+     std::shared_ptr<StagedMapping> staging;
+     // virtio-gpu blobs
+diff --git a/host/vulkan/vk_decoder_global_state.cpp b/host/vulkan/vk_decoder_global_state.cpp
+--- a/host/vulkan/vk_decoder_global_state.cpp
++++ b/host/vulkan/vk_decoder_global_state.cpp
+@@ -34,6 +34,9 @@
+ // only. The code only uses plain AHardwareBuffer*, so the NDK header
+ // provides everything needed for this translation unit.
+ #include <android/hardware_buffer.h>
++#include <cutils/native_handle.h>
++#include <dlfcn.h>
++#include "android_blob.h"
+ #endif
+
+ #ifdef __APPLE__
+@@ -115,6 +118,29 @@
+     d.vkCmdWaitEvents2 = sync(d.vkCmdWaitEvents2, d.vkCmdWaitEvents2KHR);
+     d.vkCmdWriteTimestamp2 = sync(d.vkCmdWriteTimestamp2, d.vkCmdWriteTimestamp2KHR);
+ }
++
++#ifdef __ANDROID__
++// The allocation probe cannot predict the fd layout of a Vulkan export.
++// Inspect the actual BLOB while its owning AHardwareBuffer is still live.
++static int exportAndroidBlob(AHardwareBuffer* buffer, VkDeviceSize size) {
++    if (!buffer || !size) return -1;
++    AHardwareBuffer_Desc desc{};
++    AHardwareBuffer_describe(buffer, &desc);
++    if (desc.format != AHARDWAREBUFFER_FORMAT_BLOB || desc.height != 1 ||
++        desc.layers != 1 || desc.width < size) return -1;
++
++    using GetHandle = const native_handle_t* (*)(const AHardwareBuffer*);
++    static auto getHandle = []() -> GetHandle {
++        void* lib = dlopen("libnativewindow.so", RTLD_NOW | RTLD_LOCAL);
++        return lib ? reinterpret_cast<GetHandle>(dlsym(lib, "AHardwareBuffer_getNativeHandle"))
++                   : nullptr;
++    }();
++    const auto* handle = getHandle ? getHandle(buffer) : nullptr;
++    if (!handle || handle->version != static_cast<int>(sizeof(native_handle_t)) ||
++        handle->numFds > NATIVE_HANDLE_MAX_FDS) return -1;
++    return duplicateBlobFd(handle->data, handle->numFds, desc.width);
++}
++#endif
+
+ // Some allocators support external color images but reject CPU-mappable
+ // BLOBs with GPU_DATA_BUFFER. Test the contract, not the device name.
+@@ -1923,12 +1949,15 @@
+             physicalDeviceMemoryHelper->getGuestMemoryProperties();
+     }
+
+-    bool useAndroidStaging() const {
++    bool androidBlobTransport() const {
+         const auto& features = m_vkEmulation->getFeatures();
+         return features.ExternalBlob.enabled() && !features.SystemBlob.enabled() &&
+                !features.VulkanAllocateHostVisibleAsUdmabuf.enabled() &&
+-               m_vkEmulation->getExternalMemoryMode() == ExternalMemory::Mode::AndroidAHB &&
+-               needsStaging();
++               m_vkEmulation->getExternalMemoryMode() == ExternalMemory::Mode::AndroidAHB;
++    }
++
++    bool useAndroidStaging() const {
++        return androidBlobTransport() && needsStaging();
+     }
+
+     VkResult on_vkEnumerateDeviceExtensionProperties(gfxstream::base::BumpPool* pool,
+@@ -3676,7 +3705,7 @@
+     }
+
+     void syncStaged(VkDevice device, bool upload) {
+-        if (!useAndroidStaging()) return;
++        if (!mHasStagedBlobs.load(std::memory_order_acquire)) return;
+         std::vector<std::shared_ptr<StagedMapping>> mappings;
+         {
+             std::lock_guard<std::mutex> lock(mMutex);
+@@ -6267,6 +6296,7 @@
+         const bool emulateHostVisible = hostVisible && !importEmulatedExternalMemory;
+
+         std::optional<SharedMemory> sharedMemory = std::nullopt;
++        bool androidBlob = false;
+         std::optional<VkExportMemoryAllocateInfo> exportAllocateInfo;
+         std::shared_ptr<PrivateMemory> privateMemory = {};
+
+@@ -6383,12 +6413,10 @@
+
+                 sharedMemory = std::make_optional<SharedMemory>(std::move(memory));
+             } else if (useAndroidStaging()) {
+-                // The guest maps shared memory, while this process maps the actual Vulkan buffer.
+-                SharedMemory staging("vk-stage-" + std::to_string(sUniqueShmemId++),
+-                    ALIGN(localAllocInfo.allocationSize, (VkDeviceSize)getpagesize()));
+-                if (staging.create(0600)) return VK_ERROR_OUT_OF_HOST_MEMORY;
+-                sharedMemory.emplace(std::move(staging));
++                // Allocate shared backing on first export, just like a rejected direct BLOB.
++                androidBlob = true;
+             } else if (m_vkEmulation->getFeatures().ExternalBlob.enabled()) {
++                androidBlob = androidBlobTransport();
+                 VkExternalMemoryHandleTypeFlags handleTypes =
+                     m_vkEmulation->getDefaultExternalMemoryHandleType();
+ #ifdef __linux__
+@@ -6486,6 +6514,7 @@
+         memoryInfo.size = localAllocInfo.allocationSize;
+         memoryInfo.device = device;
+         memoryInfo.memoryIndex = localAllocInfo.memoryTypeIndex;
++        memoryInfo.androidBlob = androidBlob;
+
+         if (importCbInfoPtr) {
+             memoryInfo.boundColorBuffer = importCbInfoPtr->colorBuffer;
+@@ -6945,7 +6974,13 @@
+         hostBlobId = (info->blobId && !hostBlobId) ? info->blobId : hostBlobId;
+
+ #ifdef __ANDROID__
+-        if (useAndroidStaging() && info->sharedMemory) {
++        auto stageBlob = [&]() -> VkResult {
++            if (!info->sharedMemory) {
++                SharedMemory shared("vk-stage-" + std::to_string(sUniqueShmemId++),
++                    ALIGN(info->size, (VkDeviceSize)getpagesize()));
++                if (shared.create(0600)) return VK_ERROR_OUT_OF_HOST_MEMORY;
++                info->sharedMemory.emplace(std::move(shared));
++            }
+             if (!info->ptr) {
+                 if (vk->vkMapMemory(device, memory, 0, info->size, 0, &info->ptr) != VK_SUCCESS)
+                     return VK_ERROR_MEMORY_MAP_FAILED;
+@@ -6959,6 +6994,7 @@
+                 staging->guest = static_cast<uint8_t*>(info->sharedMemory->get());
+                 staging->size = info->size;
+                 info->staging = std::move(staging);
++                mHasStagedBlobs.store(true, std::memory_order_release);
+             }
+             const int fd = fcntl(info->sharedMemory->getFd(), F_DUPFD_CLOEXEC, 0);
+             if (fd < 0) return VK_ERROR_OUT_OF_HOST_MEMORY;
+@@ -6966,7 +7002,8 @@
+                     fd, STREAM_HANDLE_TYPE_MEM_SHM, info->caching, std::nullopt))
+                 return VK_ERROR_INVALID_EXTERNAL_HANDLE;
+             return VK_SUCCESS;
+-        }
++        };
++        if (info->androidBlob && (info->sharedMemory || useAndroidStaging())) return stageBlob();
+ #endif
+         if ((m_vkEmulation->getFeatures().SystemBlob.enabled() ||
+              m_vkEmulation->getFeatures().VulkanAllocateHostVisibleAsUdmabuf.enabled()) &&
+@@ -7008,6 +7045,26 @@
+             }
+
+             auto exportedMemoryOpt = exportMemoryHandle(deviceInfo, vk, device, memory);
++#ifdef __ANDROID__
++            if (info->androidBlob) {
++                int fd = -1;
++                if (exportedMemoryOpt &&
++                    exportedMemoryOpt->streamHandleType == STREAM_HANDLE_TYPE_PLATFORM_AHB) {
++                    fd = exportAndroidBlob(reinterpret_cast<AHardwareBuffer*>(
++                            exportedMemoryOpt->handle), info->size);
++                }
++                if (fd < 0) {
++                    static std::once_flag once;
++                    std::call_once(once, [] {
++                        GFXSTREAM_INFO("No unique writable DMA-BUF for Vulkan BLOB; staging this allocation");
++                    });
++                    return stageBlob();
++                }
++                // Pass the fd directly. The bridge's AHB callback only understands
++                // descriptor zero. Release the Vulkan-acquired AHB via its owner.
++                exportedMemoryOpt.emplace(fd, STREAM_HANDLE_TYPE_MEM_DMABUF);
++            }
++#endif
+             if (!exportedMemoryOpt) {
+                 return VK_ERROR_OUT_OF_HOST_MEMORY;
+             }
+@@ -10460,6 +10517,7 @@
+     bool mLogging = false;
+     bool mVerbosePrints = false;
+     bool mUseOldMemoryCleanupPath = false;
++    std::atomic<bool> mHasStagedBlobs{false};
+
+     std::mutex mMutex;
+
+diff --git a/host/vulkan/vulkan_boxed_handles.cpp b/host/vulkan/vulkan_boxed_handles.cpp
+--- a/host/vulkan/vulkan_boxed_handles.cpp
++++ b/host/vulkan/vulkan_boxed_handles.cpp
+@@ -94,7 +94,8 @@
+     *storedItem = item;
+     std::lock_guard<std::mutex> lock(mMutex);
+     if (oldHandle) {
+-        mReverseMap.erase(oldHandle);
++        auto it = mReverseMap.find(oldHandle);
++        if (it != mReverseMap.end() && it->second == handle) mReverseMap.erase(it);
+     }
+     mReverseMap[(UnboxedHandle)(item.underlying)] = handle;
+ }
+@@ -103,7 +104,9 @@
+     auto item = get(h);
+     if (item) {
+         std::lock_guard<std::mutex> lock(mMutex);
+-        mReverseMap.erase((UnboxedHandle)(item->underlying));
++        // A driver can reuse the address before delayed disposal of the old box.
++        auto it = mReverseMap.find((UnboxedHandle)item->underlying);
++        if (it != mReverseMap.end() && it->second == h) mReverseMap.erase(it);
+     }
+     mStore.remove(h);
+ }
