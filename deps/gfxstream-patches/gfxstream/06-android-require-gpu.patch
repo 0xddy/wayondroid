@@ -1,0 +1,55 @@
+diff --git a/host/vulkan/vk_common_operations.cpp b/host/vulkan/vk_common_operations.cpp
+--- a/host/vulkan/vk_common_operations.cpp
++++ b/host/vulkan/vk_common_operations.cpp
+@@ -653,6 +653,27 @@
+     return result.str();
+ }
+
++#ifdef __ANDROID__
++// A working Vulkan loader may expose only a CPU ICD. Validate even single-device
++// and explicitly selected paths, preserving indices into the physical device list.
++template <typename Devices>
++static int selectAndroidGpu(const Devices& devices, int preferred) {
++    const auto eligible = [](const auto& info) {
++        const auto& props = info.physdevProps;
++        return info.hasGraphicsQueueFamily && props.apiVersion >= VK_API_VERSION_1_1 &&
++               (props.deviceType == VK_PHYSICAL_DEVICE_TYPE_INTEGRATED_GPU ||
++                props.deviceType == VK_PHYSICAL_DEVICE_TYPE_DISCRETE_GPU ||
++                props.deviceType == VK_PHYSICAL_DEVICE_TYPE_VIRTUAL_GPU);
++    };
++    if (preferred >= 0 && static_cast<size_t>(preferred) < devices.size() &&
++        eligible(devices[preferred])) return preferred;
++    for (size_t i = 0; i < devices.size(); ++i) {
++        if (eligible(devices[i])) return static_cast<int>(i);
++    }
++    return -1;
++}
++#endif
++
+ // Checks if the user enforced a specific GPU, it can be done via index or name.
+ // Otherwise try to find the best device with discrete GPU and high vulkan API level.
+ // Scoring of the devices is done by some implicit choices based on known driver
+@@ -1055,7 +1076,8 @@
+     GFXSTREAM_DEBUG("Found %d Vulkan physical device(s).", physicalDeviceCount);
+
+     if (physicalDeviceCount == 0) {
+-        GFXSTREAM_FATAL("No physical devices available.");
++        GFXSTREAM_ERROR("No physical devices available.");
++        return nullptr;
+     }
+
+     std::vector<DeviceSupportInfo> deviceInfos(physicalDeviceCount);
+@@ -1299,6 +1321,13 @@
+     // When there are multiple physical devices, find the best one or enable selecting
+     // the one enforced by environment variable setting.
+     int selectedGpuIndex = emulation->getSelectedGpuIndex(deviceInfos);
++#ifdef __ANDROID__
++    selectedGpuIndex = selectAndroidGpu(deviceInfos, selectedGpuIndex);
++    if (selectedGpuIndex < 0) {
++        GFXSTREAM_ERROR("Vulkan 1.1+ GPU with a graphics queue required.");
++        return nullptr;
++    }
++#endif
+
+     emulation->mPhysicalDevice = physicalDevices[selectedGpuIndex];
+     emulation->mPhysicalDeviceIndex = selectedGpuIndex;
