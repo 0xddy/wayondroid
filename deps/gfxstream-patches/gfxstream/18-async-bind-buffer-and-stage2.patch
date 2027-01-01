@@ -1,0 +1,146 @@
+diff --git a/host/vulkan/vk_decoder.cpp b/host/vulkan/vk_decoder.cpp
+index 76f20d8..b785c72 100644
+--- a/host/vulkan/vk_decoder.cpp
++++ b/host/vulkan/vk_decoder.cpp
+@@ -22885,6 +22885,36 @@ size_t VkDecoder::Impl::decode(void* buf, size_t len, IOStream* ioStream,
+                     seqnoPtr->fetch_add(1, std::memory_order_seq_cst);
+                 break;
+             }
++            case gfxstream::fence_status::kOpBindBufferMemoryAsync: {
++                GFXSTREAM_TRACE_EVENT(GFXSTREAM_TRACE_DECODER_CATEGORY,
++                                      "VkDecoder vkBindBufferMemoryAsyncVINE");
++                uint64_t rawDevice = 0;
++                uint64_t rawBuffer = 0;
++                uint64_t rawMemory = 0;
++                uint64_t memoryOffset = 0;
++                memcpy(&rawDevice, *readStreamPtrPtr, sizeof(uint64_t));
++                *readStreamPtrPtr += sizeof(uint64_t);
++                memcpy(&rawBuffer, *readStreamPtrPtr, sizeof(uint64_t));
++                *readStreamPtrPtr += sizeof(uint64_t);
++                memcpy(&rawMemory, *readStreamPtrPtr, sizeof(uint64_t));
++                *readStreamPtrPtr += sizeof(uint64_t);
++                memcpy(&memoryOffset, *readStreamPtrPtr, sizeof(uint64_t));
++                *readStreamPtrPtr += sizeof(uint64_t);
++                VkDevice device = (VkDevice)rawDevice;
++                auto vk = dispatch_VkDevice(device);
++                VkBuffer buffer = rawBuffer ? unbox_VkBuffer((VkBuffer)rawBuffer) : VK_NULL_HANDLE;
++                VkDeviceMemory memory =
++                    rawMemory ? unbox_VkDeviceMemory((VkDeviceMemory)rawMemory) : VK_NULL_HANDLE;
++                if (CC_LIKELY(vk)) {
++                    m_state->on_vkBindBufferMemoryAsyncVINE(&m_pool, snapshotApiCallHandle, device,
++                                                            buffer, memory, memoryOffset);
++                }
++                vkStream->unsetHandleMapping();
++                vkReadStream->clearPool();
++                if (m_queueSubmitWithCommandsEnabled)
++                    seqnoPtr->fetch_add(1, std::memory_order_seq_cst);
++                break;
++            }
+             default: {
+                 if (m_snapshotsEnabled) {
+                     m_state->snapshot()->destroyApiCallInfoIfUnused(snapshotApiCallHandle);
+diff --git a/host/vulkan/vk_decoder_global_state.cpp b/host/vulkan/vk_decoder_global_state.cpp
+index eb459d6..e1837fa 100644
+--- a/host/vulkan/vk_decoder_global_state.cpp
++++ b/host/vulkan/vk_decoder_global_state.cpp
+@@ -3035,6 +3035,30 @@ class VkDecoderGlobalState::Impl {
+         return setBufferMemoryBindInfoLocked(device, buffer, memory, memoryOffset);
+     }
+ 
++    void on_vkBindBufferMemoryAsyncVINE(gfxstream::base::BumpPool* pool,
++                                        VkSnapshotApiCallHandle apiCallHandle,
++                                        VkDevice boxed_device, VkBuffer buffer,
++                                        VkDeviceMemory memory, VkDeviceSize memoryOffset) {
++        const VkResult res =
++            on_vkBindBufferMemory(pool, apiCallHandle, boxed_device, buffer, memory, memoryOffset);
++        if (res != VK_SUCCESS) {
++            std::shared_ptr<FenceStatusTable> statusTable;
++            {
++                std::lock_guard<std::mutex> lock(mMutex);
++                auto* deviceInfo = gfxstream::base::find(mDeviceInfo, unbox_VkDevice(boxed_device));
++                if (deviceInfo) statusTable = deviceInfo->fenceStatus;
++            }
++            if (statusTable) statusTable->setFlag(gfxstream::fence_status::kFlagDeviceLost);
++            if (res == VK_ERROR_DEVICE_LOST) {
++                on_DeviceLost();
++            } else {
++                GFXSTREAM_ERROR(
++                    "on_vkBindBufferMemoryAsyncVINE failed: %d (buf=%p mem=%p off=%llu)",
++                    res, buffer, memory, (unsigned long long)memoryOffset);
++            }
++        }
++    }
++
+     VkResult on_vkBindBufferMemory2(gfxstream::base::BumpPool* pool, VkSnapshotApiCallHandle,
+                                     VkDevice boxed_device, uint32_t bindInfoCount,
+                                     const VkBindBufferMemoryInfo* pBindInfos) {
+@@ -7905,11 +7929,33 @@ class VkDecoderGlobalState::Impl {
+             for (uint32_t j = 0; j < src.waitSemaphoreInfoCount; ++j) {
+                 const auto& wait = src.pWaitSemaphoreInfos[j];
+                 waits[waitOff] = wait.semaphore;
+-                // Preserve legacy wait stages. New high bits have no 1.1 equivalent.
+-                const auto stage = static_cast<VkPipelineStageFlags>(wait.stageMask);
+-                stages[waitOff] = stage && stage == wait.stageMask
+-                                      ? stage
+-                                      : static_cast<VkPipelineStageFlags>(VK_PIPELINE_STAGE_ALL_COMMANDS_BIT);
++                // Map Vulkan 1.3 Stage2 bits precisely onto Vulkan 1.1 stage masks
++                // to avoid unnecessary VK_PIPELINE_STAGE_ALL_COMMANDS_BIT stalls on
++                // Adreno TBDR hardware while preserving full sync semantics.
++                const uint64_t mask = static_cast<uint64_t>(wait.stageMask);
++                VkPipelineStageFlags mapped =
++                    static_cast<VkPipelineStageFlags>(mask & 0xFFFFFFFFULL);
++                uint64_t hi = mask & ~0xFFFFFFFFULL;
++                if (hi & (VK_PIPELINE_STAGE_2_COPY_BIT | VK_PIPELINE_STAGE_2_RESOLVE_BIT |
++                          VK_PIPELINE_STAGE_2_BLIT_BIT | VK_PIPELINE_STAGE_2_CLEAR_BIT)) {
++                    mapped |= VK_PIPELINE_STAGE_TRANSFER_BIT;
++                    hi &= ~(VK_PIPELINE_STAGE_2_COPY_BIT | VK_PIPELINE_STAGE_2_RESOLVE_BIT |
++                            VK_PIPELINE_STAGE_2_BLIT_BIT | VK_PIPELINE_STAGE_2_CLEAR_BIT);
++                }
++                if (hi & (VK_PIPELINE_STAGE_2_INDEX_INPUT_BIT |
++                          VK_PIPELINE_STAGE_2_VERTEX_ATTRIBUTE_INPUT_BIT)) {
++                    mapped |= VK_PIPELINE_STAGE_VERTEX_INPUT_BIT;
++                    hi &= ~(VK_PIPELINE_STAGE_2_INDEX_INPUT_BIT |
++                            VK_PIPELINE_STAGE_2_VERTEX_ATTRIBUTE_INPUT_BIT);
++                }
++                if (hi & VK_PIPELINE_STAGE_2_PRE_RASTERIZATION_SHADERS_BIT) {
++                    mapped |= VK_PIPELINE_STAGE_ALL_GRAPHICS_BIT;
++                    hi &= ~VK_PIPELINE_STAGE_2_PRE_RASTERIZATION_SHADERS_BIT;
++                }
++                stages[waitOff] =
++                    (mapped && hi == 0)
++                        ? mapped
++                        : static_cast<VkPipelineStageFlags>(VK_PIPELINE_STAGE_ALL_COMMANDS_BIT);
+                 ++waitOff;
+             }
+             VkSemaphore* subSignals = src.signalSemaphoreInfoCount ? signals + sigOff : nullptr;
+@@ -11642,6 +11688,14 @@ void VkDecoderGlobalState::on_vkCreateBufferAsyncVINE(gfxstream::base::BumpPool*
+                                       asyncSeq);
+ }
+ 
++void VkDecoderGlobalState::on_vkBindBufferMemoryAsyncVINE(gfxstream::base::BumpPool* pool,
++                                                          VkSnapshotApiCallHandle apiCallHandle,
++                                                          VkDevice device, VkBuffer buffer,
++                                                          VkDeviceMemory memory,
++                                                          VkDeviceSize memoryOffset) {
++    mImpl->on_vkBindBufferMemoryAsyncVINE(pool, apiCallHandle, device, buffer, memory, memoryOffset);
++}
++
+ void VkDecoderGlobalState::on_vkDestroyFence(gfxstream::base::BumpPool* pool,
+                                              VkSnapshotApiCallHandle apiCallHandle, VkDevice device,
+                                              VkFence fence,
+diff --git a/host/vulkan/vk_decoder_global_state.h b/host/vulkan/vk_decoder_global_state.h
+index c6f4152..2691345 100644
+--- a/host/vulkan/vk_decoder_global_state.h
++++ b/host/vulkan/vk_decoder_global_state.h
+@@ -254,6 +254,11 @@ class VkDecoderGlobalState {
+                                    VkSnapshotApiCallHandle apiCallHandle, VkDevice device,
+                                    uint32_t fenceCount, const VkFence* pFences, uint64_t asyncSeq);
+ 
++    void on_vkBindBufferMemoryAsyncVINE(gfxstream::base::BumpPool* pool,
++                                        VkSnapshotApiCallHandle apiCallHandle, VkDevice device,
++                                        VkBuffer buffer, VkDeviceMemory memory,
++                                        VkDeviceSize memoryOffset);
++
+     void on_vkDestroyBuffer(gfxstream::base::BumpPool* pool, VkSnapshotApiCallHandle apiCallHandle,
+                             VkDevice device, VkBuffer buffer,
+                             const VkAllocationCallbacks* pAllocator);

@@ -37,7 +37,7 @@ static uint32_t stub_lo_of(uint64_t a) { return (uint32_t)(a & 0xffffffffu); }
 static uint32_t stub_hi_of(uint64_t a) { return (uint32_t)(a >> 32); }
 
 /* Leaf actions of the NR search tree. */
-enum leaf_kind { LEAF_PLAIN, LEAF_CLOSE, LEAF_FCNTL, LEAF_IOCTL, LEAF_CLONE, LEAF_SIGMASK, LEAF_MMAP };
+enum leaf_kind { LEAF_PLAIN, LEAF_CLOSE, LEAF_DUP3, LEAF_FCNTL, LEAF_IOCTL, LEAF_CLONE, LEAF_SIGMASK, LEAF_MMAP };
 
 struct build_ctx {
 	struct sock_filter *prog;
@@ -56,7 +56,9 @@ struct build_ctx {
 static enum leaf_kind leaf_kind(const struct build_ctx *c, int nr)
 {
 	if (nr == TAWC_SYS_clone) return LEAF_CLONE;
-	if (nr == TAWC_SYS_close && c->close_floor > 0) return LEAF_CLOSE;
+	if ((nr == TAWC_SYS_close || nr == TAWC_SYS_dup || nr == TAWC_SYS_fchdir) &&
+	    c->close_floor > 0) return LEAF_CLOSE;
+	if (nr == TAWC_SYS_dup3 && c->close_floor > 0) return LEAF_DUP3;
 	if (nr == TAWC_SYS_fcntl && c->close_floor > 0) return LEAF_FCNTL;
 	if (nr == TAWC_SYS_ioctl && c->close_floor > 0) return LEAF_IOCTL;
 	if (nr == TAWC_SYS_mmap && c->close_floor > 0) return LEAF_MMAP;
@@ -69,6 +71,7 @@ static size_t action_len(enum leaf_kind k)
 {
 	switch (k) {
 	case LEAF_CLOSE: return 4;  /* LD a0, JGE, JA ipcheck, RET ALLOW */
+	case LEAF_DUP3:  return 6;  /* LD a0, JGE, LD a1, JGE, JA ipcheck, RET ALLOW */
 	case LEAF_FCNTL: return 7;  /* + LD a1, JEQ, JEQ */
 	case LEAF_IOCTL: return 15; /* LD a1, 4xTC*S2, AND 0xff00, 5xtype, LD a0, JGE, JA, ALLOW */
 	case LEAF_CLONE: return 4;  /* LD a0, JSET, RET ALLOW, JA ipcheck */
@@ -118,8 +121,20 @@ static int emit_tree(struct build_ctx *c, size_t lo, size_t hi)
 				return 0;
 			switch (kind) {
 			case LEAF_CLOSE:
-				/* TRAP-candidate only for fd >= floor. */
+				/* TRAP-candidate only for fd >= floor (close, dup, fchdir). */
 				if (!emit(c, (struct sock_filter)TAWC_BPF_S(BPF_LD | BPF_W | BPF_ABS, 16)) ||
+				    !emit(c, (struct sock_filter)TAWC_BPF_J(BPF_JMP | BPF_JGE | BPF_K,
+						(uint32_t)c->close_floor, 0, 1)) ||
+				    !emit_ja_ipcheck(c) ||
+				    !emit(c, (struct sock_filter)TAWC_BPF_S(BPF_RET | BPF_K, SECCOMP_RET_ALLOW)))
+					return 0;
+				break;
+			case LEAF_DUP3:
+				/* TRAP-candidate only when oldfd >= floor or newfd >= floor. */
+				if (!emit(c, (struct sock_filter)TAWC_BPF_S(BPF_LD | BPF_W | BPF_ABS, 16)) ||
+				    !emit(c, (struct sock_filter)TAWC_BPF_J(BPF_JMP | BPF_JGE | BPF_K,
+						(uint32_t)c->close_floor, 2, 0)) ||
+				    !emit(c, (struct sock_filter)TAWC_BPF_S(BPF_LD | BPF_W | BPF_ABS, 24)) ||
 				    !emit(c, (struct sock_filter)TAWC_BPF_J(BPF_JMP | BPF_JGE | BPF_K,
 						(uint32_t)c->close_floor, 0, 1)) ||
 				    !emit_ja_ipcheck(c) ||

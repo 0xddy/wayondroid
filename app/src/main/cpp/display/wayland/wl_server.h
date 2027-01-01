@@ -31,6 +31,14 @@ constexpr uint32_t kShmXrgb8888 = 1;           // bytes B G R X
 constexpr uint32_t kShmAbgr8888 = 0x34324241;  // bytes R G B A
 constexpr uint32_t kShmXbgr8888 = 0x34324258;  // bytes R G B X
 
+constexpr uint32_t kGpuTransformMask = 7u;
+constexpr uint32_t kGpuTransformHasAcquireFence = 0x100u;
+
+// High-bit flags on the 4-byte resource word sent over wayland-0.sync.
+constexpr uint32_t kSyncAcquireOnlyBit = 0x80000000u;
+constexpr uint32_t kSyncPreCommitBit = 0x40000000u;
+constexpr uint32_t kSyncResourceMask = 0x3FFFFFFFu;
+
 class FrameSink {
 public:
     virtual ~FrameSink() = default;
@@ -40,13 +48,14 @@ public:
     // One committed buffer, valid only during the call
     virtual void frame(const uint8_t* pixels, uint32_t width, uint32_t height, uint32_t stride, uint32_t shm_format) = 0;
     // One committed buffer that is a host GPU resource (Android HAL format)
-    // and optional Android HAL_TRANSFORM_* bitmask (0..7)
+    // and optional Android HAL_TRANSFORM_* bitmask (0..7) | kGpuTransformHasAcquireFence
     virtual void gpu_frame(uint32_t /*resource*/, uint32_t /*width*/, uint32_t /*height*/,
                            uint32_t /*format*/, uint32_t /*transform*/ = 0) {}
     // The host shows GPU buffers as they are, so one goes back to the
     // client only once the host shows a later frame. gpu_seq() names the
     // last gpu_frame; a sink without a host frees replaced buffers at once.
     virtual uint32_t gpu_seq() const { return 0; }
+    virtual uint32_t next_gpu_seq() const { return gpu_seq() + 2u; }
     virtual bool gpu_shown_after(uint32_t /*seq*/) const { return true; }
 };
 
@@ -56,6 +65,7 @@ struct InputConn {
     int fd = -1;
     std::string buf;
     bool watch = false;
+    bool watch_fence = false;
     CompletionPort::Key key = 0;
 };
 
@@ -68,6 +78,12 @@ struct SyncConn {
 };
 
 struct PendingReleaseFence {
+    uint32_t resource = 0;
+    int fd = -1;
+    uint32_t since_ms = 0;
+};
+
+struct PendingAcquireFence {
     uint32_t resource = 0;
     int fd = -1;
     uint32_t since_ms = 0;
@@ -107,11 +123,18 @@ private:
     void accept_client();
     void accept_input();
     void accept_sync();
-    void frame_ready();
+    void frame_ready(bool skip_fence_watchers = false);
+    // Sends (seq, optional acquire_fd) to watch_fence subscribers BEFORE
+    // publishing seq to vinefb. Takes ownership of acquire_fd and closes it.
+    // Returns true if acquire_fd >= 0 was delivered to at least one watcher.
+    bool notify_gpu_fence(uint32_t seq, int acquire_fd);
+    void drain_sync_readable();
     bool watching() const;
     bool is_gpu_resource_held(uint32_t resource) const;
-    void register_release_fence(uint32_t resource, int fd);
+    void register_release_fence(uint32_t resource, int fd, bool pre_commit);
+    void register_acquire_fence(uint32_t resource, int fd);
     void take_pending_fences(uint32_t resource, std::vector<int>* out);
+    int take_pending_acquire_fence(uint32_t resource);
     void service_watchers();
     void service_sync_waiters();
     // false: drop the connection
@@ -133,6 +156,7 @@ private:
     std::list<InputConn> inputs_;
     std::list<SyncConn> syncs_;
     std::vector<PendingReleaseFence> pending_fences_;
+    std::vector<PendingAcquireFence> pending_acquires_;
     CompletionPort::Key pending_fence_key_ = 0;
     CompletionPort port_;
     void service(Client* client, uint32_t events);

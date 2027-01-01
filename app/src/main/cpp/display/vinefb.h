@@ -11,6 +11,8 @@ namespace vine::display {
 constexpr uint32_t kVineFbMagic = 0x31424656; // "VFB1"
 constexpr uint32_t kVineFbVersion = 1;
 constexpr uint32_t kVineFbHeaderSize = 4096;  // v1 byte offset inside the whole-file mapping, independent of AT_PAGESZ
+constexpr uint32_t kGpuTransformMask = 7u;
+constexpr uint32_t kGpuTransformHasAcquireFence = 0x100u;
 
 enum class VineFbFormat : uint32_t {
     RGBA_8888 = 0, // bytes in memory: R G B A (Android HAL_PIXEL_FORMAT_RGBA_8888)

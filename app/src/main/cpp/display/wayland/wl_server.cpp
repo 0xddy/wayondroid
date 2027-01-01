@@ -224,6 +224,13 @@ public:
 
     uint32_t next_serial() { return ++server_->serial_; }
     void count_frame() { server_->frame_ready(); }
+    void drain_sync_readable() { server_->drain_sync_readable(); }
+    int take_pending_acquire_fence(uint32_t resource) {
+        return server_->take_pending_acquire_fence(resource);
+    }
+    bool notify_gpu_fence(uint32_t seq, int acquire_fd) {
+        return server_->notify_gpu_fence(seq, acquire_fd);
+    }
 
     // false: drop the client
     bool on_readable();
@@ -743,9 +750,16 @@ void Surface::commit() {
         if (b && xdg && xdg->toplevel) {
             if (b->gpu_resource) {
                 b->last_used_seq = client->next_buffer_use();
+                client->drain_sync_readable();
+                const int acquire_fd = client->take_pending_acquire_fence(b->gpu_resource);
                 FrameSink* sink = client->server()->sink();
+                const uint32_t next_seq = sink->next_gpu_seq();
+                const bool forwarded_acquire = client->notify_gpu_fence(next_seq, acquire_fd);
+                const uint32_t xform =
+                    wl_transform_to_hal(pending_wl_transform) |
+                    (forwarded_acquire ? kGpuTransformHasAcquireFence : 0u);
                 sink->gpu_frame(b->gpu_resource, (uint32_t)b->width, (uint32_t)b->height, b->format,
-                                wl_transform_to_hal(pending_wl_transform));
+                                xform);
                 seq = sink->gpu_seq();
                 client->count_frame();
             } else if (const uint8_t* px = b->pixels()) {
@@ -1064,6 +1078,10 @@ Server::Server(FrameSink* sink, Log log) : sink_(sink), log_(std::move(log)) {
 Server::~Server() {
     for (auto& pf : pending_fences_) signal_and_close_fence(pf.fd);
     pending_fences_.clear();
+    for (auto& pa : pending_acquires_) {
+        if (pa.fd >= 0) close(pa.fd);
+    }
+    pending_acquires_.clear();
     clients_.clear();
     for (auto& s : syncs_) close(s.fd);
     if (sync_fd_ >= 0) {
@@ -1183,17 +1201,19 @@ static bool reply_sync_resource(int fd, uint32_t resource) {
     return n == (ssize_t)sizeof resource;
 }
 
-void Server::register_release_fence(uint32_t resource, int fd) {
+void Server::register_release_fence(uint32_t resource, int fd, bool pre_commit) {
     if (fd < 0) return;
     if (!resource || !watching()) {
         signal_and_close_fence(fd);
         return;
     }
-    for (auto it = clients_.rbegin(); it != clients_.rend(); ++it) {
-        if ((*it)->attach_release_fence(resource, fd)) return;
+    if (!pre_commit) {
+        for (auto it = clients_.rbegin(); it != clients_.rend(); ++it) {
+            if ((*it)->attach_release_fence(resource, fd)) return;
+        }
     }
-    // wayland-0.sync arrived slightly ahead of wayland-0's wl_surface.commit;
-    // hold briefly until Client::hold() adopts it (bounded by kHoldMaxMs).
+    // Pre-commit registration (or wayland-0.sync arriving slightly ahead of
+    // wayland-0's wl_surface.commit): hold until Client::hold() adopts it.
     if (pending_fences_.size() >= 16) {
         signal_and_close_fence(pending_fences_.front().fd);
         pending_fences_.erase(pending_fences_.begin());
@@ -1207,6 +1227,63 @@ void Server::register_release_fence(uint32_t resource, int fd) {
     }
 }
 
+void Server::register_acquire_fence(uint32_t resource, int fd) {
+    if (fd < 0) return;
+    if (!resource || !watching()) {
+        close(fd);
+        return;
+    }
+    // Replace any older unclaimed acquire fence for the same resource.
+    for (auto& pa : pending_acquires_) {
+        if (pa.resource == resource) {
+            if (pa.fd >= 0) close(pa.fd);
+            pa.fd = fd;
+            pa.since_ms = now_ms();
+            return;
+        }
+    }
+    if (pending_acquires_.size() >= 16) {
+        if (pending_acquires_.front().fd >= 0) close(pending_acquires_.front().fd);
+        pending_acquires_.erase(pending_acquires_.begin());
+    }
+    pending_acquires_.push_back({resource, fd, now_ms()});
+    if (!pending_fence_key_) {
+        pending_fence_key_ = port_.at(CompletionPort::now() + kHoldMaxMs, [this] {
+            pending_fence_key_ = 0;
+            service_sync_waiters();
+        });
+    }
+}
+
+int Server::take_pending_acquire_fence(uint32_t resource) {
+    if (!resource || pending_acquires_.empty()) return -1;
+    int found = -1;
+    for (size_t i = 0; i < pending_acquires_.size(); ++i) {
+        if (pending_acquires_[i].resource == resource) {
+            found = pending_acquires_[i].fd;
+            pending_acquires_.erase(pending_acquires_.begin() + (ptrdiff_t)i);
+            break;
+        }
+    }
+    if (pending_fences_.empty() && pending_acquires_.empty() && pending_fence_key_) {
+        port_.cancel(pending_fence_key_);
+        pending_fence_key_ = 0;
+    }
+    return found;
+}
+
+void Server::drain_sync_readable() {
+    for (auto it = syncs_.begin(); it != syncs_.end();) {
+        if (!read_sync(*it)) {
+            port_.cancel(it->key);
+            close(it->fd);
+            it = syncs_.erase(it);
+        } else {
+            ++it;
+        }
+    }
+}
+
 void Server::take_pending_fences(uint32_t resource, std::vector<int>* out) {
     if (!resource || !out || pending_fences_.empty()) return;
     for (size_t i = 0; i < pending_fences_.size();) {
@@ -1217,7 +1294,7 @@ void Server::take_pending_fences(uint32_t resource, std::vector<int>* out) {
             ++i;
         }
     }
-    if (pending_fences_.empty() && pending_fence_key_) {
+    if (pending_fences_.empty() && pending_acquires_.empty() && pending_fence_key_) {
         port_.cancel(pending_fence_key_);
         pending_fence_key_ = 0;
     }
@@ -1234,6 +1311,17 @@ void Server::service_sync_waiters() {
             pending_fences_.erase(pending_fences_.begin() + (ptrdiff_t)i);
         } else {
             const int left = (int)(kHoldMaxMs - (now - pf.since_ms));
+            if (next_wait < 0 || left < next_wait) next_wait = left;
+            ++i;
+        }
+    }
+    for (size_t i = 0; i < pending_acquires_.size();) {
+        const auto& pa = pending_acquires_[i];
+        if (detached || now - pa.since_ms >= kHoldMaxMs) {
+            if (pa.fd >= 0) close(pa.fd);
+            pending_acquires_.erase(pending_acquires_.begin() + (ptrdiff_t)i);
+        } else {
+            const int left = (int)(kHoldMaxMs - (now - pa.since_ms));
             if (next_wait < 0 || left < next_wait) next_wait = left;
             ++i;
         }
@@ -1287,38 +1375,51 @@ bool Server::read_sync(SyncConn& c) {
         mh.msg_control = ctrl;
         mh.msg_controllen = sizeof ctrl;
         const ssize_t n = recvmsg(c.fd, &mh, MSG_CMSG_CLOEXEC | MSG_DONTWAIT);
-        int rel_fd = -1;
+        int fd0 = -1;
+        int fd1 = -1;
         if (n >= 0) {
             for (cmsghdr* cm = CMSG_FIRSTHDR(&mh); cm; cm = CMSG_NXTHDR(&mh, cm)) {
                 if (cm->cmsg_level != SOL_SOCKET || cm->cmsg_type != SCM_RIGHTS) continue;
                 const size_t count = (cm->cmsg_len - CMSG_LEN(0)) / sizeof(int);
                 const int* fds = reinterpret_cast<const int*>(CMSG_DATA(cm));
                 for (size_t i = 0; i < count; ++i) {
-                    if (rel_fd < 0) rel_fd = fds[i];
-                    else signal_and_close_fence(fds[i]);
+                    if (fd0 < 0) fd0 = fds[i];
+                    else if (fd1 < 0) fd1 = fds[i];
+                    else close(fds[i]);
                 }
             }
         }
+        auto drop_fds = [&] {
+            if (fd0 >= 0) close(fd0);
+            if (fd1 >= 0) close(fd1);
+        };
         if (n < 0) {
-            signal_and_close_fence(rel_fd);
+            drop_fds();
             return errno == EAGAIN || errno == EINTR;
         }
         if (n == 0) {
-            signal_and_close_fence(rel_fd);
+            drop_fds();
             return false;
         }
         c.have += (size_t)n;
         if (c.have < sizeof c.buf) {
-            // Partial 4-byte message; do not hold an unassociated fd.
-            signal_and_close_fence(rel_fd);
+            // Partial 4-byte message; do not hold unassociated fds.
+            drop_fds();
             continue;
         }
-        uint32_t resource = 0;
-        memcpy(&resource, c.buf, sizeof resource);
+        uint32_t raw_word = 0;
+        memcpy(&raw_word, c.buf, sizeof raw_word);
         c.have = 0;
-        if (rel_fd >= 0) {
-            // Asynchronous eventfd release fence registration (no reply).
-            register_release_fence(resource, rel_fd);
+        const bool acquire_only = (raw_word & kSyncAcquireOnlyBit) != 0;
+        const bool pre_commit = (raw_word & kSyncPreCommitBit) != 0;
+        const uint32_t resource = raw_word & kSyncResourceMask;
+        if (acquire_only) {
+            if (fd0 >= 0) register_acquire_fence(resource, fd0);
+            if (fd1 >= 0) close(fd1);
+        } else if (fd0 >= 0) {
+            // Asynchronous eventfd release fence (+ optional GPU acquire sync_file).
+            register_release_fence(resource, fd0, pre_commit);
+            if (fd1 >= 0) register_acquire_fence(resource, fd1);
         } else if (!resource || !watching() || !is_gpu_resource_held(resource)) {
             c.waiting_resource = 0;
             if (!reply_sync_resource(c.fd, resource)) return false;
@@ -1359,9 +1460,50 @@ static void notify_frame(int fd) {
     do { n = send(fd, "F", 1, MSG_DONTWAIT | MSG_NOSIGNAL); } while (n < 0 && errno == EINTR);
 }
 
-void Server::frame_ready() {
+static bool notify_fence_record(int fd, uint32_t seq, int acquire_fd) {
+    iovec iov{&seq, sizeof seq};
+    alignas(cmsghdr) char ctrl[CMSG_SPACE(sizeof(int))]{};
+    msghdr mh{};
+    mh.msg_iov = &iov;
+    mh.msg_iovlen = 1;
+    if (acquire_fd >= 0) {
+        mh.msg_control = ctrl;
+        mh.msg_controllen = sizeof ctrl;
+        cmsghdr* cm = CMSG_FIRSTHDR(&mh);
+        cm->cmsg_level = SOL_SOCKET;
+        cm->cmsg_type = SCM_RIGHTS;
+        cm->cmsg_len = CMSG_LEN(sizeof(int));
+        memcpy(CMSG_DATA(cm), &acquire_fd, sizeof(int));
+    }
+    ssize_t n;
+    do { n = sendmsg(fd, &mh, MSG_DONTWAIT | MSG_NOSIGNAL); } while (n < 0 && errno == EINTR);
+    return n == (ssize_t)sizeof seq;
+}
+
+bool Server::notify_gpu_fence(uint32_t seq, int acquire_fd) {
+    if (acquire_fd < 0) return false;
+    bool delivered = false;
+    if (seq) {
+        for (const auto& c : inputs_) {
+            if (c.watch_fence && notify_fence_record(c.fd, seq, acquire_fd)) {
+                delivered = true;
+            }
+        }
+    }
+    close(acquire_fd);
+    return delivered;
+}
+
+void Server::frame_ready(bool skip_fence_watchers) {
     ++frames_;
-    for (const auto& c : inputs_) if (c.watch) notify_frame(c.fd);
+    for (const auto& c : inputs_) {
+        if (!c.watch) continue;
+        if (c.watch_fence) {
+            if (!skip_fence_watchers) notify_fence_record(c.fd, 0, -1);
+        } else {
+            notify_frame(c.fd);
+        }
+    }
 }
 
 bool Server::read_input(InputConn& c) {
@@ -1374,7 +1516,14 @@ bool Server::read_input(InputConn& c) {
     for (size_t nl; (nl = c.buf.find('\n', start)) != std::string::npos; start = nl + 1) {
         if (c.buf.compare(start, nl - start, "watch") == 0) {
             c.watch = true;
+            c.watch_fence = false;
             notify_frame(c.fd); // cover commits between open and subscribe
+            continue;
+        }
+        if (c.buf.compare(start, nl - start, "watch_fence") == 0) {
+            c.watch = true;
+            c.watch_fence = true;
+            notify_fence_record(c.fd, 0, -1);
             continue;
         }
         if (c.watch) {

@@ -14,6 +14,9 @@ constexpr uint32_t kMagic = 0x31424656; // "VFB1"
 constexpr uint32_t kVersion = 1;
 constexpr uint32_t kHeaderSize = 4096; // v1 file layout, never passed as an mmap offset
 
+constexpr uint32_t kGpuTransformMask = 7u;
+constexpr uint32_t kGpuTransformHasAcquireFence = 0x100u;
+
 enum Format : uint32_t { RGBA_8888 = 0, BGRA_8888 = 1, RGB_565 = 2, RGBX_8888 = 3 };
 
 struct Header {
@@ -74,6 +77,7 @@ public:
     uint32_t height() const { return header()->height; }
     uint32_t format() const { return header()->format; }
     uint32_t frame_seq() const { return __atomic_load_n(&header()->frame_seq, __ATOMIC_RELAXED); }
+    uint32_t next_gpu_seq() const { return base_ ? ((header()->frame_seq & ~1u) + 2u) : 0; }
     uint32_t host_shown_seq() const { return __atomic_load_n(&header()->host_shown_seq, __ATOMIC_ACQUIRE); }
 
     // Publishes one full frame, src_stride in bytes, a reader never sees a half-written frame
@@ -111,7 +115,7 @@ public:
         h->gpu_width = width;
         h->gpu_height = height;
         h->gpu_format = format;
-        h->gpu_transform = transform & 7u;
+        h->gpu_transform = transform & (kGpuTransformMask | kGpuTransformHasAcquireFence);
         h->frame_count = h->frame_count + 1;
         __atomic_store_n(&h->frame_seq, base_seq + 2, __ATOMIC_RELEASE);
         return true;

@@ -164,27 +164,21 @@ static int sync_connect(void) {
     return fd;
 }
 
-// Registers a non-consumable eventfd release fence with vine_wl for the GPU
-// resource just presented on the current DEVICE frame. vine_wl signals
-// (writes 1) and closes its duplicate once host presentFence +
-// previousReleaseFence have retired the buffer, or immediately if detached.
-// Ownership of the returned fd transfers to HWC2On1Adapter -> SurfaceFlinger
-// -> BLASTBufferQueue -> guest EGL/Vulkan, so hwc_set() never blocks.
-static int register_host_release_fence(uint32_t resource) {
-    if (resource == 0) return -1;
-    const int rel_fd = eventfd(0, EFD_CLOEXEC | EFD_NONBLOCK);
-    if (rel_fd < 0) return -1;
+#define VINE_SYNC_ACQUIRE_ONLY_BIT 0x80000000u
+#define VINE_SYNC_PRECOMMIT_BIT 0x40000000u
+#define VINE_SYNC_RESOURCE_MASK 0x3FFFFFFFu
 
+static bool send_sync_fences(uint32_t resource_word, const int* fds, size_t n_fds) {
+    if ((resource_word & VINE_SYNC_RESOURCE_MASK) == 0 || !fds || n_fds == 0 || n_fds > 2) {
+        return false;
+    }
     for (int attempt = 0; attempt < 2; ++attempt) {
         const int sfd = sync_connect();
-        if (sfd < 0) {
-            close(rel_fd);
-            return -1;
-        }
-        struct iovec iov = {.iov_base = &resource, .iov_len = sizeof(resource)};
+        if (sfd < 0) return false;
+        struct iovec iov = {.iov_base = &resource_word, .iov_len = sizeof(resource_word)};
         union {
             struct cmsghdr align;
-            char buf[CMSG_SPACE(sizeof(int))];
+            char buf[CMSG_SPACE(sizeof(int) * 2)];
         } ctrl;
         memset(&ctrl, 0, sizeof(ctrl));
         struct msghdr mh;
@@ -192,22 +186,21 @@ static int register_host_release_fence(uint32_t resource) {
         mh.msg_iov = &iov;
         mh.msg_iovlen = 1;
         mh.msg_control = ctrl.buf;
-        mh.msg_controllen = sizeof(ctrl.buf);
+        mh.msg_controllen = CMSG_SPACE(sizeof(int) * n_fds);
         struct cmsghdr* cm = CMSG_FIRSTHDR(&mh);
         cm->cmsg_level = SOL_SOCKET;
         cm->cmsg_type = SCM_RIGHTS;
-        cm->cmsg_len = CMSG_LEN(sizeof(int));
-        memcpy(CMSG_DATA(cm), &rel_fd, sizeof(int));
+        cm->cmsg_len = CMSG_LEN(sizeof(int) * n_fds);
+        memcpy(CMSG_DATA(cm), fds, sizeof(int) * n_fds);
 
         ssize_t sent;
         do {
             sent = sendmsg(sfd, &mh, MSG_NOSIGNAL | MSG_DONTWAIT);
         } while (sent < 0 && errno == EINTR);
-        if (sent == (ssize_t)sizeof(resource)) return rel_fd;
+        if (sent == (ssize_t)sizeof(resource_word)) return true;
         sync_disconnect();
     }
-    close(rel_fd);
-    return -1;
+    return false;
 }
 
 // Wait on a guest acquire sync_file fd using poll() (zero spinning) and consume it.
@@ -345,12 +338,21 @@ static int vine_hwc_set(vine_hwc_composer_device_1_t* dev, size_t numDisplays,
 
     if (!is_device_passthrough) {
         // Also key CLIENT framebuffer target handles by monotonic host_handle so
-        // FramebufferSurface reallocations can never hit stale buffer_map entries.
+        // FramebufferSurface reallocations can never hit stale buffer_map entries,
+        // and forward its acquire sync_file to vine_wl -> DisplayBridge -> host SF
+        // so hwcomposer.waydroid.so skips blocking sync_wait().
         if (d0 && d0->numHwLayers >= 1) {
             vine_hwc_layer_1_t* target = &d0->hwLayers[d0->numHwLayers - 1];
             vine_gpu_handle_info_t fb_info;
             if (target->compositionType == VINE_HWC_FRAMEBUFFER_TARGET &&
                 vine_hwc_extract_gpu_handle(target->handle, &fb_info)) {
+                if (target->acquireFenceFd >= 0 &&
+                    (fb_info.host_handle & ~VINE_SYNC_RESOURCE_MASK) == 0 &&
+                    send_sync_fences(fb_info.host_handle | VINE_SYNC_ACQUIRE_ONLY_BIT,
+                                     &target->acquireFenceFd, 1)) {
+                    close(target->acquireFenceFd);
+                    target->acquireFenceFd = -1;
+                }
                 const vine_native_handle_t* saved_handle = target->handle;
                 void* new_slot = NULL;
                 target->handle = resolve_stable_gpu_handle(saved_handle, fb_info.host_handle, &new_slot);
@@ -364,11 +366,33 @@ static int vine_hwc_set(vine_hwc_composer_device_1_t* dev, size_t numDisplays,
     }
 
     // Single-layer fullscreen DEVICE passthrough path:
-    // 1. Wait on the game layer's acquire fence so host display never reads an
-    //    unfinished frame.
+    // 1. Pre-register the non-consumable eventfd release fence AND forward the
+    //    game's GPU acquire sync_file fd to vine_wl -> DisplayBridge -> host
+    //    SurfaceFlinger in one SCM_RIGHTS sendmsg so neither hwc_set() nor
+    //    SurfaceFlinger stalls waiting for the GPU to finish rendering.
     const int acquire_fd = d0->hwLayers[0].acquireFenceFd;
     d0->hwLayers[0].acquireFenceFd = -1;
-    wait_and_close_acquire_fence(acquire_fd, 500);
+    int release_ev = -1;
+    if ((gpu_info.host_handle & ~VINE_SYNC_RESOURCE_MASK) == 0) {
+        release_ev = eventfd(0, EFD_CLOEXEC | EFD_NONBLOCK);
+    }
+    bool fences_forwarded = false;
+    if (release_ev >= 0) {
+        int send_fds[2] = {release_ev, acquire_fd};
+        const size_t n_fds = (acquire_fd >= 0) ? 2u : 1u;
+        fences_forwarded = send_sync_fences(
+            gpu_info.host_handle | VINE_SYNC_PRECOMMIT_BIT, send_fds, n_fds);
+        if (!fences_forwarded) {
+            close(release_ev);
+            release_ev = -1;
+        }
+    }
+    if (fences_forwarded) {
+        if (acquire_fd >= 0) close(acquire_fd);
+    } else {
+        // Fallback when wayland-0.sync is unavailable: wait safely before present.
+        wait_and_close_acquire_fence(acquire_fd, 500);
+    }
 
     // 2. Map this Kumquat host_handle to a stable, never-reused native_handle_t*
     //    slot so hwcomposer.waydroid.so's pointer-keyed buffer_map hits on
@@ -406,13 +430,12 @@ static int vine_hwc_set(vine_hwc_composer_device_1_t* dev, size_t numDisplays,
     d0->hwLayers[0] = saved_layer0;
     d0->hwLayers[1] = saved_target;
     d0->hwLayers[0].acquireFenceFd = -1;
-    // Return a real per-buffer eventfd release fence signaled by vine_wl once
-    // the host display retires this buffer. HWC2On1Adapter's 2-slot
-    // DeferredFence delivers it to SurfaceFlinger when releasing this exact
-    // buffer on the next frame, so continuous-loop games never overwrite live
-    // scanout buffers while hwc_set() never blocks for host VSync.
-    d0->hwLayers[0].releaseFenceFd =
-        (rc == 0) ? register_host_release_fence(gpu_info.host_handle) : -1;
+    if (rc == 0 && release_ev >= 0) {
+        d0->hwLayers[0].releaseFenceFd = release_ev;
+    } else {
+        if (release_ev >= 0) close(release_ev);
+        d0->hwLayers[0].releaseFenceFd = -1;
+    }
     d0->hwLayers[1].acquireFenceFd = -1;
     d0->hwLayers[1].releaseFenceFd = -1;
 

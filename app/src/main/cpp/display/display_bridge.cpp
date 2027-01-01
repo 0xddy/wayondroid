@@ -6,12 +6,15 @@
 #include <cstring>
 #include <cerrno>
 #include <cstdio>
+#include <algorithm>
+#include <dirent.h>
 #include <fcntl.h>
 #include <poll.h>
 #include <pthread.h>
 #include <sys/eventfd.h>
 #include <sys/inotify.h>
 #include <sys/socket.h>
+#include <sys/stat.h>
 #include <sys/un.h>
 #include <ctime>
 #include <dlfcn.h>
@@ -49,7 +52,7 @@ int subscribe(const std::string& path) {
     snprintf(sa.sun_path, sizeof sa.sun_path, "/proc/self/fd/%d/input", base);
     const int fd = socket(AF_UNIX, SOCK_STREAM | SOCK_NONBLOCK | SOCK_CLOEXEC, 0);
     const bool ok = fd >= 0 && connect(fd, reinterpret_cast<sockaddr*>(&sa), sizeof sa) == 0 &&
-                    send(fd, "watch\n", 6, MSG_NOSIGNAL) == 6;
+                    send(fd, "watch_fence\n", 12, MSG_NOSIGNAL) == 12;
     ::close(base);
     if (fd >= 0 && !ok) ::close(fd);
     return ok ? fd : -1;
@@ -76,15 +79,19 @@ public:
     void start(int refresh_hz) {
         const auto& api = load();
         if (!api.ready) return;
-        APerformanceHintManager* mgr = api.get_manager();
-        if (!mgr) return;
-        if (api.get_preferred_rate(mgr) <= 0) return;
-        const int32_t tid = static_cast<int32_t>(syscall(SYS_gettid));
+        mgr_ = api.get_manager();
+        if (!mgr_) return;
+        if (api.get_preferred_rate(mgr_) <= 0) {
+            mgr_ = nullptr;
+            return;
+        }
+        self_tid_ = static_cast<int32_t>(syscall(SYS_gettid));
         target_ns_ = frame_budget_ns(refresh_hz);
-        session_ = api.create_session(mgr, &tid, 1, target_ns_);
+        tids_ = {self_tid_};
+        session_ = api.create_session(mgr_, tids_.data(), tids_.size(), target_ns_);
         if (session_) {
             VINE_LOGI("ADPF display hint session active (tid=%d, target=%lld ns)",
-                      tid, static_cast<long long>(target_ns_));
+                      self_tid_, static_cast<long long>(target_ns_));
         }
     }
 
@@ -96,15 +103,33 @@ public:
         load().update_target(session_, target_ns_);
     }
 
-    void report(int64_t work_ns) {
-        if (!session_ || work_ns <= 0) return;
-        load().report_actual(session_, work_ns);
+    void on_frame_presented(int64_t now_ns) {
+        if (!session_) return;
+        // Refresh the same-UID GPU/render TID set every ~2 seconds so PowerHAL
+        // boosts kumquat RenderThreads and the foreground game render thread.
+        if (now_ns - last_tid_scan_ns_ >= 2000000000LL) {
+            last_tid_scan_ns_ = now_ns;
+            refresh_threads();
+        }
+        if (last_frame_ns_ > 0) {
+            const int64_t delta_ns = now_ns - last_frame_ns_;
+            // Skip idle gaps (>100 ms) so static screens don't distort PowerHAL.
+            if (delta_ns >= 1000000LL && delta_ns <= 100000000LL) {
+                const int64_t clamped = std::min<int64_t>(delta_ns, target_ns_ * 4LL);
+                load().report_actual(session_, clamped);
+            }
+        }
+        last_frame_ns_ = now_ns;
     }
 
     void close() {
         if (!session_) return;
         load().close_session(session_);
         session_ = nullptr;
+        mgr_ = nullptr;
+        tids_.clear();
+        last_frame_ns_ = 0;
+        last_tid_scan_ns_ = 0;
     }
 
     ~DisplayHintSession() { close(); }
@@ -117,6 +142,7 @@ private:
             APerformanceHintManager*, const int32_t*, size_t, int64_t) = nullptr;
         int (*update_target)(APerformanceHintSession*, int64_t) = nullptr;
         int (*report_actual)(APerformanceHintSession*, int64_t) = nullptr;
+        int (*set_threads)(APerformanceHintSession*, const int32_t*, size_t) = nullptr;
         void (*close_session)(APerformanceHintSession*) = nullptr;
         bool ready = false;
     };
@@ -136,6 +162,8 @@ private:
                 dlsym(lib, "APerformanceHint_updateTargetWorkDuration"));
             a.report_actual = reinterpret_cast<decltype(a.report_actual)>(
                 dlsym(lib, "APerformanceHint_reportActualWorkDuration"));
+            a.set_threads = reinterpret_cast<decltype(a.set_threads)>(
+                dlsym(lib, "APerformanceHint_setThreads"));
             a.close_session = reinterpret_cast<decltype(a.close_session)>(
                 dlsym(lib, "APerformanceHint_closeSession"));
             a.ready = a.get_manager && a.get_preferred_rate && a.create_session &&
@@ -145,13 +173,96 @@ private:
         return api;
     }
 
+    static bool read_comm(const char* path, char* out, size_t cap) {
+        const int fd = ::open(path, O_RDONLY | O_CLOEXEC);
+        if (fd < 0) return false;
+        const ssize_t n = ::read(fd, out, cap - 1);
+        ::close(fd);
+        if (n <= 0) return false;
+        out[n] = '\0';
+        for (ssize_t i = n - 1; i >= 0 && (out[i] == '\n' || out[i] == '\r'); --i) out[i] = '\0';
+        return true;
+    }
+
+    static bool is_hot_render_comm(const char* comm) {
+        return std::strstr(comm, "SDLThread") != nullptr ||
+               std::strstr(comm, "RenderThread") != nullptr ||
+               std::strstr(comm, "UnityMain") != nullptr ||
+               std::strstr(comm, "GameThread") != nullptr ||
+               std::strstr(comm, "surfaceflinger") != nullptr ||
+               std::strstr(comm, "composer@2.1") != nullptr;
+    }
+
+    void refresh_threads() {
+        if (!session_ || !mgr_) return;
+        std::vector<int32_t> next = {self_tid_};
+        const uid_t my_uid = getuid();
+        DIR* proc = opendir("/proc");
+        if (proc) {
+            while (const dirent* de = readdir(proc)) {
+                if (de->d_name[0] < '0' || de->d_name[0] > '9') continue;
+                char pbuf[96];
+                snprintf(pbuf, sizeof pbuf, "/proc/%s", de->d_name);
+                struct stat st{};
+                if (stat(pbuf, &st) != 0 || st.st_uid != my_uid) continue;
+                char pcomm[64]{};
+                snprintf(pbuf, sizeof pbuf, "/proc/%s/comm", de->d_name);
+                if (!read_comm(pbuf, pcomm, sizeof pcomm)) continue;
+                const bool is_kumquat = std::strstr(pcomm, "vine_kumquat") != nullptr;
+                const bool is_sf = std::strstr(pcomm, "surfaceflinger") != nullptr;
+                const bool is_hwc = std::strstr(pcomm, "composer@2.1") != nullptr;
+                if (is_sf || is_hwc) {
+                    const int32_t pid = static_cast<int32_t>(atoi(de->d_name));
+                    if (pid > 0 && next.size() < 10) next.push_back(pid);
+                }
+                snprintf(pbuf, sizeof pbuf, "/proc/%s/task", de->d_name);
+                DIR* tasks = opendir(pbuf);
+                if (!tasks) continue;
+                while (const dirent* te = readdir(tasks)) {
+                    if (te->d_name[0] < '0' || te->d_name[0] > '9') continue;
+                    const int32_t tid = static_cast<int32_t>(atoi(te->d_name));
+                    if (tid <= 0 || tid == self_tid_) continue;
+                    char tcomm[64]{};
+                    char tpath[128];
+                    snprintf(tpath, sizeof tpath, "/proc/%s/task/%s/comm", de->d_name, te->d_name);
+                    if (!read_comm(tpath, tcomm, sizeof tcomm)) continue;
+                    if ((is_kumquat && std::strstr(tcomm, "RenderThread") != nullptr) ||
+                        is_hot_render_comm(tcomm)) {
+                        next.push_back(tid);
+                        if (next.size() >= 10) break;
+                    }
+                }
+                closedir(tasks);
+                if (next.size() >= 10) break;
+            }
+            closedir(proc);
+        }
+        std::sort(next.begin(), next.end());
+        next.erase(std::unique(next.begin(), next.end()), next.end());
+        if (next == tids_) return;
+        const auto& api = load();
+        if (api.set_threads && api.set_threads(session_, next.data(), next.size()) == 0) {
+            tids_ = std::move(next);
+        } else if (APerformanceHintSession* fresh =
+                       api.create_session(mgr_, next.data(), next.size(), target_ns_)) {
+            api.close_session(session_);
+            session_ = fresh;
+            tids_ = std::move(next);
+        }
+    }
+
     static int64_t frame_budget_ns(int refresh_hz) {
         const int hz = refresh_hz >= 24 && refresh_hz <= 240 ? refresh_hz : 60;
         return 1000000000LL / hz;
     }
 
+    APerformanceHintManager* mgr_ = nullptr;
     APerformanceHintSession* session_ = nullptr;
+    int32_t self_tid_ = 0;
+    std::vector<int32_t> tids_;
     int64_t target_ns_ = 0;
+    int64_t last_frame_ns_ = 0;
+    int64_t last_tid_scan_ns_ = 0;
 };
 
 int64_t monotonic_ns() {
@@ -308,22 +419,25 @@ void DisplayBridge::loop() {
                     last_seq_ = 0;
                     force_redraw_.store(true);
                     gpu_.reset();
+                    clear_pending_acquires();
                 } else if (frames >= 0) {
                     ::close(frames);
                     frames = -1;
                 }
             }
+            if (frames >= 0) {
+                subscribed_min_seq_ = reader_.sequence();
+                clear_pending_acquires();
+            }
             gpu_.set_notifications(frames);
             if (frames >= 0) {
                 subscription = loop.watch(frames, EPOLLIN, [&](uint32_t) {
-                    char buf[4096];
-                    ssize_t n;
-                    do { n = read(frames, buf, sizeof buf); } while (n > 0 || (n < 0 && errno == EINTR));
-                    if (!n || errno != EAGAIN) {
+                    if (!drain_frame_events(frames)) {
                         loop.cancel(subscription);
                         gpu_.set_notifications(-1);
                         ::close(frames);
                         frames = -1;
+                        clear_pending_acquires();
                     }
                 });
                 if (subscription && listener >= 0) {
@@ -334,6 +448,7 @@ void DisplayBridge::loop() {
                     gpu_.set_notifications(-1);
                     ::close(frames);
                     frames = -1;
+                    clear_pending_acquires();
                 }
             }
         }
@@ -344,12 +459,9 @@ void DisplayBridge::loop() {
                 callback();
             }
         }
+        if (draw_if_changed(frames)) {
 #ifdef __ANDROID__
-        const int64_t draw_start_ns = monotonic_ns();
-#endif
-        if (draw_if_changed()) {
-#ifdef __ANDROID__
-            hint.report(monotonic_ns() - draw_start_ns);
+            hint.on_frame_presented(monotonic_ns());
 #endif
             std::function<void()> next;
             {
@@ -389,14 +501,100 @@ void DisplayBridge::loop() {
         gpu_.advance(gpuFd >= 0 ? transient[fences - 1].revents : 0);
         gpu_.retire(transient, fences);
     }
+    clear_pending_acquires();
     gpu_.cancel_pending();
     gpu_.set_notifications(-1);
     if (frames >= 0) ::close(frames);
     if (listener >= 0) ::close(listener);
 }
 
-bool DisplayBridge::draw_if_changed() {
+void DisplayBridge::clear_pending_acquires() {
+    for (auto& kv : pending_acquire_fds_) {
+        if (kv.second >= 0) ::close(kv.second);
+    }
+    pending_acquire_fds_.clear();
+    frame_rx_have_ = 0;
+}
+
+void DisplayBridge::prune_pending_acquires(uint32_t up_to_seq) {
+    for (auto it = pending_acquire_fds_.begin(); it != pending_acquire_fds_.end();) {
+        if ((int32_t)(it->first - up_to_seq) <= 0) {
+            if (it->second >= 0) ::close(it->second);
+            it = pending_acquire_fds_.erase(it);
+        } else {
+            ++it;
+        }
+    }
+}
+
+bool DisplayBridge::drain_frame_events(int frames_fd) {
+    if (frames_fd < 0) return true;
+    for (;;) {
+        iovec iov{frame_rx_buf_ + frame_rx_have_, sizeof frame_rx_buf_ - frame_rx_have_};
+        alignas(cmsghdr) char ctrl[CMSG_SPACE(sizeof(int) * 4)]{};
+        msghdr mh{};
+        mh.msg_iov = &iov;
+        mh.msg_iovlen = 1;
+        mh.msg_control = ctrl;
+        mh.msg_controllen = sizeof ctrl;
+        const ssize_t n = recvmsg(frames_fd, &mh, MSG_DONTWAIT | MSG_CMSG_CLOEXEC);
+        int acq_fd = -1;
+        if (n >= 0) {
+            for (cmsghdr* cm = CMSG_FIRSTHDR(&mh); cm; cm = CMSG_NXTHDR(&mh, cm)) {
+                if (cm->cmsg_level != SOL_SOCKET || cm->cmsg_type != SCM_RIGHTS) continue;
+                const size_t count = (cm->cmsg_len - CMSG_LEN(0)) / sizeof(int);
+                const int* fds = reinterpret_cast<const int*>(CMSG_DATA(cm));
+                for (size_t i = 0; i < count; ++i) {
+                    if (acq_fd < 0) acq_fd = fds[i];
+                    else ::close(fds[i]);
+                }
+            }
+        }
+        if (n < 0) {
+            if (acq_fd >= 0) ::close(acq_fd);
+            if (errno == EINTR) continue;
+            return errno == EAGAIN;
+        }
+        if (n == 0) {
+            if (acq_fd >= 0) ::close(acq_fd);
+            return false;
+        }
+        frame_rx_have_ += (size_t)n;
+        if (frame_rx_have_ < sizeof frame_rx_buf_) {
+            if (acq_fd >= 0) ::close(acq_fd);
+            continue;
+        }
+        uint32_t seq = 0;
+        memcpy(&seq, frame_rx_buf_, sizeof seq);
+        frame_rx_have_ = 0;
+        if (seq && acq_fd >= 0) {
+            bool replaced = false;
+            for (auto& kv : pending_acquire_fds_) {
+                if (kv.first == seq) {
+                    if (kv.second >= 0) ::close(kv.second);
+                    kv.second = acq_fd;
+                    replaced = true;
+                    break;
+                }
+            }
+            if (!replaced) {
+                while (pending_acquire_fds_.size() >= 6) {
+                    if (pending_acquire_fds_.front().second >= 0) {
+                        ::close(pending_acquire_fds_.front().second);
+                    }
+                    pending_acquire_fds_.pop_front();
+                }
+                pending_acquire_fds_.emplace_back(seq, acq_fd);
+            }
+        } else if (acq_fd >= 0) {
+            ::close(acq_fd);
+        }
+    }
+}
+
+bool DisplayBridge::draw_if_changed(int frames_fd) {
     if (!window_) return false;
+    if (frames_fd >= 0) (void)drain_frame_events(frames_fd);
 
     const uint32_t seq = reader_.sequence();
     if (!force_redraw_.load() && seq == last_seq_) return false;
@@ -423,11 +621,28 @@ bool DisplayBridge::draw_if_changed() {
             window_h_ = (int)dst_h;
         }
         if (reader_.sequence() != seq) return false; // replaced while read, the next look gets it
+        int* acq_ptr = nullptr;
+        for (auto& kv : pending_acquire_fds_) {
+            if (kv.first == seq) {
+                acq_ptr = &kv.second;
+                break;
+            }
+        }
+        const bool expects_acquire =
+            (hdr.gpu_transform & kGpuTransformHasAcquireFence) != 0 &&
+            frames_fd >= 0 &&
+            seq != last_seq_ &&
+            (int32_t)(seq - subscribed_min_seq_) > 0;
+        if (expects_acquire && (!acq_ptr || *acq_ptr < 0)) {
+            // Fence record hasn't been drained yet; wait for the next socket wakeup.
+            return false;
+        }
         if (!gpu_.present(hdr.gpu_resource, hdr.gpu_width, hdr.gpu_height,
-                          dst_w, dst_h, hdr.gpu_transform, seq)) {
+                          dst_w, dst_h, hdr.gpu_transform, seq, acq_ptr)) {
             force_redraw_.store(true);
             return false;
         }
+        prune_pending_acquires(seq);
         last_seq_ = seq;
         force_redraw_.store(false);
         frames_drawn_.fetch_add(1);

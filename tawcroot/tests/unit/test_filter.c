@@ -648,3 +648,45 @@ test(filter_ioctl_fast_allows_non_emulated_and_traps_emulated)
 	test_int_eq(build_and_run(traps, 3, STUB_ADDR, 1000, TEST_AUDIT_ARCH, &d),
 		    SECCOMP_RET_TRAP);
 }
+
+test(filter_dup_and_dup3_fast_allow_low_fds)
+{
+	int traps[] = { TAWC_SYS_dup, TAWC_SYS_dup3, TAWC_SYS_fchdir, TAWC_SYS_openat };
+	struct test_seccomp_data d = {
+		.nr = TAWC_SYS_dup, .arch = TEST_AUDIT_ARCH,
+		.instruction_pointer = OUT_OF_STUB,
+		.args = { 12, 0, 0, 0, 0, 0 },
+	};
+	test_int_eq(build_and_run(traps, 4, STUB_ADDR, 1000, TEST_AUDIT_ARCH, &d),
+		    SECCOMP_RET_ALLOW);
+	d.args[0] = 1000;
+	test_int_eq(build_and_run(traps, 4, STUB_ADDR, 1000, TEST_AUDIT_ARCH, &d),
+		    SECCOMP_RET_TRAP);
+	d.nr = TAWC_SYS_fchdir;
+	d.args[0] = 5;
+	test_int_eq(build_and_run(traps, 4, STUB_ADDR, 1000, TEST_AUDIT_ARCH, &d),
+		    SECCOMP_RET_ALLOW);
+	d.args[0] = 1005;
+	test_int_eq(build_and_run(traps, 4, STUB_ADDR, 1000, TEST_AUDIT_ARCH, &d),
+		    SECCOMP_RET_TRAP);
+	d.nr = TAWC_SYS_dup3;
+	d.args[0] = 5;
+	d.args[1] = 6;
+	test_int_eq(build_and_run(traps, 4, STUB_ADDR, 1000, TEST_AUDIT_ARCH, &d),
+		    SECCOMP_RET_ALLOW);
+	d.args[0] = 1000;
+	d.args[1] = 6;
+	test_int_eq(build_and_run(traps, 4, STUB_ADDR, 1000, TEST_AUDIT_ARCH, &d),
+		    SECCOMP_RET_TRAP);
+	d.args[0] = 5;
+	d.args[1] = 1000;
+	test_int_eq(build_and_run(traps, 4, STUB_ADDR, 1000, TEST_AUDIT_ARCH, &d),
+		    SECCOMP_RET_TRAP);
+	d.args[0] = 5;
+	d.args[1] = (uint64_t)-1;
+	test_int_eq(build_and_run(traps, 4, STUB_ADDR, 1000, TEST_AUDIT_ARCH, &d),
+		    SECCOMP_RET_TRAP);
+	d.instruction_pointer = STUB_ADDR;
+	test_int_eq(build_and_run(traps, 4, STUB_ADDR, 1000, TEST_AUDIT_ARCH, &d),
+		    SECCOMP_RET_ALLOW);
+}

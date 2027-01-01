@@ -577,6 +577,78 @@ void test_wlegl(const std::string& dir) {
         close(cur_pipe[0]);
     }
 
+    // End-to-end explicit acquire fence forwarding: pre-commit [rel_ev, acq_fd]
+    // over wayland-0.sync delivers acq_fd paired with next_gpu_seq to a
+    // watch_fence subscriber before gpu_frame() publishes the frame.
+    {
+        const int fw = socket(AF_UNIX, SOCK_STREAM | SOCK_CLOEXEC, 0);
+        CHECK(connect(fw, reinterpret_cast<sockaddr*>(&sa), sizeof sa) == 0, "connect watch_fence");
+        CHECK(write(fw, "watch_fence\n", 12) == 12, "subscribe watch_fence");
+        uint32_t init_seq = 99;
+        pollfd fwp{fw, POLLIN, 0};
+        CHECK(poll(&fwp, 1, 200) == 1 && read(fw, &init_seq, sizeof init_seq) == 4 && init_seq == 0,
+              "watch_fence initial doorbell");
+
+        const int sfd = socket(AF_UNIX, SOCK_STREAM | SOCK_CLOEXEC, 0);
+        CHECK(connect(sfd, reinterpret_cast<sockaddr*>(&ssa), sizeof ssa) == 0, "connect pre-commit sync");
+        wl_buffer* fb = gpu_buffer(c, 777);
+        const int rel_ev = eventfd(0, EFD_CLOEXEC | EFD_NONBLOCK);
+        const int acq_ev = eventfd(7, EFD_CLOEXEC | EFD_NONBLOCK);
+        {
+            uint32_t word = 777u | vine::wl::kSyncPreCommitBit;
+            int send_fds[2] = {rel_ev, acq_ev};
+            iovec iov{&word, sizeof word};
+            alignas(cmsghdr) char ctrl[CMSG_SPACE(sizeof(int) * 2)]{};
+            msghdr mh{};
+            mh.msg_iov = &iov;
+            mh.msg_iovlen = 1;
+            mh.msg_control = ctrl;
+            mh.msg_controllen = sizeof ctrl;
+            cmsghdr* cm = CMSG_FIRSTHDR(&mh);
+            cm->cmsg_level = SOL_SOCKET;
+            cm->cmsg_type = SCM_RIGHTS;
+            cm->cmsg_len = CMSG_LEN(sizeof(int) * 2);
+            memcpy(CMSG_DATA(cm), send_fds, sizeof send_fds);
+            CHECK(sendmsg(sfd, &mh, MSG_NOSIGNAL) == 4, "send pre-commit [rel, acq]");
+        }
+        close(acq_ev);
+
+        wl_surface_attach(surf, fb, 0, 0);
+        wl_surface_commit(surf);
+        wl_display_roundtrip(c.display);
+        CHECK(sink.gpu_resource == 777 && (sink.last_transform & vine::wl::kGpuTransformHasAcquireFence) != 0,
+              "gpu_frame carries acquire fence flag (res=%u xform=0x%x)", sink.gpu_resource, sink.last_transform);
+
+        uint32_t got_seq = 0;
+        int got_acq = -1;
+        for (int tries = 0; tries < 4 && got_acq < 0; ++tries) {
+            if (poll(&fwp, 1, 200) != 1) break;
+            iovec iov{&got_seq, sizeof got_seq};
+            alignas(cmsghdr) char ctrl[CMSG_SPACE(sizeof(int))]{};
+            msghdr mh{};
+            mh.msg_iov = &iov;
+            mh.msg_iovlen = 1;
+            mh.msg_control = ctrl;
+            mh.msg_controllen = sizeof ctrl;
+            if (recvmsg(fw, &mh, MSG_CMSG_CLOEXEC) != 4) break;
+            for (cmsghdr* cm = CMSG_FIRSTHDR(&mh); cm; cm = CMSG_NXTHDR(&mh, cm)) {
+                if (cm->cmsg_level == SOL_SOCKET && cm->cmsg_type == SCM_RIGHTS) {
+                    memcpy(&got_acq, CMSG_DATA(cm), sizeof(int));
+                }
+            }
+        }
+        uint64_t acq_val = 0;
+        CHECK(got_seq == sink.gpu_seq() && got_acq >= 0 &&
+                  read(got_acq, &acq_val, sizeof acq_val) == 8 && acq_val == 7,
+              "watch_fence delivered exact acquire fd (seq=%u vs %u, fd=%d, val=%llu)",
+              got_seq, sink.gpu_seq(), got_acq, (unsigned long long)acq_val);
+        if (got_acq >= 0) close(got_acq);
+        close(rel_ev);
+        close(sfd);
+        close(fw);
+        wl_buffer_destroy(fb);
+    }
+
     xdg_toplevel_destroy(tl);
     xdg_surface_destroy(xs);
     wl_surface_destroy(surf);

@@ -110,7 +110,7 @@ struct bw_response {
 	uint64_t read_len;      /* BR bytes right after this header */
 	uint32_t ioctl_len;
 	uint8_t  ioctl_out[BW_IOCTL_ARG];
-	uint32_t pad;
+	uint32_t poll_drain;    /* count of BW_POLL notifications to drain on s->fd */
 };
 
 /* After the BR bytes (8-aligned): write fd number `fd_index` of the

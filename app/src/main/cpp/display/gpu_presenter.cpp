@@ -206,7 +206,7 @@ void GpuPresenter::hide() {
 
 bool GpuPresenter::present(uint32_t resource, uint32_t buf_width, uint32_t buf_height,
                            uint32_t dst_width, uint32_t dst_height, uint32_t transform,
-                           uint32_t seq) {
+                           uint32_t seq, int* acquire_fd_inout) {
     const Api& a = api();
     if (!a.ok || !window_ || !resource || !buf_width || !buf_height || !dst_width || !dst_height)
         return false;
@@ -221,11 +221,12 @@ bool GpuPresenter::present(uint32_t resource, uint32_t buf_width, uint32_t buf_h
         control_.reset(child, a.release);
         rate_dirty_ = true;
     }
-    const uint32_t xform = transform & 7u;
+    const uint32_t xform = transform & kGpuTransformMask;
+    const int acquire_fd = acquire_fd_inout ? std::exchange(*acquire_fd_inout, -1) : -1;
     // Over the window's own buffer, which the caller keeps at the display's
     // size: the child takes the parent's scaling to the view
     ASurfaceTransaction* tx = a.tx_create();
-    a.set_buffer(tx, control_.get(), ahb, -1);
+    a.set_buffer(tx, control_.get(), ahb, acquire_fd);
     if (geometry_bw_ != buf_width || geometry_bh_ != buf_height ||
         geometry_dw_ != dst_width || geometry_dh_ != dst_height ||
         geometry_transform_ != xform) {

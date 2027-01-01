@@ -5,10 +5,12 @@
 
 #include <android/native_window.h>
 #include <atomic>
+#include <deque>
 #include <mutex>
 #include <functional>
 #include <string>
 #include <thread>
+#include <utility>
 
 namespace vine::display {
 
@@ -49,7 +51,10 @@ public:
 
 private:
     void loop();
-    bool draw_if_changed();
+    bool draw_if_changed(int frames_fd);
+    bool drain_frame_events(int frames_fd);
+    void clear_pending_acquires();
+    void prune_pending_acquires(uint32_t up_to_seq);
     void consume_control(); // render thread only
 
     std::mutex lifecycle_;
@@ -72,6 +77,10 @@ private:
     int window_h_ = 0;
     std::atomic<bool> force_redraw_{true};
     uint32_t last_seq_ = 0;
+    uint32_t subscribed_min_seq_ = 0;
+    uint8_t frame_rx_buf_[4]{};
+    size_t frame_rx_have_ = 0;
+    std::deque<std::pair<uint32_t, int>> pending_acquire_fds_;
     int refresh_hz_ = 60;
 
     std::atomic<bool> running_{false};

@@ -36,6 +36,7 @@ static constexpr uint64_t kSetupTag = 0xF57A000100000000ULL;
 // Paired internal async opcodes strictly beyond OP_vkTraceAsyncGOOGLE (286553566).
 static constexpr uint32_t kOpResetFencesAsync = 286553598u;
 static constexpr uint32_t kOpCreateBufferAsync = 286553599u;
+static constexpr uint32_t kOpBindBufferMemoryAsync = 286553600u;
 
 // Must match BoxedHandleTypeTag::Tag_VkBuffer on the host (compile-time asserted).
 static constexpr uint16_t kTagVkBuffer = 6u;

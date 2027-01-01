@@ -483,13 +483,13 @@ void tawcroot_binder_close(int fd)
 
 /* ---- requests ------------------------------------------------------------ */
 
-static void drain_poll(struct binder_slot *s)
+static void drain_poll_n(struct binder_slot *s, uint32_t count)
 {
 	struct bw_msg m;
 	int fds[2], nfds;
-	for (;;) {
+	for (uint32_t i = 0; i < count; i++) {
 		long n = recv_msg(s->fd, &m, fds, &nfds, 2, MSG_DONTWAIT_);
-		for (int i = 0; i < nfds; i++) tawc_close(fds[i]);
+		for (int k = 0; k < nfds; k++) tawc_close(fds[k]);
 		if (n <= 0) break;
 	}
 }
@@ -701,13 +701,13 @@ static long write_read(struct binder_slot *s, struct thread_slot *t, long arg, u
 	}
 	rq->total = pos;
 
-	drain_poll(s);
 	int nfds = 0;
 	long rv = round_trip(t, nsend, &nfds, uc);
 	if (rv) return rv;
 	const int *fds = (const int *)(stage + SCRATCH_FDS);
 
 	const struct bw_response *r = (const struct bw_response *)(stage + BW_STAGE_REQ);
+	if (r->poll_drain) drain_poll_n(s, r->poll_drain);
 	uint64_t consumed = r->write_consumed <= rq->write_size ? r->write_consumed : 0;
 	if (release_through && consumed) {
 		lock();
@@ -775,6 +775,7 @@ static long plain_ioctl(struct binder_slot *s, struct thread_slot *t, unsigned i
 	for (int i = 0; i < nfds; i++) tawc_close(((int *)(t->stage + SCRATCH_FDS))[i]);
 	if (rv) return rv;
 	const struct bw_response *r = (const struct bw_response *)(t->stage + BW_STAGE_REQ);
+	if (r->poll_drain) drain_poll_n(s, r->poll_drain);
 	if (!r->status && (_IOC_DIR(cmd) & _IOC_READ) && r->ioctl_len && r->ioctl_len <= size &&
 	    tawc_copy_to_guest((void *)arg, r->ioctl_out, r->ioctl_len))
 		return TAWC_EFAULT;

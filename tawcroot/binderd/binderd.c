@@ -157,6 +157,7 @@ struct proc {
 	struct ref **refs;          /* sorted by desc */
 	size_t nrefs, cap_refs;
 	uint32_t max_threads, requested_threads, requested_threads_started;
+	uint32_t poll_drain_pending;
 	bool poll_signaled;
 	bool dead;
 };
@@ -322,8 +323,18 @@ static void poll_check(struct proc *p)
 {
 	if (p->dead || p->poll_signaled || !proc_has_poll_work(p)) return;
 	struct bw_msg m = { .magic = BW_MAGIC, .type = BW_POLL };
-	if (send(p->conn.fd, &m, sizeof m, MSG_DONTWAIT | MSG_NOSIGNAL) == (ssize_t)sizeof m)
+	if (send(p->conn.fd, &m, sizeof m, MSG_DONTWAIT | MSG_NOSIGNAL) == (ssize_t)sizeof m) {
 		p->poll_signaled = true;
+		p->poll_drain_pending++;
+	}
+}
+
+static uint32_t take_poll_drain(struct proc *p)
+{
+	if (!p || p->poll_signaled || !p->poll_drain_pending) return 0;
+	uint32_t n = p->poll_drain_pending;
+	p->poll_drain_pending = 0;
+	return n;
 }
 
 /* ---- nodes and refs ----------------------------------------------------- */
@@ -1394,6 +1405,7 @@ static void respond(struct thread *th, struct out *o, int status, uint64_t write
 		.nfixups = (uint32_t)o->nfds,
 		.write_consumed = write_consumed,
 		.read_len = o->len,
+		.poll_drain = take_poll_drain(th->proc),
 	};
 	uint8_t *resp = th->stage + BW_STAGE_REQ;
 	memcpy(resp, &r, sizeof r);
@@ -1787,6 +1799,7 @@ static void on_request(struct thread *th, const int *fds, int nfds)
 		int status = do_ioctl(th, &rq, &r);
 		uint8_t *resp = th->stage + BW_STAGE_REQ;
 		r.status = status;
+		r.poll_drain = take_poll_drain(p);
 		memcpy(resp, &r, sizeof r);
 		send_done(th, &o);
 		th->need_return = false;

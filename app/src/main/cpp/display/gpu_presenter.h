@@ -35,9 +35,13 @@ public:
     // A new window (or none): the surface control goes with the old one
     void set_window(ANativeWindow* window);
     // Shows the resource (frame seq) over the window's buffer, mapping
-    // buf_width x buf_height with HAL/ANativeWindow transform onto dst_width x dst_height
+    // buf_width x buf_height with HAL/ANativeWindow transform onto dst_width x dst_height.
+    // If acquire_fd_inout is non-null and holds an owned sync_file fd >= 0,
+    // ownership transfers to ASurfaceTransaction_setBuffer ONLY when present() succeeds
+    // (setting *acquire_fd_inout = -1).
     bool present(uint32_t resource, uint32_t buf_width, uint32_t buf_height,
-                 uint32_t dst_width, uint32_t dst_height, uint32_t transform, uint32_t seq);
+                 uint32_t dst_width, uint32_t dst_height, uint32_t transform, uint32_t seq,
+                 int* acquire_fd_inout = nullptr);
     // Back to the window's own buffers
     void hide();
     // Asks the display to run at the guest's rate (Android 11+)
