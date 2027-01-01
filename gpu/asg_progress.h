@@ -2,8 +2,8 @@
 
 #include <cerrno>
 #include <cstdint>
+#include <initializer_list>
 #include <linux/futex.h>
-#include <sched.h>
 #include <sys/syscall.h>
 #include <time.h>
 #include <unistd.h>
@@ -35,114 +35,61 @@ inline bool signal(uint32_t& word) {
     return true;
 }
 
-inline int64_t nowNs() {
-    timespec ts{};
-    clock_gettime(CLOCK_MONOTONIC, &ts);
-    return int64_t(ts.tv_sec) * 1000000000 + ts.tv_nsec;
+// Publish failure before disarming the gates. A concurrent waiter either
+// observes the error in its final check or receives the corresponding wake.
+template<class Ring>
+inline void fail(uint32_t& error, Ring& requests, Ring& uploads, Ring& replies) {
+    __atomic_store_n(&error, 1u, __ATOMIC_SEQ_CST);
+    for (auto* ring : {&requests, &uploads, &replies}) {
+        signal(ring->unused0[0]);
+        signal(ring->unused1[0]);
+    }
 }
 
-// A spin miss by itself cannot distinguish a long stall from a reply
-// arriving just after we parked. Use the actual time until rescheduling.
-// A short park can double a few windows. Only consecutive long parks
-// decrease the budget, and a hit immediately restores the normal budget.
-class SpinHistory {
-public:
-    constexpr int64_t budget(int64_t base) const {
-        return boosted_ ? base * 2 : base >> shift_;
-    }
-
-    void hit() {
-        shift_ = 0;
-        longPark_ = false;
-        if (boosted_) --boosted_;
-    }
-
-    void parked(int64_t elapsedNs) {
-        if (elapsedNs < 500000) {
-            shift_ = 0;
-            longPark_ = false;
-            boosted_ = 8;
-        } else {
-            boosted_ = 0;
-            if (longPark_ && shift_ < 4) ++shift_;
-            longPark_ = !longPark_;
-        }
-    }
-
-private:
-    uint8_t shift_ = 0;
-    uint8_t boosted_ = 0;
-    bool longPark_ = false;
-};
-
-inline bool park(uint32_t& word, const timespec* timeout, SpinHistory& history) {
-    const auto start = nowNs();
-    const auto result = syscall(SYS_futex, &word, FUTEX_WAIT, armed, timeout, nullptr, 0);
-    if (result < 0) {
-        if (errno == EINTR) return true;
-        if (errno != EAGAIN && errno != ETIMEDOUT) return false;
-    }
-    history.parked(nowNs() - start);
-    return true;
+template<class Context>
+inline void fail(Context& ctx) {
+    fail(ctx.ring_config->in_error, *ctx.to_host,
+         *ctx.to_host_large_xfer.ring, *ctx.from_host_large_xfer.ring);
 }
 
-// The idle spin and the unavailable-read callback run on the same render
-// thread. Share only their input history, never a transfer's history.
-inline SpinHistory& inputHistory() {
-    static thread_local SpinHistory history;
-    return history;
+// The caller already observed no work. Arm once and close the race with
+// one predicate check. A signal before the syscall yields EAGAIN. Neither
+// idle input nor transfers use a timer to retry. A broken transfer gets
+// one terminal deadline in case an entire peer process disappears.
+template<class Predicate>
+inline bool awaitArmed(uint32_t& word, Predicate completed, const timespec* deadline) {
+    bool ok = true;
+    if (!completed() &&
+        syscall(SYS_futex, &word, FUTEX_WAIT, armed, deadline, nullptr, 0) < 0) {
+        ok = errno == EAGAIN || errno == EINTR;
+    }
+    __atomic_store_n(&word, ok ? ready : 0u, __ATOMIC_SEQ_CST);
+    return ok;
 }
 
-// The normal input ring has two sources of work: graphics submissions and
-// host control messages. Arm before checking both to avoid lost wakeups.
+// Input has two sources: new commands and control messages. The control
+// channel handles unpaired peers. The idle renderer has no deadline.
 template<class Predicate>
 inline bool waitForInput(uint32_t& word, Predicate pending) {
     __atomic_store_n(&word, armed, __ATOMIC_SEQ_CST);
-    if (!pending() && !park(word, nullptr, inputHistory())) {
-        __atomic_store_n(&word, 0u, __ATOMIC_SEQ_CST);
-        return false;
-    }
-    __atomic_store_n(&word, ready, __ATOMIC_SEQ_CST);
-    return true;
+    return awaitArmed(word, pending, nullptr);
 }
 
 template<class Predicate>
-inline bool spinUntil(Predicate progressed, SpinHistory& history = inputHistory(), int64_t base = 48000) {
-    const auto budget = history.budget(base);
-    const auto limit = nowNs() + budget;
-    const int batches = budget > base ? 1024 : 512;
-    for (int batch = 0; batch < batches; ++batch) {
-        for (int i = 0; i < 32; ++i) {
-            if (progressed()) {
-                history.hit();
-                return true;
-            }
-        }
-        if (nowNs() >= limit) break;
-    }
-    return false;
-}
-
-// One transfer history per worker and predicate type. Distinct lambda
-// call sites isolate uploads, backpressure and replies. No shared writes.
-template<class Predicate>
-inline void wait(uint32_t& word, Predicate progressed) {
-    static thread_local SpinHistory history;
-    if (spinUntil(progressed, history, 80000)) return;
+inline bool wait(uint32_t& word, Predicate progressed) {
     uint32_t expected = ready;
     if (!__atomic_compare_exchange_n(&word, &expected, armed, false,
-                                     __ATOMIC_SEQ_CST, __ATOMIC_SEQ_CST)) {
-        sched_yield(); // unmodified peer
-        return;
+                                     __ATOMIC_SEQ_CST, __ATOMIC_SEQ_CST)) return false;
+    const timespec stallLimit{30, 0};
+    return awaitArmed(word, progressed, &stallLimit);
+}
+
+template<class Context, class Predicate>
+inline void waitForProgress(Context& ctx, uint32_t& word, Predicate progressed) {
+    if (!wait(word, [&] {
+        return __atomic_load_n(&ctx.ring_config->in_error, __ATOMIC_SEQ_CST) || progressed();
+    })) {
+        fail(ctx);
     }
-    // Recheck after arming. A signal between this test and entering the
-    // kernel changes the word, so FUTEX_WAIT returns EAGAIN instead.
-    if (!progressed()) {
-        const timespec guard{0, 50000000}; // also recheck peer exit / device loss
-        if (!park(word, &guard, history)) {
-            sched_yield(); // device mapping has no shared futex support
-        }
-    }
-    __atomic_store_n(&word, ready, __ATOMIC_SEQ_CST);
 }
 } // namespace asg_progress

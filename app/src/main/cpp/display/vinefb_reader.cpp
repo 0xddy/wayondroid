@@ -6,7 +6,6 @@
 #include <cerrno>
 #include <cstring>
 #include <fcntl.h>
-#include <sched.h>
 #include <sys/mman.h>
 #include <sys/stat.h>
 #include <unistd.h>
@@ -89,36 +88,30 @@ bool VineFbReader::header(FrameInfo* info) const {
 
 bool VineFbReader::copy_frame(uint8_t* dst, size_t dst_stride, uint32_t dst_rows, FrameInfo* info) {
     if (!base_ || !dst) return false;
-    for (int attempt = 0; attempt < 6; ++attempt) {
-        const uint32_t before = sequence();
-        if (before == 0) return false;
-        if (before & 1u) { // the guest is mid-frame
-            sched_yield();
-            continue;
-        }
-        VineFbHeader h;
-        memcpy(&h, base_, sizeof(h));
-        if (!valid_geometry(h)) return false;
+    // A concurrent publication delivers its own frame notification.
+    const uint32_t before = sequence();
+    if (!before || (before & 1u)) return false;
+    VineFbHeader h;
+    memcpy(&h, base_, sizeof(h));
+    if (!valid_geometry(h)) return false;
 
-        const uint32_t rows = std::min(h.height, dst_rows);
-        const size_t row_bytes = (size_t)h.width * 4;
-        if (dst_stride < row_bytes) return false;
-        const auto* pixels = static_cast<const uint8_t*>(base_) + h.data_offset;
-        convert_rows((VineFbFormat)h.format, pixels, h.stride, dst, dst_stride, h.width, rows);
+    const uint32_t rows = std::min(h.height, dst_rows);
+    const size_t row_bytes = (size_t)h.width * 4;
+    if (dst_stride < row_bytes) return false;
+    const auto* pixels = static_cast<const uint8_t*>(base_) + h.data_offset;
+    convert_rows((VineFbFormat)h.format, pixels, h.stride, dst, dst_stride, h.width, rows);
 
-        __atomic_thread_fence(__ATOMIC_ACQUIRE);
-        if (__atomic_load_n(&hdr()->frame_seq, __ATOMIC_RELAXED) != before) continue; // overwritten while copying
-        if (info) {
-            info->width = h.width;
-            info->height = h.height;
-            info->stride = h.stride;
-            info->format = (VineFbFormat)h.format;
-            info->frame_seq = before;
-            info->frame_count = h.frame_count;
-        }
-        return true;
+    __atomic_thread_fence(__ATOMIC_ACQUIRE);
+    if (__atomic_load_n(&hdr()->frame_seq, __ATOMIC_RELAXED) != before) return false; // overwritten while copying
+    if (info) {
+        info->width = h.width;
+        info->height = h.height;
+        info->stride = h.stride;
+        info->format = (VineFbFormat)h.format;
+        info->frame_seq = before;
+        info->frame_count = h.frame_count;
     }
-    return false;
+    return true;
 }
 
 } // namespace vine::display

@@ -1,0 +1,36 @@
+--- a/src/gfxstream/guest/vulkan_enc/VkEncoder.cpp.inl
++++ b/src/gfxstream/guest/vulkan_enc/VkEncoder.cpp.inl
+@@ -2,6 +2,8 @@
+  * Copyright 2018 Google
+  * SPDX-License-Identifier: MIT
+  */
++
++#include <mutex>
+
+ static ResourceTracker* sResourceTracker = nullptr;
+ static uint32_t sFeatureBits = 0;
+@@ -44,13 +46,8 @@
+         unlock();
+     }
+
+-    // can be recursive
+-    void lock() {
+-        while (mLock.test_and_set(std::memory_order_acquire))
+-            ;
+-    }
+-
+-    void unlock() { mLock.clear(std::memory_order_release); }
++    void lock() { mLock.lock(); }
++    void unlock() { mLock.unlock(); }
+
+    private:
+     VulkanCountingStream m_countingStream;
+@@ -59,7 +56,7 @@
+
+     Validation m_validation;
+     bool m_logEncodes;
+-    std::atomic_flag mLock = ATOMIC_FLAG_INIT;
++    std::recursive_mutex mLock;
+ };
+
+ VkEncoder::~VkEncoder() {}

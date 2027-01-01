@@ -8,7 +8,14 @@
 
  #include <errno.h>
  #include <stdio.h>
-@@ -48,6 +49,8 @@
+@@ -41,13 +42,13 @@
+       m_writeStep(context.ring_config->flush_interval),
+       m_notifs(0),
+       m_written(0),
+-      m_backoffIters(0),
+-      m_backoffFactor(1),
+       m_ringStorageSize(sizeof(struct asg_ring_storage) + m_writeBufferSize) {
+     // We'll use this in the future, but at the moment,
      // it's a potential compile Werror.
      (void)m_ringStorageSize;
      (void)m_version;
@@ -17,7 +24,7 @@
  }
 
  AddressSpaceStream::~AddressSpaceStream() {
-@@ -172,7 +175,7 @@
+@@ -172,7 +173,7 @@
              m_read = m_readLeft = actual;
          }
 
@@ -26,7 +33,7 @@
              mesa_logd("%s: end of pipe", __FUNCTION__);
              return NULL;
          }
-@@ -192,7 +195,7 @@
+@@ -192,7 +193,7 @@
 
          actual = speculativeRead(m_readBuf, kReadSize);
 
@@ -35,7 +42,27 @@
              mesa_logd("%s: Failed reading from pipe: %d", __FUNCTION__, errno);
              return NULL;
          }
-@@ -245,15 +248,19 @@
+@@ -203,7 +204,6 @@
+         }
+     }
+
+-    resetBackoff();
+     return userReadBuf;
+ }
+
+@@ -225,8 +225,9 @@
+     MESA_TRACE_SCOPE("writeFully");
+     ensureType3Finished();
+     ensureType1Finished();
+-
+-    m_context.ring_config->transfer_size = size;
++    if (isInError()) return -1;
++
++    __atomic_store_n(&m_context.ring_config->transfer_size, size, __ATOMIC_RELEASE);
+     m_context.ring_config->transfer_mode = 3;
+
+     size_t sent = 0;
+@@ -245,15 +246,19 @@
                  &m_context.to_host_large_xfer.view,
                  bufferBytes + sent, sendThisTime, 1);
 
@@ -51,7 +78,7 @@
          if (sentChunks == 0) {
 -            ring_buffer_yield();
 -            backoff();
-+            asg_progress::wait(large.ring->unused1[0], [&] {
++            asg_progress::waitForProgress(m_context, large.ring->unused1[0], [&] {
 +                return ring_buffer_available_write(large.ring, &large.view) >= sendThisTime;
 +            });
 +        } else {
@@ -59,7 +86,26 @@
          }
 
          sent += sentChunks * sendThisTime;
-@@ -319,9 +326,13 @@
+@@ -270,8 +275,8 @@
+     }
+
+     ensureType3Finished();
+-
+-    resetBackoff();
++    if (isInError()) return -1;
++
+     m_context.ring_config->transfer_mode = 1;
+     m_written += size;
+
+@@ -289,6 +294,7 @@
+     MESA_TRACE_SCOPE("writeFullyAsync");
+     ensureType3Finished();
+     ensureType1Finished();
++    if (isInError()) return -1;
+
+     __atomic_store_n(&m_context.ring_config->transfer_size, size, __ATOMIC_RELEASE);
+     m_context.ring_config->transfer_mode = 3;
+@@ -319,9 +325,13 @@
              notifyAvailable();
          }
 
@@ -67,7 +113,7 @@
          if (sentChunks == 0) {
 -            ring_buffer_yield();
 -            backoff();
-+            asg_progress::wait(large.ring->unused1[0], [&] {
++            asg_progress::waitForProgress(m_context, large.ring->unused1[0], [&] {
 +                return ring_buffer_available_write(large.ring, &large.view) >= sendThisTime;
 +            });
 +        } else {
@@ -75,7 +121,15 @@
          }
 
          sent += sentChunks * sendThisTime;
-@@ -367,13 +378,14 @@
+@@ -338,7 +348,6 @@
+         notifyAvailable();
+     }
+
+-    resetBackoff();
+     m_context.ring_config->transfer_mode = 1;
+     m_written += size;
+
+@@ -367,13 +376,14 @@
  }
 
  bool AddressSpaceStream::isInError() const {
@@ -93,7 +147,7 @@
      size_t actuallyRead = 0;
 
      while (!actuallyRead) {
-@@ -384,11 +396,18 @@
+@@ -384,11 +394,18 @@
                  &m_context.from_host_large_xfer.view);
 
          if (!readAvail) {
@@ -101,7 +155,7 @@
 -            backoff();
 +            if (isInError()) return -1;
 +            auto& replies = m_context.from_host_large_xfer;
-+            asg_progress::wait(replies.ring->unused0[0], [&] {
++            asg_progress::waitForProgress(m_context, replies.ring->unused0[0], [&] {
 +                return ring_buffer_available_read(replies.ring, &replies.view) != 0;
 +            });
              continue;
@@ -114,7 +168,7 @@
          uint32_t toRead = readAvail > trySize ?  trySize : readAvail;
 
          long stepsRead = ring_buffer_view_read(
-@@ -396,6 +415,7 @@
+@@ -396,6 +413,7 @@
              &m_context.from_host_large_xfer.view,
              readBuffer, toRead, 1);
 
@@ -122,7 +176,7 @@
          actuallyRead += stepsRead * toRead;
 
          if (isInError()) {
-@@ -408,10 +428,22 @@
+@@ -408,10 +426,22 @@
 
  void AddressSpaceStream::notifyAvailable() {
      MESA_TRACE_SCOPE("PING");
@@ -141,17 +195,17 @@
      request.resourceId = m_resourceId;
 -    m_ops.ping(m_handle, &request);
 +    if (!m_ops.ping(m_handle, &request)) {
-+        __atomic_store_n(&m_context.ring_config->in_error, 1u, __ATOMIC_RELEASE);
++        asg_progress::fail(m_context);
 +    }
      ++m_notifs;
  }
 
-@@ -431,15 +463,17 @@
+@@ -431,20 +461,22 @@
      uint32_t currAvailRead = ring_buffer_available_read(m_context.to_host, 0);
 
      while (currAvailRead) {
 -        ring_buffer_yield();
-+        asg_progress::wait(m_context.to_host->unused1[0], [&] {
++        asg_progress::waitForProgress(m_context, m_context.to_host->unused1[0], [&] {
 +            return ring_buffer_available_read(m_context.to_host, nullptr) != currAvailRead;
 +        });
          uint32_t nextAvailRead = ring_buffer_available_read(m_context.to_host, 0);
@@ -167,26 +221,32 @@
              notifyAvailable();
              break;
          }
-@@ -455,8 +489,9 @@
+
+-        backoff();
++        if (isInError()) return;
+     }
+ }
+
+@@ -455,8 +487,9 @@
          ring_buffer_available_read(m_context.to_host, 0);
 
      while (currAvailRead) {
 -        backoff();
 -        ring_buffer_yield();
-+        asg_progress::wait(m_context.to_host->unused1[0], [&] {
++        asg_progress::waitForProgress(m_context, m_context.to_host->unused1[0], [&] {
 +            return ring_buffer_available_read(m_context.to_host, nullptr) != currAvailRead;
 +        });
          currAvailRead = ring_buffer_available_read(m_context.to_host, 0);
          if (isInError()) {
              return;
-@@ -471,14 +506,16 @@
+@@ -471,14 +504,16 @@
              m_context.to_host_large_xfer.ring,
              &m_context.to_host_large_xfer.view);
      while (availReadLarge) {
 -        ring_buffer_yield();
 -        backoff();
 +        auto& large = m_context.to_host_large_xfer;
-+        asg_progress::wait(large.ring->unused1[0], [&] {
++        asg_progress::waitForProgress(m_context, large.ring->unused1[0], [&] {
 +            return ring_buffer_available_read(large.ring, &large.view) != availReadLarge;
 +        });
          availReadLarge =
@@ -200,18 +260,18 @@
              notifyAvailable();
          }
          if (isInError()) {
-@@ -511,6 +548,10 @@
+@@ -511,6 +546,10 @@
      uint32_t ringAvailReadNow = ring_buffer_available_read(m_context.to_host, 0);
 
      while (ringAvailReadNow >= maxOutstanding * sizeForRing) {
 +        if (isInError()) return -1;
-+        asg_progress::wait(m_context.to_host->unused1[0], [&] {
++        asg_progress::waitForProgress(m_context, m_context.to_host->unused1[0], [&] {
 +            return ring_buffer_available_read(m_context.to_host, nullptr) < maxOutstanding * sizeForRing;
 +        });
          ringAvailReadNow = ring_buffer_available_read(m_context.to_host, 0);
      }
 
-@@ -523,15 +564,16 @@
+@@ -523,15 +562,16 @@
              sizeForRing - sent, 1);
 
          if (!hostPinged &&
@@ -226,9 +286,59 @@
          if (sentChunks == 0) {
 -            ring_buffer_yield();
 -            backoff();
-+            asg_progress::wait(m_context.to_host->unused1[0], [&] {
++            asg_progress::waitForProgress(m_context, m_context.to_host->unused1[0], [&] {
 +                return ring_buffer_available_write(m_context.to_host, nullptr) >= sizeForRing - sent;
 +            });
          }
 
          sent += sentChunks * (sizeForRing - sent);
+@@ -557,27 +597,5 @@
+         m_written = 0;
+     }
+
+-    resetBackoff();
+     return 0;
+ }
+-
+-void AddressSpaceStream::backoff() {
+-    static const uint32_t kBackoffItersThreshold = 50000000;
+-    static const uint32_t kBackoffFactorDoublingIncrement = 50000000;
+-    ++m_backoffIters;
+-
+-    if (m_backoffIters > kBackoffItersThreshold) {
+-        usleep(m_backoffFactor);
+-        uint32_t itersSoFarAfterThreshold = m_backoffIters - kBackoffItersThreshold;
+-        if (itersSoFarAfterThreshold > kBackoffFactorDoublingIncrement) {
+-            m_backoffFactor = m_backoffFactor << 1;
+-            if (m_backoffFactor > 1000) m_backoffFactor = 1000;
+-            m_backoffIters = kBackoffItersThreshold;
+-        }
+-    }
+-}
+-
+-void AddressSpaceStream::resetBackoff() {
+-    m_backoffIters = 0;
+-    m_backoffFactor = 1;
+-}
+--- a/src/gfxstream/guest/GoldfishAddressSpace/include/AddressSpaceStream.h
++++ b/src/gfxstream/guest/GoldfishAddressSpace/include/AddressSpaceStream.h
+@@ -44,9 +44,6 @@
+     void ensureType3Finished();
+     int type1Write(uint32_t offset, size_t size);
+
+-    void backoff();
+-    void resetBackoff();
+-
+     VirtGpuResourceMappingPtr m_mapping = nullptr;
+     struct address_space_ops m_ops;
+
+@@ -75,9 +72,6 @@
+     uint32_t m_notifs;
+     uint32_t m_written;
+
+-    uint64_t m_backoffIters;
+-    uint64_t m_backoffFactor;
+-
+     size_t m_ringStorageSize;
+     uint32_t m_resourceId = 0;
+ };

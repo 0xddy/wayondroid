@@ -1,0 +1,474 @@
+--- a/host/common/include/gfxstream/host/process_resources.h
++++ b/host/common/include/gfxstream/host/process_resources.h
+@@ -89,9 +89,8 @@
+                 guard.lock();
+                 continue;
+             }
+-            // The independent render-thread exit flag has no notification.
+-            // The guard only bounds cancellation, it never advances a gap.
+-            seq.changed.wait_for(guard, std::chrono::milliseconds(100));
++            if (warned) seq.changed.wait(guard);
++            else seq.changed.wait_until(guard, warn);
+         }
+         --seq.waiters;
+         return ready;
+--- a/host/renderer_impl.cpp
++++ b/host/renderer_impl.cpp
+@@ -576,6 +576,9 @@
+ void RendererImpl::cleanupProcGLObjects(uint64_t puid) {
+     std::unique_ptr<ProcessResources> resource =
+         FrameBuffer::getFB()->removeGraphicsProcessResources(puid);
++    // Cancel sequence gaps before joining render threads, including
++    // cleanup paths which do not go through VirtioGpuContext::Destroy.
++    if (resource) resource->beginTeardown();
+     mCleanupThread->cleanup(puid, std::move(resource));
+ }
+
+--- a/host/render_thread_info.h
++++ b/host/render_thread_info.h
+@@ -16,6 +16,7 @@
+ #ifndef _LIB_OPENGL_RENDER_THREAD_INFO_H
+ #define _LIB_OPENGL_RENDER_THREAD_INFO_H
+
++#include <atomic>
+ #include <functional>
+ #include <memory>
+ #include <unordered_set>
+@@ -52,8 +53,10 @@
+     void initGl();
+ #endif
+
++    static void drainProcess(uint64_t puid);
++
+     // The unique id of owner guest process of this render thread
+-    uint64_t m_puid = 0;
++    std::atomic<uint64_t> m_puid{0};
+     std::atomic_bool m_shouldExit{false};
+     std::optional<std::string> m_processName;
+
+--- a/host/render_thread_info.cpp
++++ b/host/render_thread_info.cpp
+@@ -16,7 +16,8 @@
+
+ #include "render_thread_info.h"
+
+-#include "gfxstream/synchronization/Lock.h"
++#include <condition_variable>
++#include <mutex>
+ #include "frame_buffer.h"
+
+ #include <unordered_map>
+@@ -25,14 +26,13 @@
+ namespace gfxstream {
+ namespace host {
+
+-using gfxstream::base::AutoLock;
+ using gfxstream::Stream;
+-using gfxstream::base::Lock;
+
+ static thread_local RenderThreadInfo* s_threadInfoPtr;
+
+ struct RenderThreadRegistry {
+-    Lock lock;
++    std::mutex lock;
++    std::condition_variable removed;
+     std::unordered_set<RenderThreadInfo*> threadInfos;
+ };
+
+@@ -40,14 +40,28 @@
+
+ RenderThreadInfo::RenderThreadInfo() {
+     s_threadInfoPtr = this;
+-    AutoLock lock(sRegistry.lock);
++    std::lock_guard<std::mutex> lock(sRegistry.lock);
+     sRegistry.threadInfos.insert(this);
+ }
+
+ RenderThreadInfo::~RenderThreadInfo() {
+     s_threadInfoPtr = nullptr;
+-    AutoLock lock(sRegistry.lock);
++    std::lock_guard<std::mutex> lock(sRegistry.lock);
+     sRegistry.threadInfos.erase(this);
++    sRegistry.removed.notify_all();
++}
++
++void RenderThreadInfo::drainProcess(uint64_t puid) {
++    std::unique_lock<std::mutex> lock(sRegistry.lock);
++    sRegistry.removed.wait(lock, [puid] {
++        bool drained = true;
++        for (auto* info : sRegistry.threadInfos) {
++            if (info->m_puid.load() != puid) continue;
++            info->m_shouldExit.store(true);
++            drained = false;
++        }
++        return drained;
++    });
+ }
+
+ RenderThreadInfo* RenderThreadInfo::get() {
+@@ -56,7 +70,7 @@
+
+ // Loop over all active render thread infos. Takes the global render thread info lock.
+ void RenderThreadInfo::forAllRenderThreadInfos(std::function<void(RenderThreadInfo*)> f) {
+-    AutoLock lock(sRegistry.lock);
++    std::lock_guard<std::mutex> lock(sRegistry.lock);
+     for (auto info: sRegistry.threadInfos) {
+         f(info);
+     }
+--- a/host/frame_buffer.cpp
++++ b/host/frame_buffer.cpp
+@@ -2429,22 +2429,7 @@
+ }
+
+ void FrameBuffer::Impl::cleanupProcGLObjects(uint64_t puid) {
+-    bool renderThreadWithThisPuidExists = false;
+-
+-    do {
+-        renderThreadWithThisPuidExists = false;
+-        RenderThreadInfo::forAllRenderThreadInfos(
+-            [puid, &renderThreadWithThisPuidExists](RenderThreadInfo* i) {
+-            if (i->m_puid == puid) {
+-                renderThreadWithThisPuidExists = true;
+-
+-                bool shouldExit = false;
+-                i->m_shouldExit.compare_exchange_strong(shouldExit, true);
+-            }
+-        });
+-        gfxstream::base::sleepUs(10000);
+-    } while (renderThreadWithThisPuidExists);
+-
++    RenderThreadInfo::drainProcess(puid);
+
+     AutoLock mutex(m_lock);
+
+--- a/host/vulkan/device_op_tracker.h
++++ b/host/vulkan/device_op_tracker.h
+@@ -16,7 +16,10 @@
+
+ #include <vulkan/vulkan.h>
+
++#include <algorithm>
++#include <atomic>
+ #include <chrono>
++#include <memory>
+ #include <deque>
+ #include <functional>
+ #include <future>
+@@ -34,13 +37,47 @@
+ class DeviceOpTracker;
+ using DeviceOpTrackerPtr = std::shared_ptr<DeviceOpTracker>;
+
+-using DeviceOpWaitable = std::shared_future<void>;
++// Each submitted fence has a single completion shared by semaphore,
++// reset and async sync workers. Garbage collection can observe completion
++// without waiting for a concurrent driver call under the decoder mutex.
++class DeviceOpCompletion {
++    std::timed_mutex lock;
++    std::atomic<VkResult> result{VK_NOT_READY};
++    std::function<VkResult(uint64_t)> driver;
++public:
++    explicit DeviceOpCompletion(std::function<VkResult(uint64_t)> fn)
++        : driver(std::move(fn)) {}
+
+-inline bool IsDone(const DeviceOpWaitable& waitable) {
+-    return waitable.wait_for(std::chrono::milliseconds(0)) == std::future_status::ready;
+-}
++    bool done() const { return result.load() != VK_NOT_READY; }
+
+-enum class DeviceOpStatus { kPending, kDone, kFailure };
++    VkResult wait(uint64_t timeout) {
++        using namespace std::chrono;
++        if (done()) return result.load();
++        const auto start = steady_clock::now();
++        std::unique_lock<std::timed_mutex> guard(lock, std::defer_lock);
++        if (!guard.try_lock()) {
++            if (!timeout) return VK_TIMEOUT;
++            const auto maxNs = duration_cast<nanoseconds>(steady_clock::time_point::max() - start).count();
++            if (!guard.try_lock_until(start + nanoseconds(std::min<uint64_t>(timeout, maxNs))))
++                return VK_TIMEOUT;
++        }
++        if (done()) return result.load();
++        const uint64_t elapsed = duration_cast<nanoseconds>(steady_clock::now() - start).count();
++        const VkResult status = driver(elapsed < timeout ? timeout - elapsed : 0);
++        if (status == VK_TIMEOUT || status == VK_NOT_READY) return VK_TIMEOUT;
++        result.store(status);
++        return status;
++    }
++
++    void retire() {
++        std::lock_guard<std::timed_mutex> guard(lock);
++        if (!done()) result.store(VK_ERROR_DEVICE_LOST);
++    }
++};
++
++using DeviceOpWaitable = std::shared_ptr<DeviceOpCompletion>;
++
++inline bool IsDone(const DeviceOpWaitable& waitable) { return waitable->done(); }
+
+ // Helper class to track the completion of host operations for a specific VkDevice.
+ class DeviceOpTracker {
+@@ -73,11 +110,9 @@
+
+     friend class DeviceOpBuilder;
+
+-    using OpPollingFunction = std::function<DeviceOpStatus()>;
+-
+-    void AddPendingDeviceOp(OpPollingFunction pollFunction);
++    void AddPendingDeviceOp(DeviceOpWaitable waitable);
+     struct PollFunction {
+-        OpPollingFunction func;
++        DeviceOpWaitable waitable;
+         std::chrono::time_point<std::chrono::system_clock> timepoint;
+     };
+     std::mutex mPollFunctionsMutex;
+--- a/host/vulkan/device_op_tracker.cpp
++++ b/host/vulkan/device_op_tracker.cpp
+@@ -71,8 +71,7 @@
+     std::lock_guard<std::mutex> pollFunctionsLock(mPollFunctionsMutex);
+     mPollFunctions.erase(std::remove_if(mPollFunctions.begin(), mPollFunctions.end(),
+                                         [](const PollFunction& pollingFunc) {
+-                                            DeviceOpStatus status = pollingFunc.func();
+-                                            return status != DeviceOpStatus::kPending;
++                                            return pollingFunc.waitable->wait(0) != VK_TIMEOUT;
+                                         }),
+                          mPollFunctions.end());
+
+@@ -158,6 +157,7 @@
+             // Should not keep polling fences after the device is destroyed
+             GFXSTREAM_WARNING("VkDevice:%p has %d pending polling functions.", mDevice,
+                                 mPollFunctions.size());
++            for (auto& op : mPollFunctions) op.waitable->retire();
+             mPollFunctions.clear();
+         }
+     }
+@@ -171,10 +171,10 @@
+     }
+ }
+
+-void DeviceOpTracker::AddPendingDeviceOp(std::function<DeviceOpStatus()> pollFunction) {
++void DeviceOpTracker::AddPendingDeviceOp(DeviceOpWaitable waitable) {
+     std::lock_guard<std::mutex> lock(mPollFunctionsMutex);
+     mPollFunctions.push_back(PollFunction{
+-        .func = std::move(pollFunction),
++        .waitable = std::move(waitable),
+         .timepoint = std::chrono::system_clock::now(),
+     });
+ }
+@@ -215,30 +215,18 @@
+
+     const bool destroyFenceOnCompletion = mCreatedFence.has_value();
+
+-    std::shared_ptr<std::promise<void>> promise = std::make_shared<std::promise<void>>();
+-    DeviceOpWaitable future = promise->get_future().share();
+-
+-    mTracker.AddPendingDeviceOp([device = mTracker.mDevice,
+-                                 deviceDispatch = mTracker.mDeviceDispatch, fence,
+-                                 promise = std::move(promise), destroyFenceOnCompletion] {
+-        if (fence == VK_NULL_HANDLE) {
+-            return DeviceOpStatus::kDone;
+-        }
+-
+-        VkResult result = deviceDispatch->vkGetFenceStatus(device, fence);
+-        if (result == VK_NOT_READY) {
+-            return DeviceOpStatus::kPending;
+-        }
+-
+-        if (destroyFenceOnCompletion) {
+-            deviceDispatch->vkDestroyFence(device, fence, nullptr);
+-        }
+-        promise->set_value();
+-
+-        return result == VK_SUCCESS ? DeviceOpStatus::kDone : DeviceOpStatus::kFailure;
+-    });
+-
+-    return future;
++    auto completion = std::make_shared<DeviceOpCompletion>(
++        [device = mTracker.mDevice, dispatch = mTracker.mDeviceDispatch, fence,
++         destroyFenceOnCompletion](uint64_t timeout) {
++            if (fence == VK_NULL_HANDLE) return VK_SUCCESS;
++            auto status = timeout ? dispatch->vkWaitForFences(device, 1, &fence, VK_TRUE, timeout)
++                                  : dispatch->vkGetFenceStatus(device, fence);
++            if (status != VK_TIMEOUT && status != VK_NOT_READY && destroyFenceOnCompletion)
++                dispatch->vkDestroyFence(device, fence, nullptr);
++            return status;
++        });
++    mTracker.AddPendingDeviceOp(completion);
++    return completion;
+ }
+
+ }  // namespace vk
+--- a/host/vulkan/vk_decoder_internal_structs.h
++++ b/host/vulkan/vk_decoder_internal_structs.h
+@@ -414,8 +414,16 @@
+     bool retired = false;
+
+ public:
+-    void submit() {
++    void attach(DeviceOpWaitable op) {
+         std::lock_guard<std::mutex> guard(lock);
++        if (retired) return;
++        completion = std::move(op);
++        changed.notify_all();
++    }
++    void submit(DeviceOpWaitable op = {}) {
++        std::lock_guard<std::mutex> guard(lock);
++        if (retired) return;
++        if (op) completion = std::move(op);
+         submitted = true;
+         changed.notify_all();
+     }
+@@ -424,26 +432,24 @@
+         retired = true;
+         changed.notify_all();
+     }
+-    template<class Wait>
+-    VkResult wait(uint64_t timeout, Wait driverWait) {
++    VkResult wait(uint64_t timeout) {
+         using namespace std::chrono;
+         const auto start = Clock::now();
+         const auto maxNs = duration_cast<nanoseconds>(Clock::time_point::max() - start).count();
+         const auto deadline = start + nanoseconds(std::min<uint64_t>(timeout, maxNs));
+         std::unique_lock<std::mutex> guard(lock);
+-        if (!changed.wait_until(guard, deadline, [&] { return submitted || retired; }))
++        if (!changed.wait_until(guard, deadline, [&] { return (submitted && completion) || retired; }))
+             return VK_TIMEOUT;
+-        while (!retired) {
+-            // Pin this native fence only for a bounded driver call. Reset and
+-            // teardown can retire it between slices, even on a wedged queue.
+-            const auto ns = duration_cast<nanoseconds>(deadline - Clock::now()).count();
+-            const uint64_t slice = ns <= 0 ? 0 : std::min<uint64_t>(ns, 2000000);
+-            const auto result = driverWait(slice);
+-            if (result != VK_TIMEOUT || Clock::now() >= deadline) return result;
+-            changed.wait_for(guard, microseconds(50), [&] { return retired; });
+-        }
+-        return VK_ERROR_DEVICE_LOST;
+-    }
++        if (retired) return VK_ERROR_DEVICE_LOST;
++        auto op = completion;
++        guard.unlock();
++        const auto left = duration_cast<nanoseconds>(deadline - Clock::now()).count();
++        const auto result = op->wait(left > 0 ? static_cast<uint64_t>(left) : 0);
++        guard.lock();
++        return retired ? VK_ERROR_DEVICE_LOST : result;
++    }
++private:
++    DeviceOpWaitable completion;
+ };
+
+ struct FenceInfo {
+--- a/host/vulkan/vk_decoder_global_state.cpp
++++ b/host/vulkan/vk_decoder_global_state.cpp
+@@ -3698,7 +3698,8 @@
+
+             if (fenceReused) fenceInfo.resetGeneration();
+             if (localCreateInfo.flags & VK_FENCE_CREATE_SIGNALED_BIT)
+-                fenceInfo.generation->submit();
++                fenceInfo.generation->submit(std::make_shared<DeviceOpCompletion>(
++                    [](uint64_t) { return VK_SUCCESS; }));
+         }
+
+         return VK_SUCCESS;
+@@ -3820,33 +3821,9 @@
+
+         // Ensure that any host operations that reference this fence have completed
+         // before reseting.
+-        while (!pendingUses.empty()) {
+-            {
+-                std::lock_guard<std::mutex> lock(mMutex);
+-
+-                auto deviceInfoIt = mDeviceInfo.find(device);
+-                if (deviceInfoIt == mDeviceInfo.end()) {
+-                    GFXSTREAM_ERROR("Invalid VkDevice:%p!", device);
+-                    return VK_ERROR_OUT_OF_DEVICE_MEMORY;
+-                }
+-                DeviceInfo& deviceInfo = deviceInfoIt->second;
+-
+-                if (!deviceInfo.deviceOpTracker) {
+-                    GFXSTREAM_ERROR("VkDevice:%p missing op tracker?", device);
+-                    return VK_ERROR_OUT_OF_DEVICE_MEMORY;
+-                }
+-                deviceInfo.deviceOpTracker->PollAndProcessGarbage();
+-            }
+-
+-            pendingUses.erase(
+-                std::remove_if(pendingUses.begin(),
+-                               pendingUses.end(),
+-                               [](const DeviceOpWaitable& waitable) {
+-                                    return IsDone(waitable);
+-                               }),
+-                pendingUses.end());
+-
+-            std::this_thread::yield();
++        for (const auto& use : pendingUses) {
++            const auto result = use->wait(UINT64_MAX);
++            if (result != VK_SUCCESS) return result;
+         }
+
+         if (!cleanedFences.empty()) {
+@@ -4261,7 +4238,8 @@
+
+         // External fences are just slated for recycling. This addresses known
+         // behavior where the guest might destroy the fence prematurely. b/228221208
+-        if (fenceInfo.external && (allowExternalFenceRecycling || alreadyPooled)) {
++        if (fenceInfo.external && (allowExternalFenceRecycling || alreadyPooled) &&
++            (!fenceInfo.latestUse || IsDone(*fenceInfo.latestUse))) {
+             if (!alreadyPooled) {
+                 deviceInfo.externalFencePool->add(fence);
+             }
+@@ -6814,7 +6792,7 @@
+             auto fenceInfo = gfxstream::base::find(mFenceInfo, fence);
+             if (fenceInfo != nullptr) {
+                 fenceInfo->latestUse = aniCompletedWaitable;
+-                fenceInfo->generation->submit();
++                fenceInfo->generation->submit(aniCompletedWaitable);
+             }
+         }
+
+@@ -7776,7 +7754,8 @@
+
+             auto* fenceInfo = gfxstream::base::find(mFenceInfo, fence);
+             if (fenceInfo) {
+-                if (canDispatch) fenceInfo->generation->submit();
++                if (canDispatch) fenceInfo->generation->submit(queueCompletedWaitable);
++                else fenceInfo->generation->attach(queueCompletedWaitable);
+                 // Also update the latestUse waitable for this fence, to ensure
+                 // it is not asynchronously destroyed before all the waitables
+                 // referencing it
+@@ -9309,33 +9288,12 @@
+                 sem->boxed != reinterpret_cast<VkSemaphore>(boxed))
+                 return [](uint64_t) { return VK_ERROR_DEVICE_LOST; };
+             if (!sem->latestUse) return [](uint64_t) { return VK_SUCCESS; };
+-            auto* owner = gfxstream::base::find(mDeviceInfo, sem->device);
+-            if (!owner) return [](uint64_t) { return VK_ERROR_DEVICE_LOST; };
+-            return [this, use = *sem->latestUse, device = sem->device,
+-                    tracker = owner->deviceOpTracker](uint64_t timeout) {
+-                using namespace std::chrono;
+-                const auto start = steady_clock::now();
+-                while (!IsDone(use)) {
+-                    {
+-                        std::lock_guard<std::mutex> guard(mMutex);
+-                        auto* current = gfxstream::base::find(mDeviceInfo, device);
+-                        if (!current || !tracker || tracker != current->deviceOpTracker)
+-                            return VK_ERROR_DEVICE_LOST;
+-                        tracker->PollAndProcessGarbage();
+-                    }
+-                    if (IsDone(use)) break;
+-                    const uint64_t elapsed = duration_cast<nanoseconds>(steady_clock::now() - start).count();
+-                    if (elapsed >= timeout) return VK_TIMEOUT;
+-                    use.wait_for(nanoseconds(std::min<uint64_t>(timeout - elapsed, 500000)));
+-                }
+-                return completeStaging(device, VK_SUCCESS);
++            return [this, use = *sem->latestUse, device = sem->device](uint64_t timeout) {
++                return completeStaging(device, use->wait(timeout));
+             };
+         }
+-        return [this, generation = info->generation, fence, vk = info->vk,
+-                device = info->device](uint64_t timeout) {
+-            const auto result = generation->wait(timeout, [&](uint64_t ns) {
+-                return vk->vkWaitForFences(device, 1, &fence, VK_TRUE, ns);
+-            });
++        return [this, generation = info->generation, device = info->device](uint64_t timeout) {
++            const auto result = generation->wait(timeout);
+             return completeStaging(device, result);
+         };
+     }

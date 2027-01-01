@@ -49,7 +49,7 @@
 -            }
 +            if (__atomic_load_n(mContext.host_state, __ATOMIC_ACQUIRE) == ASG_HOST_STATE_EXIT ||
 +                mShouldExit || __atomic_load_n(&mContext.ring_config->in_error, __ATOMIC_ACQUIRE)) return sent;
-+            asg_progress::wait(replies.ring->unused1[0], [&] {
++            asg_progress::waitForProgress(mContext, replies.ring->unused1[0], [&] {
 +                return ring_buffer_available_write(replies.ring, &replies.view) != 0;
 +            });
              continue;
@@ -71,13 +71,12 @@
      }
      return sent;
  }
-@@ -137,11 +125,11 @@
+@@ -137,11 +125,9 @@
      uint32_t ringAvailable = 0;
      uint32_t ringLargeXferAvailable = 0;
 
 -    const uint32_t maxSpins = 30;
-+    const uint32_t maxSpins = 4;
-     uint32_t spins = 0;
+-    uint32_t spins = 0;
      bool inLargeXfer = true;
 
 -    *(mContext.host_state) = ASG_HOST_STATE_CAN_CONSUME;
@@ -85,7 +84,7 @@
 
      while (count < wanted) {
 
-@@ -162,9 +150,9 @@
+@@ -162,9 +148,9 @@
              break;
          }
 
@@ -98,7 +97,7 @@
              return nullptr;
          }
 
-@@ -199,15 +187,21 @@
+@@ -199,15 +185,21 @@
                      //     transferMode);
                      break;
              }
@@ -114,61 +113,102 @@
          } else {
              if (inLargeXfer && 0 != __atomic_load_n(&mContext.ring_config->transfer_size, __ATOMIC_ACQUIRE)) {
 +                auto& large = mContext.to_host_large_xfer;
-+                asg_progress::wait(large.ring->unused0[0], [&] {
++                asg_progress::waitForProgress(mContext, large.ring->unused0[0], [&] {
 +                    return ring_buffer_available_read(large.ring, &large.view) != 0;
 +                });
                  continue;
              }
 
-@@ -216,13 +210,13 @@
+@@ -215,14 +207,7 @@
+                 inLargeXfer = false;
              }
 
-             if (++spins < maxSpins) {
+-            if (++spins < maxSpins) {
 -                ring_buffer_yield();
-+                __atomic_signal_fence(__ATOMIC_SEQ_CST);
-                 continue;
-             } else {
-                 spins = 0;
-             }
-
+-                continue;
+-            } else {
+-                spins = 0;
+-            }
+-
 -            if (mShouldExit) {
 +            if (mShouldExit || __atomic_load_n(&mContext.ring_config->in_error, __ATOMIC_ACQUIRE)) {
                  return nullptr;
              }
 
-@@ -232,18 +226,28 @@
+@@ -230,38 +215,41 @@
+                 return nullptr;
+             }
 
-             ++mUnavailableReadCount;
-             if (mUnavailableReadCount >= kMaxUnavailableReads) {
+-            ++mUnavailableReadCount;
+-            if (mUnavailableReadCount >= kMaxUnavailableReads) {
 -                *(mContext.host_state) = ASG_HOST_STATE_NEED_NOTIFY;
-+                if (asg_progress::spinUntil([&] {
-+                    return ring_buffer_available_read(mContext.to_host, nullptr) ||
-+                           ring_buffer_available_read(mContext.to_host_large_xfer.ring,
-+                                                      &mContext.to_host_large_xfer.view);
-+                })) continue;
-+                // Publish before the final empty check. The producer either
-+                // sees NEED_NOTIFY or its write is visible to this consumer.
-+                __atomic_store_n(mContext.host_state, ASG_HOST_STATE_NEED_NOTIFY, __ATOMIC_SEQ_CST);
-+                if (ring_buffer_available_read(mContext.to_host, nullptr) ||
-+                    ring_buffer_available_read(mContext.to_host_large_xfer.ring,
-+                                               &mContext.to_host_large_xfer.view)) continue;
-
-                 bool sleeping = false;
-                 do {
-                     const AsgOnUnavailableReadStatus status = mCallbacks.onUnavailableRead();
-                     switch (status) {
-                         case AsgOnUnavailableReadStatus::kContinue: {
+-
+-                bool sleeping = false;
+-                do {
+-                    const AsgOnUnavailableReadStatus status = mCallbacks.onUnavailableRead();
+-                    switch (status) {
+-                        case AsgOnUnavailableReadStatus::kContinue: {
 -                            *(mContext.host_state) = ASG_HOST_STATE_CAN_CONSUME;
-+                            __atomic_store_n(mContext.host_state, ASG_HOST_STATE_CAN_CONSUME, __ATOMIC_RELEASE);
-                             break;
-                         }
-                         case AsgOnUnavailableReadStatus::kExit: {
+-                            break;
+-                        }
+-                        case AsgOnUnavailableReadStatus::kExit: {
 -                            *(mContext.host_state) = ASG_HOST_STATE_EXIT;
-+                            __atomic_store_n(mContext.host_state, ASG_HOST_STATE_EXIT, __ATOMIC_RELEASE);
-                             mShouldExit = true;
-                             break;
-                         }
-@@ -270,7 +274,7 @@
+-                            mShouldExit = true;
+-                            break;
+-                        }
+-                        case AsgOnUnavailableReadStatus::kSleep: {
+-                            sleeping = true;
+-                            break;
+-                        }
+-                        case AsgOnUnavailableReadStatus::kPauseForSnapshot: {
+-                            mShouldExitForSnapshot = true;
+-                            break;
+-                        }
+-                        case AsgOnUnavailableReadStatus::kResumeAfterSnapshot: {
+-                            mShouldExitForSnapshot = false;
+-                            break;
+-                        }
++            // Publish before the final empty check. The producer either
++            // sees NEED_NOTIFY or its write is visible to this consumer.
++            __atomic_store_n(mContext.host_state, ASG_HOST_STATE_NEED_NOTIFY, __ATOMIC_SEQ_CST);
++            if (ring_buffer_available_read(mContext.to_host, nullptr) ||
++                ring_buffer_available_read(mContext.to_host_large_xfer.ring,
++                                           &mContext.to_host_large_xfer.view)) continue;
++
++            bool sleeping = false;
++            do {
++                sleeping = false;
++                const AsgOnUnavailableReadStatus status = mCallbacks.onUnavailableRead();
++                switch (status) {
++                    case AsgOnUnavailableReadStatus::kContinue: {
++                        __atomic_store_n(mContext.host_state, ASG_HOST_STATE_CAN_CONSUME, __ATOMIC_RELEASE);
++                        break;
+                     }
+-                } while (sleeping);
+-            }
++                    case AsgOnUnavailableReadStatus::kExit: {
++                        __atomic_store_n(mContext.host_state, ASG_HOST_STATE_EXIT, __ATOMIC_RELEASE);
++                        mShouldExit = true;
++                        break;
++                    }
++                    case AsgOnUnavailableReadStatus::kSleep: {
++                        sleeping = true;
++                        break;
++                    }
++                    case AsgOnUnavailableReadStatus::kPauseForSnapshot: {
++                        mShouldExitForSnapshot = true;
++                        break;
++                    }
++                    case AsgOnUnavailableReadStatus::kResumeAfterSnapshot: {
++                        mShouldExitForSnapshot = false;
++                        break;
++                    }
++                }
++            } while (sleeping);
+             continue;
+         }
+     }
+@@ -270,7 +258,7 @@
      ++mXmits;
      mTotalRecv += count;
 
@@ -177,6 +217,38 @@
      return (const unsigned char*)buf;
  }
 
+@@ -409,7 +397,7 @@
+
+     gfxstream::host::saveBuffer(stream, mWriteBuffer);
+
+-    stream->putBe32(mUnavailableReadCount);
++    stream->putBe32(0);  // reserved snapshot slot for the old retry counter
+
+     SaveRingConfig(stream, mSavedRingConfig);
+ }
+@@ -420,7 +408,7 @@
+
+     gfxstream::host::loadBuffer(stream, &mWriteBuffer);
+
+-    mUnavailableReadCount = stream->getBe32();
++    (void)stream->getBe32();  // old retry counter
+
+     LoadRingConfig(stream, &mSavedRingConfig);
+
+--- a/host/ring_stream.h
++++ b/host/ring_stream.h
+@@ -71,11 +71,6 @@
+     RenderChannel::Buffer mWriteBuffer;
+     size_t mReadBufferLeft = 0;
+
+-    // The number of times this RingStream should attempt reading
+-    // before going to sleep.
+-    static const uint32_t kMaxUnavailableReads = 8;
+-    uint32_t mUnavailableReadCount = 0;
+-
+     size_t mXmits = 0;
+     size_t mTotalRecv = 0;
+     bool mBenchmarkEnabled = false;
 --- a/host/address_space/address_space_graphics.cpp
 +++ b/host/address_space/address_space_graphics.cpp
 @@ -14,6 +14,7 @@
@@ -187,7 +259,7 @@
  #include <memory>
  #include <optional>
 
-@@ -558,10 +559,27 @@
+@@ -558,10 +559,30 @@
      }
  }
 
@@ -205,7 +277,10 @@
 +            asg_progress::supported(reinterpret_cast<ring_buffer*>(mRingAllocation.buffer)->unused1[0])) {
 +            auto* ring = reinterpret_cast<ring_buffer*>(mRingAllocation.buffer);
 +            auto* config = reinterpret_cast<asg_ring_config*>(ring->config);
-+            __atomic_store_n(&config->in_error, 1u, __ATOMIC_RELEASE);
++            auto* storage = reinterpret_cast<asg_ring_storage*>(mRingAllocation.buffer);
++            asg_progress::fail(config->in_error, *ring,
++                    *reinterpret_cast<ring_buffer*>(storage->to_host_large_xfer),
++                    *reinterpret_cast<ring_buffer*>(storage->from_host_large_xfer));
 +            // A full queue already has a wakeup. The consumer will
 +            // see in_error even when the nonblocking send fails.
 +            mConsumerMessages.trySend(ConsumerCommand::Exit);
@@ -216,7 +291,7 @@
          mConsumerInterface.destroy(mCurrentConsumer);
      }
 
-@@ -611,6 +629,7 @@
+@@ -611,6 +632,7 @@
      }
      case ASG_NOTIFY_AVAILABLE:
          mConsumerMessages.trySend(ConsumerCommand::Wakeup);
@@ -224,7 +299,7 @@
          info->metadata = 0;
          break;
      case ASG_GET_CONFIG:
-@@ -621,7 +640,24 @@
+@@ -621,7 +643,26 @@
 
  AsgOnUnavailableReadStatus AddressSpaceGraphicsContext::onUnavailableRead() {
      ConsumerCommand cmd;
@@ -234,7 +309,9 @@
 +        bool received = false;
 +        const bool supported = asg_progress::waitForInput(ring->unused0[0], [&] {
 +            received = mConsumerMessages.tryReceive(&cmd);
-+            return received || __atomic_load_n(&ring->state, __ATOMIC_SEQ_CST) != ASG_HOST_STATE_NEED_NOTIFY;
++            auto* config = reinterpret_cast<asg_ring_config*>(ring->config);
++            return received || __atomic_load_n(&config->in_error, __ATOMIC_SEQ_CST) ||
++                   __atomic_load_n(&ring->state, __ATOMIC_SEQ_CST) != ASG_HOST_STATE_NEED_NOTIFY;
 +        });
 +        if (!received && !mConsumerMessages.tryReceive(&cmd)) {
 +            if (supported || __atomic_load_n(&ring->state, __ATOMIC_SEQ_CST) != ASG_HOST_STATE_NEED_NOTIFY) {
@@ -250,7 +327,7 @@
      switch (cmd) {
          case ConsumerCommand::Wakeup:
              return AsgOnUnavailableReadStatus::kContinue;
-@@ -644,6 +680,7 @@
+@@ -644,6 +685,7 @@
      if (mCurrentConsumer) {
          mConsumerInterface.preSave(mCurrentConsumer);
          mConsumerMessages.send(ConsumerCommand::PausePreSnapshot);
@@ -258,7 +335,7 @@
      }
  }
 
-@@ -681,6 +718,7 @@
+@@ -681,6 +723,7 @@
  void AddressSpaceGraphicsContext::postSave() const {
      if (mCurrentConsumer) {
          mConsumerMessages.send(ConsumerCommand::ResumePostSnapshot);
