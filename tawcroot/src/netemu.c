@@ -966,7 +966,7 @@ long tawcroot_netemu_setsockopt(const tawcroot_syscall_args *a, ucontext_t *uc)
 		 * option so daemons keep running instead of aborting init. */
 		if (opt == NE_SO_RCVBUFFORCE || opt == NE_SO_SNDBUFFORCE) {
 			long r = TAWC_RAW(TAWC_SYS_setsockopt, a->a, a->b, a->c, a->d, a->e, 0);
-			if (r == TAWC_EPERM) {
+			if (r == TAWC_EPERM || r == TAWC_EACCES) {
 				long fb = (opt == NE_SO_RCVBUFFORCE) ? NE_SO_RCVBUF : NE_SO_SNDBUF;
 				return TAWC_RAW(TAWC_SYS_setsockopt, a->a, a->b, fb, a->d, a->e, 0);
 			}

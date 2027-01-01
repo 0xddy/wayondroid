@@ -2,8 +2,8 @@
  *
  * Lives in PROD_C_FOR_TESTS — the cleat unit suite calls these
  * functions directly under hosted glibc; production tawcroot links
- * them in the freestanding handler path. No syscalls, no allocations,
- * no globals. */
+ * them in the freestanding handler path. The caller supplies any
+ * live descriptor check. */
 
 #include <stddef.h>
 
@@ -73,7 +73,13 @@ long tawcroot_dirent_filter_compact(void *buf, long n,
 				    const int *reserved_fds,
 				    size_t n_reserved)
 {
-	if (!buf || n <= 0 || !reserved_fds || n_reserved == 0) return n;
+	return tawcroot_dirent_filter_checked(buf, n, reserved_fds, n_reserved, NULL);
+}
+
+long tawcroot_dirent_filter_checked(void *buf, long n, const int *reserved_fds,
+				   size_t n_reserved, int (*is_closed)(int))
+{
+	if (!buf || n <= 0 || (!is_closed && (!reserved_fds || !n_reserved))) return n;
 	unsigned char *p = (unsigned char *)buf;
 	long out = 0;
 	long in = 0;
@@ -95,8 +101,9 @@ long tawcroot_dirent_filter_compact(void *buf, long n,
 		}
 		if (!has_nul)
 			goto malformed;
-		if (!tawcroot_dirent_filter_dname_is_reserved(
-		        name, reserved_fds, n_reserved)) {
+		int fd;
+		if (!tawcroot_dirent_filter_dname_is_reserved(name, reserved_fds, n_reserved) &&
+		    !(is_closed && tawcroot_dirent_filter_dname_to_fd(name, &fd) && is_closed(fd))) {
 			if (out != in)
 				__builtin_memmove(p + out, p + in, reclen);
 			out += reclen;

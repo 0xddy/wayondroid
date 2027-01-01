@@ -141,9 +141,9 @@ struct tawc_sockaddr_un {
  * Consumers then enumerate zero devices, which is what a desktop with
  * no force-feedback hardware looks like.
  *
- * We only substitute after the real syscall fails with EACCES/EPERM, so
- * on a host where netlink works the guest keeps the real socket and
- * real events.
+ * An Android init session has its own device tree. Keep host hotplug
+ * events out of it even on systems where the app can open the socket.
+ * Outside init sessions, prefer the real socket when available.
  *
  * The stub binds itself to an abstract name carrying TAWC_UEVENT_TAG so
  * later syscalls can recognize it with no fd bookkeeping: no table to
@@ -1091,6 +1091,9 @@ static long handle_getsockopt(const tawcroot_syscall_args *args, ucontext_t *uc)
 static long handle_socket(const tawcroot_syscall_args *args, ucontext_t *uc)
 {
 	(void)uc;
+	if ((int)args->a == AF_NETLINK_FAMILY && (int)args->c == NETLINK_KOBJECT_UEVENT_PROTO &&
+	    (tawcroot_namespace.session & TAWC_NS_INIT_SESSION))
+		return open_uevent_stub(args->b, 0);
 	if ((int)args->a == AF_NETLINK_FAMILY &&
 	    (int)args->c == NETLINK_AUDIT_PROTO)
 		return TAWC_EPROTONOSUPPORT;
@@ -1116,10 +1119,8 @@ static long handle_socket(const tawcroot_syscall_args *args, ucontext_t *uc)
 	if (ne != TAWC_ENOSYS) return ne;
 	long rv = TAWC_RAW(TAWC_SYS_socket, args->a, args->b, args->c,
 			   0, 0, 0);
-	/* Substitute a silent stub only for listening sockets, and only
-	 * once the kernel has actually refused us — see TAWC_UEVENT_TAG:
-	 * the uevent monitor, and in init sessions the netfilter log
-	 * listeners netd will not start without. */
+	/* For other listeners (including uevent outside an init session),
+	 * preserve the existing fallback on permission errors. */
 	if ((rv == TAWC_EACCES || rv == TAWC_EPERM) && (int)args->a == AF_NETLINK_FAMILY) {
 		int proto = (int)args->c;
 		int nflog = (proto == NETLINK_NFLOG_PROTO || proto == NETLINK_NETFILTER_PROTO) &&

@@ -435,6 +435,12 @@ static long hide_host_pids(char *buf, long n)
 	return out;
 }
 
+static int closed_fd(int fd)
+{
+	/* A permission error is not evidence that the file was closed. */
+	return tawc_fcntl(fd, F_GETFD, 0) == TAWC_EBADF;
+}
+
 static long handle_getdents64(const tawcroot_syscall_args *args,
 			      ucontext_t *uc)
 {
@@ -494,15 +500,24 @@ static long handle_getdents64(const tawcroot_syscall_args *args,
 	}
 	if (!tawcroot_dirent_filter_is_proc_fd_link(proc_link, ln)) return n;
 
+	/* Some Android builds enumerate stale entries and Zygote aborts on
+	 * the subsequent stat. Check only our exact descriptor table, never
+	 * another process's numeric fd against this process's open files. */
+	struct stat own;
+	int check_live = (tawcroot_namespace.session & TAWC_NS_INIT_SESSION) &&
+		TAWC_RAW(TAWC_SYS_fstatat, AT_FDCWD, (long)"/proc/self/fd",
+			 (long)&own, 0, 0, 0) == 0 &&
+		own.st_dev == dst.st_dev && own.st_ino == dst.st_ino;
+
 	/* Re-issue until a batch survives filtering or the kernel truly
 	 * EOFs. A batch containing ONLY reserved-fd entries (tiny guest
 	 * buffer, or a dir of mostly our fds) compacts to 0 — returning
 	 * that to the guest is a false end-of-directory, hiding the real
 	 * entries in later batches. Loop instead. */
 	for (;;) {
-		long compacted = tawcroot_dirent_filter_compact(
+		long compacted = tawcroot_dirent_filter_checked(
 			buf, n, tawcroot_reserved_fds,
-			tawcroot_n_reserved_fds);
+			tawcroot_n_reserved_fds, check_live ? closed_fd : NULL);
 		if (compacted > 0) return compacted;
 		/* Whole batch filtered away — pull the next one. */
 		n = TAWC_RAW(TAWC_SYS_getdents64, fd, (long)buf,

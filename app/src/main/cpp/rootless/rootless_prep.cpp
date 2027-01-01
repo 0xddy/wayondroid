@@ -9,6 +9,7 @@
 #include <cstring>
 #include <dirent.h>
 #include <fcntl.h>
+#include <filesystem>
 #include <sstream>
 #include <sys/stat.h>
 #include <sys/utsname.h>
@@ -54,7 +55,18 @@ bool write_mode(const std::string& path, const std::string& text, mode_t mode, s
 
 bool copy_mode(const std::string& src, const std::string& dst, mode_t mode, std::string* error) {
     const std::string tmp = dst + ".tmp";
-    if (!copy_file_sparse(src, tmp)) return fail(error, "could not copy " + src);
+    // Compressed app storage can report real library data as holes.
+    // Keep sparse copying for snapshots only. Replace the installed
+    // binary only after the complete file has arrived.
+    namespace fs = std::filesystem;
+    std::error_code ec;
+    const auto size = fs::file_size(src, ec);
+    if (ec || !size) return fail(error, "missing or empty binary " + src);
+    if (unlink(tmp.c_str()) && errno != ENOENT) return fail_errno(error, "remove " + tmp);
+    if (!fs::copy_file(src, tmp, ec) || fs::file_size(tmp, ec) != size || ec) {
+        unlink(tmp.c_str());
+        return fail(error, "copy " + src + ": " + (ec ? ec.message() : "incomplete file"));
+    }
     if (chmod(tmp.c_str(), mode) != 0 || rename(tmp.c_str(), dst.c_str()) != 0) {
         unlink(tmp.c_str());
         return fail_errno(error, "install " + dst);

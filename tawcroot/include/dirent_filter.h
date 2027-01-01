@@ -48,6 +48,8 @@ int tawcroot_dirent_filter_dname_to_fd(const char *name, int *out);
 long tawcroot_dirent_filter_compact(void *buf, long n,
 				    const int *reserved_fds,
 				    size_t n_reserved);
+long tawcroot_dirent_filter_checked(void *buf, long n, const int *reserved_fds,
+				   size_t n_reserved, int (*is_closed)(int));
 
 /* Rewrite d_type DT_LNK → DT_UNKNOWN in a linux_dirent64 buffer, in
  * place (hardlink emulation: emulated names are symlinks on disk, but

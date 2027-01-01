@@ -415,6 +415,43 @@ test(hosted_netlink_bind_denied_is_accepted_in_init_session)
 	th_teardown(&v);
 }
 
+// Count attempts even on a test host that denies the real socket.
+static int uevent_attempts;
+static bool watch_uevent(long nr, const long args[6], long *ret)
+{
+	if (nr != TAWC_SYS_socket || args[0] != AF_NETLINK ||
+	    args[2] != NETLINK_KOBJECT_UEVENT) return false;
+	++uevent_attempts;
+	*ret = -EMFILE;
+	return true;
+}
+
+test(hosted_uevent_init_never_subscribes_to_host)
+{
+	th_view v;
+	th_setup(&v, "guest-uevent");
+	uint32_t saved = tawcroot_namespace.session;
+	uevent_attempts = 0;
+	tawcroot_test_raw_hook = watch_uevent;
+	const int type = SOCK_DGRAM | SOCK_CLOEXEC | SOCK_NONBLOCK;
+	tawcroot_namespace.session |= TAWC_NS_INIT_SESSION;
+	long fd = th_sys(TAWC_SYS_socket, AF_NETLINK, type, NETLINK_KOBJECT_UEVENT, 0, 0, 0);
+	test_true(fd >= 0);
+	test_int_eq(uevent_attempts, 0);
+	struct sockaddr_nl nl = { .nl_family = AF_NETLINK, .nl_groups = 1 };
+	test_int_eq(th_sys(TAWC_SYS_bind, fd, &nl, sizeof nl, 0, 0, 0), 0);
+	char byte;
+	test_int_eq(recv((int)fd, &byte, 1, MSG_DONTWAIT), -1);
+	test_int_eq(errno, EAGAIN);
+	close((int)fd);
+	tawcroot_namespace.session &= ~TAWC_NS_INIT_SESSION;
+	test_int_eq(th_sys(TAWC_SYS_socket, AF_NETLINK, type, NETLINK_KOBJECT_UEVENT, 0, 0, 0), -EMFILE);
+	test_int_eq(uevent_attempts, 1);
+	tawcroot_namespace.session = saved;
+	tawcroot_test_raw_hook = NULL;
+	th_teardown(&v);
+}
+
 /* An init session's NETLINK_NETFILTER socket the host refuses becomes
  * a stand-in that accepts netd's config writes and binds. */
 static bool deny_netlink_socket(long nr, const long args[6], long *ret)

@@ -23,6 +23,7 @@
 
 #include "errno_neg.h"
 #include "fdtab.h"
+#include "namespace.h"
 #include "path.h"
 #include "sysnr.h"
 
@@ -295,6 +296,50 @@ test(hosted_close_range_keeps_reserved_fds_alive)
 }
 
 /* --- getdents64 /proc/self/fd filter vs real kernel output -------------- */
+
+static int stale_fd;
+static int denied_fd;
+static bool simulate_stale_fd(long nr, const long args[6], long *ret)
+{
+	if (nr != TAWC_SYS_fcntl || args[1] != F_GETFD) return false;
+	if (args[0] != stale_fd && args[0] != denied_fd) return false;
+	*ret = args[0] == stale_fd ? TAWC_EBADF : TAWC_EACCES;
+	return true;
+}
+
+test(hosted_init_own_fd_table_ignores_only_closed_entries)
+{
+	th_view v;
+	th_setup(&v, "fd-stale");
+	int pfd = open("/proc/self/fd", O_RDONLY | O_DIRECTORY | O_CLOEXEC);
+	stale_fd = open("/dev/null", O_RDONLY);
+	denied_fd = open("/dev/null", O_RDONLY);
+	test_true(pfd >= 0 && stale_fd >= 0 && denied_fd >= 0);
+	uint32_t saved = tawcroot_namespace.session;
+	tawcroot_test_raw_hook = simulate_stale_fd;
+	for (int init = 0; init < 2; ++init) {
+		tawcroot_namespace.session = init ? TAWC_NS_INIT_SESSION : 0;
+		test_int_eq(lseek(pfd, 0, SEEK_SET), 0);
+		int found_stale = 0, found_denied = 0;
+		char buf[32]; /* Exercise retries when the entire batch is stale. */
+		long n;
+		while ((n = th_sys(TAWC_SYS_getdents64, pfd, buf, sizeof buf, 0, 0, 0)) > 0) {
+			int num;
+			if (sscanf(buf + 19, "%d", &num) != 1) continue;
+			if (num == stale_fd) found_stale++;
+			if (num == denied_fd) found_denied++;
+		}
+		test_int_eq(n, 0);
+		test_int_eq(found_stale, !init);
+		test_int_eq(found_denied, 1);
+	}
+	tawcroot_test_raw_hook = NULL;
+	tawcroot_namespace.session = saved;
+	close(stale_fd);
+	close(denied_fd);
+	close(pfd);
+	th_teardown(&v);
+}
 
 test(hosted_getdents64_hides_reserved_fds_in_proc_self_fd)
 {

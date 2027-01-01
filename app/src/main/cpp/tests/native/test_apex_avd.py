@@ -25,7 +25,8 @@ def compile_runner(ndk, out):
     subprocess.run([str(cc) + "++", "-std=c++17", "-O2", "-I", CPP, Path(__file__).with_suffix(".cpp"),
                     CPP / "rootless/rootless_apex.cpp", CPP / "rootless/rootless_apex_zip.cpp",
                     CPP / "rootless/rootless_prep.cpp", CPP / "utils/vine_utils.cpp", out / "ext4.o",
-                    "-static-libstdc++", "-Wl,-z,max-page-size=16384", "-llog", "-lz", "-o", out / "runner"],
+                    "-static-libstdc++", "-Wl,-z,max-page-size=16384", "-Wl,--wrap=lseek",
+                    "-llog", "-lz", "-o", out / "runner"],
                    check=True)
 
 

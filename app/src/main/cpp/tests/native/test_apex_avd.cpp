@@ -4,6 +4,19 @@
 #include "rootless/rootless_prep.h"
 
 #include <iostream>
+#include <cerrno>
+#include <unistd.h>
+
+// Simulate compressed storage reporting that the rest of the file is a
+// hole, even when the bytes can be read normally.
+extern "C" off_t __real_lseek(int, off_t, int);
+extern "C" off_t __wrap_lseek(int fd, off_t offset, int whence) {
+    if (whence == SEEK_DATA) {
+        errno = ENXIO;
+        return -1;
+    }
+    return __real_lseek(fd, offset, whence);
+}
 
 int main(int argc, char** argv) {
     if (argc != 2 && (argc != 3 || std::string(argv[2]) != "dma")) return 2;
