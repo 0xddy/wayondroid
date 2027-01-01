@@ -33,6 +33,9 @@ else
     cp "$REPO_DIR/gpu/fence_status.h" "$MESA_DIR/src/gfxstream/guest/vulkan_enc/fence_status.h"
     GFXSTREAM_DIR="$(dep_dir gfxstream)"
     dep_ensure gfxstream
+    if [[ -d "$REPO_DIR/deps/gfxstream-patches/guest-gles" ]]; then
+        dep_apply_patches gfxstream "$REPO_DIR/deps/gfxstream-patches/guest-gles"
+    fi
 fi
 [ -d "$NDK_DIR" ] || { echo "ERROR: no NDK at $NDK_DIR" >&2; exit 1; }
 NDK_BIN="$(echo "$NDK_DIR"/toolchains/llvm/prebuilt/*/bin)"
@@ -129,3 +132,5 @@ ninja -j6 -C "$BUILD_DIR" src/gfxstream/guest/vulkan/libvulkan_gfxstream.so
 cp "$BUILD_DIR/src/gfxstream/guest/vulkan/libvulkan_gfxstream.so" "$OUT_DIR/vulkan.gfxstream.so"
 "$NDK_BIN/llvm-strip" "$OUT_DIR/vulkan.gfxstream.so"
 ls -la "$OUT_DIR/vulkan.gfxstream.so"
+
+bash "$SCRIPT_DIR/build-guest-gles-android.sh" "$MESA_DIR" "$GFXSTREAM_DIR" "$OUT_DIR" "$NDK_DIR"

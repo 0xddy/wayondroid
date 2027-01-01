@@ -147,6 +147,10 @@ impl log::Log for StderrLog {
 static LOGGER: StderrLog = StderrLog;
 
 fn main() {
+    #[cfg(target_os = "android")]
+    unsafe {
+        libc::setpriority(libc::PRIO_PROCESS, 0, -4);
+    }
     let _ = log::set_logger(&LOGGER).map(|()| log::set_max_level(log::LevelFilter::Warn));
     let args: Vec<String> = std::env::args().collect();
     if args.len() != 3 && args.len() != 4 {
@@ -157,7 +161,7 @@ fn main() {
     let _ = kumquat_virtio::rutabaga_gfx::set_ahb_export_callback(ahb_export);
     let _ = std::fs::remove_file(&socket);
     let mut kumquat = match KumquatBuilder::new()
-        .set_capset_names("gfxstream-vulkan".into())
+        .set_capset_names("gfxstream-vulkan:gfxstream-gles".into())
         // Needs /dev/udmabuf, which apps may not open; FATAL when it fails
         .set_renderer_features("VulkanAllocateHostVisibleAsUdmabuf:disabled".into())
         .set_gpu_socket(Some(socket.clone()))

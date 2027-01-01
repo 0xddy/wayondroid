@@ -1,0 +1,1534 @@
+diff --git a/host/color_buffer.cpp b/host/color_buffer.cpp
+index 0c5cb05..f3485a6 100644
+--- a/host/color_buffer.cpp
++++ b/host/color_buffer.cpp
+@@ -14,6 +14,9 @@
+ 
+ #include "color_buffer.h"
+ 
++#include <atomic>
++#include <mutex>
++
+ #if GFXSTREAM_ENABLE_HOST_GLES
+ #include "host/gl/emulation_gl.h"
+ #endif
+@@ -108,6 +111,9 @@ class ColorBuffer::Impl : public LazySnapshotObj<ColorBuffer::Impl> {
+ 
+    private:
+     Impl(HandleType, uint32_t width, uint32_t height, GfxstreamFormat format);
++#if GFXSTREAM_ENABLE_HOST_GLES
++    ColorBufferGl* ensureColorBufferGl();
++#endif
+ 
+     const HandleType mHandle;
+     const uint32_t mWidth;
+@@ -116,7 +122,12 @@ class ColorBuffer::Impl : public LazySnapshotObj<ColorBuffer::Impl> {
+ 
+ #if GFXSTREAM_ENABLE_HOST_GLES
+     // If GL emulation is enabled.
++    gl::EmulationGl* mEmulationGl = nullptr;
++    vk::VkEmulation* mEmulationVk = nullptr;
++    std::mutex mGlInitMutex;
++    std::atomic<bool> mGlInitialized{false};
+     std::unique_ptr<ColorBufferGl> mColorBufferGl;
++    bool mVkBytesDirty = false;
+ #endif
+ 
+     // If Vk emulation is enabled.
+@@ -144,6 +155,9 @@ std::unique_ptr<ColorBuffer::Impl> ColorBuffer::Impl::create(
+     }
+ 
+ #if GFXSTREAM_ENABLE_HOST_GLES
++    colorBuffer->mEmulationGl = emulationGl;
++    colorBuffer->mEmulationVk = emulationVk;
++#ifndef __ANDROID__
+     if (emulationGl) {
+         if (stream) {
+             colorBuffer->mColorBufferGl = emulationGl->loadColorBuffer(stream);
+@@ -155,11 +169,28 @@ std::unique_ptr<ColorBuffer::Impl> ColorBuffer::Impl::create(
+             GFXSTREAM_ERROR("Failed to initialize ColorBufferGl.");
+             return nullptr;
+         }
++        colorBuffer->mGlInitialized.store(true, std::memory_order_release);
++    }
++#else
++    if (emulationGl && stream) {
++        colorBuffer->mColorBufferGl = emulationGl->loadColorBuffer(stream);
++        if (!colorBuffer->mColorBufferGl) {
++            GFXSTREAM_ERROR("Failed to load ColorBufferGl.");
++            return nullptr;
++        }
++        colorBuffer->mGlInitialized.store(true, std::memory_order_release);
+     }
++#endif
+ #endif
+ 
+     if (emulationVk) {
++#ifdef __ANDROID__
++        // On Android, every ColorBufferVk allocates a real AHardwareBuffer that
++        // both Vulkan and lazy ColorBufferGl share zero-copy via EGL_NATIVE_BUFFER_ANDROID.
++        const bool vulkanOnly = true;
++#else
+         const bool vulkanOnly = colorBuffer->mColorBufferGl == nullptr;
++#endif
+         const uint32_t memoryProperty = VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT;
+         const uint32_t mipLevels = 1;
+         colorBuffer->mColorBufferVk =
+@@ -176,7 +207,7 @@ std::unique_ptr<ColorBuffer::Impl> ColorBuffer::Impl::create(
+         }
+     }
+ 
+-#if GFXSTREAM_ENABLE_HOST_GLES
++#if GFXSTREAM_ENABLE_HOST_GLES && !defined(__ANDROID__)
+     bool vkSnapshotEnabled = emulationVk && emulationVk->getFeatures().VulkanSnapshots.enabled();
+ 
+     if ((!stream || vkSnapshotEnabled) && colorBuffer->mColorBufferGl && colorBuffer->mColorBufferVk &&
+@@ -199,6 +230,48 @@ std::unique_ptr<ColorBuffer::Impl> ColorBuffer::Impl::create(
+     return colorBuffer;
+ }
+ 
++#if GFXSTREAM_ENABLE_HOST_GLES
++ColorBufferGl* ColorBuffer::Impl::ensureColorBufferGl() {
++    if (mGlInitialized.load(std::memory_order_acquire)) {
++        return mColorBufferGl.get();
++    }
++    std::lock_guard<std::mutex> lock(mGlInitMutex);
++    if (mGlInitialized.load(std::memory_order_relaxed)) {
++        return mColorBufferGl.get();
++    }
++    if (!mEmulationGl) {
++        return nullptr;
++    }
++    void* androidAhb = nullptr;
++#ifdef __ANDROID__
++    if (mColorBufferVk && mEmulationVk && shouldAttemptExternalMemorySharing(mFormat)) {
++        auto memoryExport = mEmulationVk->exportColorBufferMemory(mHandle);
++        if (memoryExport && memoryExport->handleInfo.handle) {
++            androidAhb = reinterpret_cast<void*>(
++                static_cast<intptr_t>(memoryExport->handleInfo.handle));
++        }
++    }
++#endif
++    mColorBufferGl =
++        mEmulationGl->createColorBuffer(mWidth, mHeight, mFormat, mHandle, androidAhb);
++    if (!mColorBufferGl) {
++        GFXSTREAM_ERROR("Failed to lazily initialize ColorBufferGl:%u", mHandle);
++        return nullptr;
++    }
++    if (androidAhb && mColorBufferGl->hasImportedAhb()) {
++        mGlAndVkAreSharingExternalMemory = true;
++    } else if (mColorBufferVk && mVkBytesDirty) {
++        std::vector<uint8_t> bytes;
++        if (mColorBufferVk->readToBytes(&bytes) && !bytes.empty()) {
++            mColorBufferGl->subUpdate(0, 0, mWidth, mHeight, mFormat, bytes.data(), nullptr);
++        }
++        mVkBytesDirty = false;
++    }
++    mGlInitialized.store(true, std::memory_order_release);
++    return mColorBufferGl.get();
++}
++#endif
++
+ /*static*/
+ std::unique_ptr<ColorBuffer::Impl> ColorBuffer::Impl::onLoad(gl::EmulationGl* emulationGl,
+                                                              vk::VkEmulation* emulationVk,
+@@ -249,7 +322,7 @@ void ColorBuffer::Impl::readToBytes(
+     touch();
+ 
+ #if GFXSTREAM_ENABLE_HOST_GLES
+-    if (mColorBufferGl) {
++    if (mGlInitialized.load(std::memory_order_acquire) && mColorBufferGl) {
+         mColorBufferGl->readPixels(x, y, width, height, pixelsFormat, outPixels);
+         return;
+     }
+@@ -269,7 +342,7 @@ void ColorBuffer::Impl::readToBytesScaled(
+     touch();
+ 
+ #if GFXSTREAM_ENABLE_HOST_GLES
+-    if (mColorBufferGl) {
++    if (mGlInitialized.load(std::memory_order_acquire) && mColorBufferGl) {
+         mColorBufferGl->readPixelsScaled(pixelsWidth, pixelsHeight, pixelsRotation,
+                                          rect, pixelsFormat, outPixels, colorTransform);
+         return;
+@@ -289,7 +362,7 @@ void ColorBuffer::Impl::readYuvToBytes(int x, int y, int width, int height, void
+     touch();
+ 
+ #if GFXSTREAM_ENABLE_HOST_GLES
+-    if (mColorBufferGl) {
++    if (mGlInitialized.load(std::memory_order_acquire) && mColorBufferGl) {
+         mColorBufferGl->readPixelsYUVCached(x, y, width, height, outPixels, outPixelsSize);
+         return;
+     }
+@@ -308,7 +381,7 @@ bool ColorBuffer::Impl::updateFromBytes(int x, int y, int width, int height, Gfx
+     touch();
+ 
+ #if GFXSTREAM_ENABLE_HOST_GLES
+-    if (mColorBufferGl) {
++    if (mGlInitialized.load(std::memory_order_acquire) && mColorBufferGl) {
+         bool res = mColorBufferGl->subUpdate(x, y, width, height, pixelsFormat, pixels, metadata);
+         if (res) {
+             flushFromGl();
+@@ -318,7 +391,13 @@ bool ColorBuffer::Impl::updateFromBytes(int x, int y, int width, int height, Gfx
+ #endif
+ 
+     if (mColorBufferVk) {
+-        return mColorBufferVk->updateFromBytes(x, y, width, height, pixels);
++        bool ok = mColorBufferVk->updateFromBytes(x, y, width, height, pixels);
++#if GFXSTREAM_ENABLE_HOST_GLES
++        if (ok && !shouldAttemptExternalMemorySharing(mFormat)) {
++            mVkBytesDirty = true;
++        }
++#endif
++        return ok;
+     }
+ 
+     GFXSTREAM_FATAL("No ColorBuffer impl");
+@@ -327,7 +406,7 @@ bool ColorBuffer::Impl::updateFromBytes(int x, int y, int width, int height, Gfx
+ 
+ bool ColorBuffer::Impl::updateGlFromBytes(const void* bytes, std::size_t bytesSize) {
+ #if GFXSTREAM_ENABLE_HOST_GLES
+-    if (mColorBufferGl) {
++    if (mGlInitialized.load(std::memory_order_acquire) && mColorBufferGl) {
+         touch();
+ 
+         return mColorBufferGl->replaceContents(bytes, bytesSize);
+@@ -342,10 +421,11 @@ std::unique_ptr<BorrowedImageInfo> ColorBuffer::Impl::borrowForComposition(UsedA
+     switch (api) {
+         case UsedApi::kGl: {
+ #if GFXSTREAM_ENABLE_HOST_GLES
+-            if (!mColorBufferGl) {
++            auto* glCb = ensureColorBufferGl();
++            if (!glCb) {
+                 GFXSTREAM_FATAL("ColorBufferGl not available");
+             }
+-            return mColorBufferGl->getBorrowedImageInfo();
++            return glCb->getBorrowedImageInfo();
+ #endif
+         }
+         case UsedApi::kVk: {
+@@ -363,10 +443,11 @@ std::unique_ptr<BorrowedImageInfo> ColorBuffer::Impl::borrowForDisplay(UsedApi a
+     switch (api) {
+         case UsedApi::kGl: {
+ #if GFXSTREAM_ENABLE_HOST_GLES
+-            if (!mColorBufferGl) {
++            auto* glCb = ensureColorBufferGl();
++            if (!glCb) {
+                 GFXSTREAM_FATAL("ColorBufferGl not available");
+             }
+-            return mColorBufferGl->getBorrowedImageInfo();
++            return glCb->getBorrowedImageInfo();
+ #endif
+         }
+         case UsedApi::kVk: {
+@@ -381,7 +462,7 @@ std::unique_ptr<BorrowedImageInfo> ColorBuffer::Impl::borrowForDisplay(UsedApi a
+ }
+ 
+ bool ColorBuffer::Impl::flushFromGl() {
+-    if (!(mColorBufferGl && mColorBufferVk)) {
++    if (!mGlInitialized.load(std::memory_order_acquire) || !(mColorBufferGl && mColorBufferVk)) {
+         return true;
+     }
+ 
+@@ -396,7 +477,7 @@ bool ColorBuffer::Impl::flushFromGl() {
+ }
+ 
+ bool ColorBuffer::Impl::flushFromVk() {
+-    if (!(mColorBufferGl && mColorBufferVk)) {
++    if (!mGlInitialized.load(std::memory_order_acquire) || !(mColorBufferGl && mColorBufferVk)) {
+         return true;
+     }
+ 
+@@ -424,7 +505,7 @@ bool ColorBuffer::Impl::flushFromVk() {
+ }
+ 
+ bool ColorBuffer::Impl::flushFromVkBytes(const void* bytes, size_t bytesSize) {
+-    if (!(mColorBufferGl && mColorBufferVk)) {
++    if (!mGlInitialized.load(std::memory_order_acquire) || !(mColorBufferGl && mColorBufferVk)) {
+         return true;
+     }
+ 
+@@ -459,7 +540,7 @@ bool ColorBuffer::Impl::invalidateForGl() {
+ }
+ 
+ bool ColorBuffer::Impl::invalidateForVk() {
+-    if (!(mColorBufferGl && mColorBufferVk)) {
++    if (!mGlInitialized.load(std::memory_order_acquire) || !(mColorBufferGl && mColorBufferVk)) {
+         return true;
+     }
+ 
+@@ -504,130 +585,141 @@ std::optional<BlobDescriptorInfo> ColorBuffer::Impl::exportBlob() {
+ 
+ #if GFXSTREAM_ENABLE_HOST_GLES
+ bool ColorBuffer::Impl::glOpBlitFromCurrentReadBuffer() {
+-    if (!mColorBufferGl) {
++    auto* glCb = ensureColorBufferGl();
++    if (!glCb) {
+         GFXSTREAM_FATAL("ColorBufferGl not available");
+     }
+ 
+     touch();
+ 
+-    return mColorBufferGl->blitFromCurrentReadBuffer();
++    return glCb->blitFromCurrentReadBuffer();
+ }
+ 
+ bool ColorBuffer::Impl::glOpBindToTexture() {
+-    if (!mColorBufferGl) {
++    auto* glCb = ensureColorBufferGl();
++    if (!glCb) {
+         GFXSTREAM_FATAL("ColorBufferGl not available");
+     }
+ 
+     touch();
+ 
+-    return mColorBufferGl->bindToTexture();
++    return glCb->bindToTexture();
+ }
+ 
+ bool ColorBuffer::Impl::glOpBindToTexture2() {
+-    if (!mColorBufferGl) {
++    auto* glCb = ensureColorBufferGl();
++    if (!glCb) {
+         GFXSTREAM_FATAL("ColorBufferGl not available");
+     }
+ 
+-    return mColorBufferGl->bindToTexture2();
++    return glCb->bindToTexture2();
+ }
+ 
+ bool ColorBuffer::Impl::glOpBindToRenderbuffer() {
+-    if (!mColorBufferGl) {
++    auto* glCb = ensureColorBufferGl();
++    if (!glCb) {
+         GFXSTREAM_FATAL("ColorBufferGl not available");
+     }
+ 
+     touch();
+ 
+-    return mColorBufferGl->bindToRenderbuffer();
++    return glCb->bindToRenderbuffer();
+ }
+ 
+ GLuint ColorBuffer::Impl::glOpGetTexture() {
+-    if (!mColorBufferGl) {
++    auto* glCb = ensureColorBufferGl();
++    if (!glCb) {
+         GFXSTREAM_FATAL("ColorBufferGl not available");
+     }
+ 
+     touch();
+ 
+-    return mColorBufferGl->getTexture();
++    return glCb->getTexture();
+ }
+ 
+ void ColorBuffer::Impl::glOpReadback(unsigned char* img, bool readbackBgra) {
+-    if (!mColorBufferGl) {
++    auto* glCb = ensureColorBufferGl();
++    if (!glCb) {
+         GFXSTREAM_FATAL("ColorBufferGl not available");
+     }
+ 
+     touch();
+ 
+-    return mColorBufferGl->readback(img, readbackBgra);
++    return glCb->readback(img, readbackBgra);
+ }
+ 
+ void ColorBuffer::Impl::glOpReadbackAsync(GLuint buffer, bool readbackBgra) {
+-    if (!mColorBufferGl) {
++    auto* glCb = ensureColorBufferGl();
++    if (!glCb) {
+         GFXSTREAM_FATAL("ColorBufferGl not available");
+     }
+ 
+     touch();
+ 
+-    mColorBufferGl->readbackAsync(buffer, readbackBgra);
++    glCb->readbackAsync(buffer, readbackBgra);
+ }
+ 
+ bool ColorBuffer::Impl::glOpImportEglNativePixmap(void* pixmap, bool preserveContent) {
+-    if (!mColorBufferGl) {
++    auto* glCb = ensureColorBufferGl();
++    if (!glCb) {
+         GFXSTREAM_FATAL("ColorBufferGl not available");
+     }
+ 
+-    return mColorBufferGl->importEglNativePixmap(pixmap, preserveContent);
++    return glCb->importEglNativePixmap(pixmap, preserveContent);
+ }
+ 
+ void ColorBuffer::Impl::glOpSwapYuvTexturesAndUpdate(GLenum format, GLenum type,
+                                                      GfxstreamFormat texturesFormat,
+                                                      GLuint* textures) {
+-    if (!mColorBufferGl) {
++    auto* glCb = ensureColorBufferGl();
++    if (!glCb) {
+         GFXSTREAM_FATAL("ColorBufferGl not available");
+     }
+ 
+-    mColorBufferGl->swapYUVTextures(texturesFormat, textures);
++    glCb->swapYUVTextures(texturesFormat, textures);
+ 
+     // This makes ColorBufferGl regenerate the RGBA texture using
+     // YUVConverter::drawConvert() with the updated YUV textures.
+-    mColorBufferGl->subUpdate(0, 0, mWidth, mHeight, texturesFormat, /*pixels=*/nullptr);
++    glCb->subUpdate(0, 0, mWidth, mHeight, texturesFormat, /*pixels=*/nullptr);
+ 
+     flushFromGl();
+ }
+ 
+ bool ColorBuffer::Impl::glOpReadContents(size_t* outNumBytes, void* outContents) {
+-    if (!mColorBufferGl) {
++    auto* glCb = ensureColorBufferGl();
++    if (!glCb) {
+         GFXSTREAM_FATAL("ColorBufferGl not available");
+     }
+ 
+-    return mColorBufferGl->readContents(outNumBytes, outContents);
++    return glCb->readContents(outNumBytes, outContents);
+ }
+ 
+ bool ColorBuffer::Impl::glOpIsFastBlitSupported() const {
+-    if (!mColorBufferGl) {
+-        GFXSTREAM_FATAL("ColorBufferGl not available");
++    if (mGlInitialized.load(std::memory_order_acquire) && mColorBufferGl) {
++        return mColorBufferGl->isFastBlitSupported();
+     }
+-
+-    return mColorBufferGl->isFastBlitSupported();
++    return mEmulationGl ? mEmulationGl->isFastBlitSupported() : false;
+ }
+ 
+ void ColorBuffer::Impl::glOpPostLayer(const ComposeLayer& l, int frameWidth, int frameHeight,
+         const std::optional<std::array<float, 16>>& colorTransform) {
+-    if (!mColorBufferGl) {
++    auto* glCb = ensureColorBufferGl();
++    if (!glCb) {
+         GFXSTREAM_FATAL("ColorBufferGl not available");
+     }
+ 
+-    mColorBufferGl->postLayer(l, frameWidth, frameHeight, colorTransform);
++    glCb->postLayer(l, frameWidth, frameHeight, colorTransform);
+ }
+ 
+ void ColorBuffer::Impl::glOpPostViewportScaledWithOverlay(
+     float rotation, float dx, float dy, float scaleX, float scaleY,
+     const std::optional<std::array<float, 16>>& colorTransform) {
+-    if (!mColorBufferGl) {
++    auto* glCb = ensureColorBufferGl();
++    if (!glCb) {
+         GFXSTREAM_FATAL("ColorBufferGl not available");
+     }
+ 
+-    mColorBufferGl->postViewportScaledWithOverlay(rotation, dx, dy, scaleX, scaleY, colorTransform);
++    glCb->postViewportScaledWithOverlay(rotation, dx, dy, scaleX, scaleY, colorTransform);
+ }
+ #endif
+ 
+diff --git a/host/frame_buffer.cpp b/host/frame_buffer.cpp
+index ba5babc..d3ce760 100644
+--- a/host/frame_buffer.cpp
++++ b/host/frame_buffer.cpp
+@@ -774,6 +774,7 @@ class FrameBuffer::Impl : public gfxstream::base::EventNotificationSupport<Frame
+     bool readColorBufferContents(HandleType p_colorbuffer, size_t* numBytes, void* pixels);
+ 
+     void asyncWaitForGpuWithCb(uint64_t eglsync, FenceCompletionCallback cb);
++    int takeEmulatedEglFenceSyncFd(uint64_t eglsync);
+ 
+     const gl::EGLDispatch* getEglDispatch();
+     const gl::GLESv2Dispatch* getGles2Dispatch();
+@@ -4356,7 +4357,17 @@ void FrameBuffer::Impl::createEmulatedEglFenceSync(EGLenum type, int destroyWhen
+ 
+         auto sync = m_emulationGl->createEmulatedEglFenceSync(type, destroyWhenSignaled);
+         if (sync && outSync) {
+-            *outSync = (uint64_t)(uintptr_t)sync.release();
++            if (sync->isNativeFenceAlreadySignaled() && destroyWhenSignaled) {
++                *outSync = 0;
++                if (outSyncThread) {
++                    *outSyncThread = 0;
++                }
++            } else {
++                if (sync->hasNativeFenceFd() && outSyncThread) {
++                    *outSyncThread = 1;
++                }
++                *outSync = (uint64_t)(uintptr_t)sync.release();
++            }
+         }
+     }
+     else if (m_emulationVk) {
+@@ -4965,6 +4976,14 @@ void FrameBuffer::Impl::asyncWaitForGpuWithCb(uint64_t eglsync, FenceCompletionC
+     SyncThread::get()->triggerWaitWithCompletionCallback(fenceSync, std::move(cb));
+ }
+ 
++int FrameBuffer::Impl::takeEmulatedEglFenceSyncFd(uint64_t eglsync) {
++    EmulatedEglFenceSync* fenceSync = EmulatedEglFenceSync::getFromHandle(eglsync);
++    if (!fenceSync) {
++        return -1;
++    }
++    return fenceSync->takeNativeFenceFd();
++}
++
+ const gl::GLESv2Dispatch* FrameBuffer::Impl::getGles2Dispatch() {
+     return EmulationGl::getGles2Dispatch();
+ }
+@@ -5637,6 +5656,10 @@ void FrameBuffer::asyncWaitForGpuWithCb(uint64_t eglsync, FenceCompletionCallbac
+     mImpl->asyncWaitForGpuWithCb(eglsync, cb);
+ }
+ 
++int FrameBuffer::takeEmulatedEglFenceSyncFd(uint64_t eglsync) {
++    return mImpl->takeEmulatedEglFenceSyncFd(eglsync);
++}
++
+ const void* FrameBuffer::getEglDispatch() { return mImpl->getEglDispatch(); }
+ 
+ const void* FrameBuffer::getGles2Dispatch() { return mImpl->getGles2Dispatch(); }
+diff --git a/host/frame_buffer.h b/host/frame_buffer.h
+index 5511c5b..dc6b8e4 100644
+--- a/host/frame_buffer.h
++++ b/host/frame_buffer.h
+@@ -596,6 +596,7 @@ class FrameBuffer : public gfxstream::base::EventNotificationSupport<FrameBuffer
+     bool readColorBufferContents(HandleType p_colorbuffer, size_t* numBytes, void* pixels);
+ 
+     void asyncWaitForGpuWithCb(uint64_t eglsync, FenceCompletionCallback cb);
++    int takeEmulatedEglFenceSyncFd(uint64_t eglsync);
+ 
+     const void* getEglDispatch();
+     const void* getGles2Dispatch();
+diff --git a/host/gl/OpenGLESDispatch/include/OpenGLESDispatch/RenderEGL_extensions_functions.h b/host/gl/OpenGLESDispatch/include/OpenGLESDispatch/RenderEGL_extensions_functions.h
+index 8c496ff..64c09d4 100644
+--- a/host/gl/OpenGLESDispatch/include/OpenGLESDispatch/RenderEGL_extensions_functions.h
++++ b/host/gl/OpenGLESDispatch/include/OpenGLESDispatch/RenderEGL_extensions_functions.h
+@@ -42,6 +42,7 @@
+   X(EGLint, eglDebugMessageControlKHR, (EGLDEBUGPROCKHR callback, const EGLAttrib * attrib_list)) \
+   X(EGLBoolean, eglSetNativeTextureDecompressionEnabledANDROID, (EGLDisplay display, EGLBoolean enabled)) \
+   X(EGLBoolean, eglSetProgramBinaryLinkStatusEnabledANDROID, (EGLDisplay display, EGLBoolean enabled)) \
++  X(EGLint, eglExportNativeFenceFDANDROID, (EGLDisplay display)) \
+ 
+ EGLAPI EGLint EGLAPIENTRY eglGetMaxGLESVersion(EGLDisplay display);
+ EGLAPI void EGLAPIENTRY eglBlitFromCurrentReadBufferANDROID(EGLDisplay display, EGLImageKHR image);
+diff --git a/host/gl/OpenGLESDispatch/include/OpenGLESDispatch/RenderEGL_extensions_static_translator_namespaced_header.h b/host/gl/OpenGLESDispatch/include/OpenGLESDispatch/RenderEGL_extensions_static_translator_namespaced_header.h
+index f6ee60d..9738ec4 100644
+--- a/host/gl/OpenGLESDispatch/include/OpenGLESDispatch/RenderEGL_extensions_static_translator_namespaced_header.h
++++ b/host/gl/OpenGLESDispatch/include/OpenGLESDispatch/RenderEGL_extensions_static_translator_namespaced_header.h
+@@ -42,5 +42,6 @@ EGLAPI EGLImage EGLAPIENTRY eglImportImageANDROID(EGLDisplay display, EGLImage i
+ EGLAPI EGLint EGLAPIENTRY eglDebugMessageControlKHR(EGLDEBUGPROCKHR callback, const EGLAttrib * attrib_list);
+ EGLAPI EGLBoolean EGLAPIENTRY eglSetNativeTextureDecompressionEnabledANDROID(EGLDisplay display, EGLBoolean enabled);
+ EGLAPI EGLBoolean EGLAPIENTRY eglSetProgramBinaryLinkStatusEnabledANDROID(EGLDisplay display, EGLBoolean enabled);
++EGLAPI EGLint EGLAPIENTRY eglExportNativeFenceFDANDROID(EGLDisplay display);
+ } // namespace translator
+ } // namespace egl
+diff --git a/host/gl/color_buffer_gl.cpp b/host/gl/color_buffer_gl.cpp
+index 679d5cb..37ee461 100644
+--- a/host/gl/color_buffer_gl.cpp
++++ b/host/gl/color_buffer_gl.cpp
+@@ -18,6 +18,9 @@
+ #include <GLES2/gl2ext.h>
+ #include <stdio.h>
+ #include <string.h>
++#ifdef __ANDROID__
++#include <android/hardware_buffer.h>
++#endif
+ 
+ #include <cmath>
+ #include <glm/gtc/type_ptr.hpp>
+@@ -299,7 +302,7 @@ std::unique_ptr<ColorBufferGl> ColorBufferGl::create(
+         EGLDisplay p_display, int p_width, int p_height,
+         gfxstream::host::GfxstreamFormat format, HandleType hndl, ContextHelper* helper,
+         TextureDraw* textureDraw, bool fastBlitSupported, const gfxstream::host::FeatureSet& features,
+-        PixelReadFormats& pixelReadFormats) {
++        PixelReadFormats& pixelReadFormats, void* androidAhb) {
+     auto formatOpenglParamsOpt = GetFormatOpenglParameters(format);
+     if (!formatOpenglParamsOpt) {
+         const std::string formatString = ToString(format);
+@@ -331,15 +334,46 @@ std::unique_ptr<ColorBufferGl> ColorBufferGl::create(
+ 
+     s_gles2.glGenTextures(1, &cb->m_tex);
+     s_gles2.glBindTexture(GL_TEXTURE_2D, cb->m_tex);
+-    s_gles2.glTexImage2D(GL_TEXTURE_2D,
+-                         /*level=*/0,
+-                         /*internalFormat=*/formatOpenglParams.internalFormat,
+-                         p_width,
+-                         p_height,
+-                         /*border=*/0,
+-                         formatOpenglParams.pixelDataComponents,
+-                         formatOpenglParams.pixelDataType,
+-                         /*pixel data=*/nullptr);
++    bool boundAhb = false;
++#ifdef __ANDROID__
++    if (androidAhb) {
++        EGLImageKHR ahbImage = s_egl.eglCreateImageKHR(
++            p_display, EGL_NO_CONTEXT, EGL_NATIVE_BUFFER_ANDROID,
++            reinterpret_cast<EGLClientBuffer>(androidAhb), nullptr);
++        if (ahbImage != EGL_NO_IMAGE_KHR) {
++            if (s_egl.eglSetImageInfoANDROID(p_display, ahbImage, p_width, p_height,
++                                             formatOpenglParams.internalFormat) == EGL_TRUE) {
++                cb->m_eglImage = ahbImage;
++                s_gles2.glEGLImageTargetTexture2DOES(GL_TEXTURE_2D,
++                                                     reinterpret_cast<GLeglImageOES>(cb->m_eglImage));
++                AHardwareBuffer_acquire(reinterpret_cast<AHardwareBuffer*>(androidAhb));
++                cb->m_importedAhb = androidAhb;
++                cb->m_importedMemory = true;
++                boundAhb = true;
++            } else {
++                GFXSTREAM_ERROR("ColorBufferGl::create: eglSetImageInfoANDROID failed for handle %u",
++                                hndl);
++                s_egl.eglDestroyImageKHR(p_display, ahbImage);
++            }
++        } else {
++            GFXSTREAM_ERROR("ColorBufferGl::create: eglCreateImageKHR(AHB) failed for handle %u",
++                            hndl);
++        }
++    }
++#else
++    (void)androidAhb;
++#endif
++    if (!boundAhb) {
++        s_gles2.glTexImage2D(GL_TEXTURE_2D,
++                             /*level=*/0,
++                             /*internalFormat=*/formatOpenglParams.internalFormat,
++                             p_width,
++                             p_height,
++                             /*border=*/0,
++                             formatOpenglParams.pixelDataComponents,
++                             formatOpenglParams.pixelDataType,
++                             /*pixel data=*/nullptr);
++    }
+     s_gles2.glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MAG_FILTER, GL_LINEAR);
+     s_gles2.glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MIN_FILTER, GL_LINEAR);
+     s_gles2.glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_WRAP_S, GL_CLAMP_TO_EDGE);
+@@ -352,33 +386,35 @@ std::unique_ptr<ColorBufferGl> ColorBufferGl::create(
+     }
+ 
+     //
+-    // create another texture for that colorbuffer for blit
++    // create another texture for that colorbuffer for blit (not needed when fastBlit + AHB)
+     //
+-    s_gles2.glGenTextures(1, &cb->m_blitTex);
+-    s_gles2.glBindTexture(GL_TEXTURE_2D, cb->m_blitTex);
+-    s_gles2.glTexImage2D(GL_TEXTURE_2D,
+-                         /*level=*/0,
+-                         /*internalFormat=*/formatOpenglParams.internalFormat,
+-                         p_width,
+-                         p_height,
+-                         /*border=*/0,
+-                         formatOpenglParams.pixelDataComponents,
+-                         formatOpenglParams.pixelDataType,
+-                         /*pixel data=*/nullptr);
+-    s_gles2.glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MAG_FILTER, GL_NEAREST);
+-    s_gles2.glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MIN_FILTER, GL_NEAREST);
+-    s_gles2.glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_WRAP_S, GL_CLAMP_TO_EDGE);
+-    s_gles2.glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_WRAP_T, GL_CLAMP_TO_EDGE);
+-    // Swizzle B/R channel for BGR10_A2 images.
+-    if (format == GfxstreamFormat::B10G10R10A2_UNORM) {
+-        s_gles2.glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_SWIZZLE_B, GL_RED);
+-        s_gles2.glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_SWIZZLE_R, GL_BLUE);
+-        cb->m_BRSwizzle = true;
+-    }
++    if (!(boundAhb && fastBlitSupported)) {
++        s_gles2.glGenTextures(1, &cb->m_blitTex);
++        s_gles2.glBindTexture(GL_TEXTURE_2D, cb->m_blitTex);
++        s_gles2.glTexImage2D(GL_TEXTURE_2D,
++                             /*level=*/0,
++                             /*internalFormat=*/formatOpenglParams.internalFormat,
++                             p_width,
++                             p_height,
++                             /*border=*/0,
++                             formatOpenglParams.pixelDataComponents,
++                             formatOpenglParams.pixelDataType,
++                             /*pixel data=*/nullptr);
++        s_gles2.glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MAG_FILTER, GL_NEAREST);
++        s_gles2.glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MIN_FILTER, GL_NEAREST);
++        s_gles2.glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_WRAP_S, GL_CLAMP_TO_EDGE);
++        s_gles2.glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_WRAP_T, GL_CLAMP_TO_EDGE);
++        // Swizzle B/R channel for BGR10_A2 images.
++        if (format == GfxstreamFormat::B10G10R10A2_UNORM) {
++            s_gles2.glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_SWIZZLE_B, GL_RED);
++            s_gles2.glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_SWIZZLE_R, GL_BLUE);
++            cb->m_BRSwizzle = true;
++        }
+ 
+-    cb->m_blitEGLImage = s_egl.eglCreateImageKHR(
+-            p_display, s_egl.eglGetCurrentContext(), EGL_GL_TEXTURE_2D_KHR,
+-            (EGLClientBuffer)SafePointerFromUInt(cb->m_blitTex), NULL);
++        cb->m_blitEGLImage = s_egl.eglCreateImageKHR(
++                p_display, s_egl.eglGetCurrentContext(), EGL_GL_TEXTURE_2D_KHR,
++                (EGLClientBuffer)SafePointerFromUInt(cb->m_blitTex), NULL);
++    }
+ 
+     cb->m_resizer = new TextureResize(p_width, p_height);
+ 
+@@ -387,19 +423,23 @@ std::unique_ptr<ColorBufferGl> ColorBufferGl::create(
+     }
+ 
+     // desktop GL only: use GL_UNSIGNED_INT_8_8_8_8_REV for faster readback.
+-    if (get_gfxstream_renderer() == SELECTED_RENDERER_HOST) {
++    if (get_gfxstream_renderer() == SELECTED_RENDERER_HOST && !isGles2Gles()) {
+ #define GL_UNSIGNED_INT_8_8_8_8           0x8035
+ #define GL_UNSIGNED_INT_8_8_8_8_REV       0x8367
+         cb->m_asyncReadbackType = GL_UNSIGNED_INT_8_8_8_8_REV;
+     }
+ 
+-    cb->m_eglImage =
+-        s_egl.eglCreateImageKHR(p_display, s_egl.eglGetCurrentContext(), EGL_GL_TEXTURE_2D_KHR,
+-                                (EGLClientBuffer)SafePointerFromUInt(cb->m_tex), NULL);
++    if (!boundAhb) {
++        cb->m_eglImage =
++            s_egl.eglCreateImageKHR(p_display, s_egl.eglGetCurrentContext(), EGL_GL_TEXTURE_2D_KHR,
++                                    (EGLClientBuffer)SafePointerFromUInt(cb->m_tex), NULL);
++    }
+ 
+     s_gles2.glPixelStorei(GL_UNPACK_ALIGNMENT, prevUnpackAlignment);
+ 
+-    s_gles2.glFinish();
++    if (!boundAhb) {
++        s_gles2.glFinish();
++    }
+ 
+     return cb;
+ }
+@@ -453,6 +493,13 @@ ColorBufferGl::~ColorBufferGl() {
+         s_gles2.glDeleteMemoryObjectsEXT(1, &m_memoryObject);
+     }
+ 
++#ifdef __ANDROID__
++    if (m_importedAhb) {
++        AHardwareBuffer_release(reinterpret_cast<AHardwareBuffer*>(m_importedAhb));
++        m_importedAhb = nullptr;
++    }
++#endif
++
+     delete m_resizer;
+ }
+ 
+diff --git a/host/gl/color_buffer_gl.h b/host/gl/color_buffer_gl.h
+index 8b09ddc..1c18c27 100644
+--- a/host/gl/color_buffer_gl.h
++++ b/host/gl/color_buffer_gl.h
+@@ -93,7 +93,8 @@ class ColorBufferGl {
+                                                  ContextHelper* helper, TextureDraw* textureDraw,
+                                                  bool fastBlitSupported,
+                                                  const gfxstream::host::FeatureSet& features,
+-                                                 PixelReadFormats& pixelReadFormats);
++                                                 PixelReadFormats& pixelReadFormats,
++                                                 void* androidAhb = nullptr);
+ 
+     // Sometimes things happen and we need to reformat the GL texture
+     // used. This function replaces the format of the underlying texture
+@@ -217,6 +218,7 @@ class ColorBufferGl {
+                       bool dedicated, bool linearTiling);
+     // Change to EGL native pixmap
+     bool importEglNativePixmap(void* pixmap, bool preserveContent);
++    bool hasImportedAhb() const { return m_importedAhb != nullptr; }
+ 
+     void setSync(bool debug = false);
+     void waitSync(bool debug = false);
+@@ -270,6 +272,7 @@ class ColorBufferGl {
+     size_t m_numBytes = 0;
+ 
+     bool m_importedMemory = false;
++    void* m_importedAhb = nullptr;
+     GLuint m_memoryObject = 0;
+     bool m_inUse = false;
+     bool m_isBuffer = false;
+diff --git a/host/gl/emulated_egl_fence_sync.cpp b/host/gl/emulated_egl_fence_sync.cpp
+index a041905..b0edef8 100644
+--- a/host/gl/emulated_egl_fence_sync.cpp
++++ b/host/gl/emulated_egl_fence_sync.cpp
+@@ -16,6 +16,9 @@
+ #include "emulated_egl_fence_sync.h"
+ 
+ #include <unordered_set>
++#ifndef _WIN32
++#include <unistd.h>
++#endif
+ 
+ #include "OpenGLESDispatch/DispatchTables.h"
+ #include "OpenGLESDispatch/EGLDispatch.h"
+@@ -96,6 +99,26 @@ std::unique_ptr<EmulatedEglFenceSync> EmulatedEglFenceSync::create(
+         EGLDisplay display,
+         bool hasNativeFence,
+         bool destroyWhenSignaled) {
++#ifdef __ANDROID__
++    if (hasNativeFence && s_egl.eglExportNativeFenceFDANDROID) {
++        int nativeFd = s_egl.eglExportNativeFenceFDANDROID(display);
++        if (nativeFd >= -1) {
++            const bool alreadySignaled = (nativeFd == -1);
++            EGLSyncKHR sync = EGL_NO_SYNC_KHR;
++            if (!destroyWhenSignaled && !alreadySignaled) {
++                sync = s_egl.eglCreateSyncKHR(display, EGL_SYNC_FENCE_KHR, nullptr);
++            }
++            return std::unique_ptr<EmulatedEglFenceSync>(
++                new EmulatedEglFenceSync(display,
++                                         sync,
++                                         hasNativeFence,
++                                         destroyWhenSignaled,
++                                         nativeFd,
++                                         /*nativeFenceMode=*/true,
++                                         alreadySignaled));
++        }
++    }
++#endif
+     auto sync = s_egl.eglCreateSyncKHR(display, EGL_SYNC_FENCE_KHR, nullptr);
+     if (sync == EGL_NO_SYNC_KHR) {
+         GFXSTREAM_ERROR("Failed to create EGL fence sync: %d", s_egl.eglGetError());
+@@ -115,15 +138,21 @@ std::unique_ptr<EmulatedEglFenceSync> EmulatedEglFenceSync::create(
+ EmulatedEglFenceSync::EmulatedEglFenceSync(EGLDisplay display,
+                                            EGLSyncKHR sync,
+                                            bool hasNativeFence,
+-                                           bool destroyWhenSignaled)
++                                           bool destroyWhenSignaled,
++                                           int nativeFenceFd,
++                                           bool nativeFenceMode,
++                                           bool nativeFenceAlreadySignaled)
+     : mDestroyWhenSignaled(destroyWhenSignaled),
+       mDisplay(display),
+-      mSync(sync) {
++      mSync(sync),
++      mNativeFenceFd(nativeFenceMode ? nativeFenceFd : -1),
++      mNativeFenceMode(nativeFenceMode),
++      mNativeFenceAlreadySignaled(nativeFenceAlreadySignaled) {
+ 
+     addToRegistry();
+ 
+     assert(mCount == 1);
+-    if (hasNativeFence) {
++    if (hasNativeFence && !nativeFenceMode) {
+         incRef();
+         sTimeline()->addFence(this);
+     }
+@@ -132,11 +161,31 @@ EmulatedEglFenceSync::EmulatedEglFenceSync(EGLDisplay display,
+     assert(RenderThreadInfoGl::get());
+ }
+ 
++int EmulatedEglFenceSync::takeNativeFenceFd() {
++#ifndef _WIN32
++    if (!mNativeFenceMode) {
++        return -1;
++    }
++    if (mDestroyWhenSignaled) {
++        int fd = mNativeFenceFd.exchange(-1, std::memory_order_acq_rel);
++        decRef();
++        return fd;
++    }
++    int fd = mNativeFenceFd.load(std::memory_order_acquire);
++    return fd >= 0 ? dup(fd) : -1;
++#else
++    return -1;
++#endif
++}
++
+ EmulatedEglFenceSync::~EmulatedEglFenceSync() {
+     removeFromRegistry();
+ }
+ 
+ EGLint EmulatedEglFenceSync::wait(uint64_t timeout) {
++    if (mNativeFenceMode && mSync == EGL_NO_SYNC_KHR) {
++        return EGL_CONDITION_SATISFIED_KHR;
++    }
+     incRef();
+     EGLint wait_res =
+         s_egl.eglClientWaitSyncKHR(mDisplay, mSync,
+@@ -147,10 +196,16 @@ EGLint EmulatedEglFenceSync::wait(uint64_t timeout) {
+ }
+ 
+ void EmulatedEglFenceSync::waitAsync() {
++    if (mSync == EGL_NO_SYNC_KHR) {
++        return;
++    }
+     s_egl.eglWaitSyncKHR(mDisplay, mSync, 0);
+ }
+ 
+ bool EmulatedEglFenceSync::isSignaled() {
++    if (mNativeFenceMode && mSync == EGL_NO_SYNC_KHR) {
++        return true;
++    }
+     EGLint val;
+     if (EGL_TRUE ==
+             s_egl.eglGetSyncAttribKHR(
+@@ -161,7 +216,16 @@ bool EmulatedEglFenceSync::isSignaled() {
+ }
+ 
+ void EmulatedEglFenceSync::destroy() {
+-    s_egl.eglDestroySyncKHR(mDisplay, mSync);
++#ifndef _WIN32
++    int fd = mNativeFenceFd.exchange(-1, std::memory_order_acq_rel);
++    if (fd >= 0) {
++        close(fd);
++    }
++#endif
++    if (mSync != EGL_NO_SYNC_KHR) {
++        s_egl.eglDestroySyncKHR(mDisplay, mSync);
++        mSync = EGL_NO_SYNC_KHR;
++    }
+ }
+ 
+ // Snapshots for EmulatedEglFenceSync//////////////////////////////////////////////////////
+diff --git a/host/gl/emulated_egl_fence_sync.h b/host/gl/emulated_egl_fence_sync.h
+index cf71506..3f3d4c0 100644
+--- a/host/gl/emulated_egl_fence_sync.h
++++ b/host/gl/emulated_egl_fence_sync.h
+@@ -87,6 +87,13 @@ class EmulatedEglFenceSync {
+         return mDestroyWhenSignaled;
+     }
+ 
++    bool hasNativeFenceFd() const { return mNativeFenceMode && mNativeFenceFd.load(std::memory_order_acquire) >= 0; }
++    bool isNativeFenceAlreadySignaled() const { return mNativeFenceMode && mNativeFenceAlreadySignaled; }
++    // Takes ownership of (if destroyWhenSignaled) or dups the Android sync_file fd.
++    // Returns >= 0 on success, -1 if unavailable. If destroyWhenSignaled and owned,
++    // releases this EmulatedEglFenceSync object's reference.
++    int takeNativeFenceFd();
++
+     // When a native fence gets signaled, this function is called to update the
+     // timeline counter in the EmulatedEglFenceSync internal timeline and delete old
+     // fences.
+@@ -144,7 +151,10 @@ class EmulatedEglFenceSync {
+     EmulatedEglFenceSync(EGLDisplay display,
+                          EGLSyncKHR sync,
+                          bool hasNativeFence,
+-                         bool destroyWhenSignaled);
++                         bool destroyWhenSignaled,
++                         int nativeFenceFd = -2,
++                         bool nativeFenceMode = false,
++                         bool nativeFenceAlreadySignaled = false);
+ 
+     bool mDestroyWhenSignaled;
+     std::atomic<int> mCount {1};
+@@ -152,6 +162,9 @@ class EmulatedEglFenceSync {
+     // EGL state needed for calling OpenGL sync operations.
+     EGLDisplay mDisplay;
+     EGLSyncKHR mSync;
++    std::atomic<int> mNativeFenceFd{-1};
++    bool mNativeFenceMode = false;
++    bool mNativeFenceAlreadySignaled = false;
+ 
+     // Whether this fence was against composition, in which case
+     // we should make this wait till next vsync.
+diff --git a/host/gl/emulation_gl.cpp b/host/gl/emulation_gl.cpp
+index b25ee02..f90eec4 100644
+--- a/host/gl/emulation_gl.cpp
++++ b/host/gl/emulation_gl.cpp
+@@ -770,10 +770,12 @@ bool EmulationGl::isFormatSupported(GfxstreamFormat format) {
+ 
+ std::unique_ptr<ColorBufferGl> EmulationGl::createColorBuffer(uint32_t width, uint32_t height,
+                                                               GfxstreamFormat format,
+-                                                              HandleType handle) {
++                                                              HandleType handle,
++                                                              void* androidAhb) {
+     return ColorBufferGl::create(mEglDisplay, width, height, format,
+                                  handle, getColorBufferContextHelper(), mTextureDraw.get(),
+-                                 isFastBlitSupported(), mFeatures, mPixelReadFormats);
++                                 isFastBlitSupported(), mFeatures, mPixelReadFormats,
++                                 androidAhb);
+ }
+ 
+ std::unique_ptr<ColorBufferGl> EmulationGl::loadColorBuffer(gfxstream::Stream* stream) {
+diff --git a/host/gl/emulation_gl.h b/host/gl/emulation_gl.h
+index 62f5fd1..eead7bf 100644
+--- a/host/gl/emulation_gl.h
++++ b/host/gl/emulation_gl.h
+@@ -119,7 +119,8 @@ class EmulationGl {
+ 
+     std::unique_ptr<ColorBufferGl> createColorBuffer(uint32_t width, uint32_t height,
+                                                      GfxstreamFormat format,
+-                                                     HandleType handle);
++                                                     HandleType handle,
++                                                     void* androidAhb = nullptr);
+ 
+     std::unique_ptr<ColorBufferGl> loadColorBuffer(Stream* stream);
+ 
+diff --git a/host/gl/gles2_dec/gles2_dec.cpp b/host/gl/gles2_dec/gles2_dec.cpp
+index 9792a86..bb145e8 100644
+--- a/host/gl/gles2_dec/gles2_dec.cpp
++++ b/host/gl/gles2_dec/gles2_dec.cpp
+@@ -10676,6 +10676,27 @@ size_t gles2_decoder_context_t::decode(void *buf, size_t len, IOStream *stream,
+ 			gfxstream::base::endTrace();
+ 			break;
+ 		}
++		case OP_glFenceSyncAsyncAEMU: {
++			gfxstream::base::beginTrace("glFenceSyncAsyncAEMU decode");
++			GLenum var_condition = Unpack<GLenum,uint32_t>(ptr + 8);
++			GLbitfield var_flags = Unpack<GLbitfield,uint32_t>(ptr + 8 + 4);
++			uint64_t var_guestSync = Unpack<uint64_t,uint64_t>(ptr + 8 + 4 + 4);
++			if (useChecksum) {
++				ChecksumCalculatorThreadInfo::validOrDie(checksumCalc, ptr, 8 + 4 + 4 + 8, ptr + 8 + 4 + 4 + 8, checksumSize,
++					"gles2_decoder_context_t::decode, OP_glFenceSyncAsyncAEMU: GL checksumCalculator failure\n");
++			}
++#ifdef CHECK_GL_ERRORS
++			GLint err = this->glGetError();
++			if (err) {
++				GFXSTREAM_ERROR("gles2 Error (pre-call): 0x%X before glFenceSyncAsyncAEMU", err);
++			}
++#endif  // ifdef CHECK_GL_ERRORS
++			DECODER_DEBUG_LOG("gles2(%p): glFenceSyncAsyncAEMU(condition:0x%08x flags:0x%08x guestSync:0x%016lx )", stream, var_condition, var_flags, var_guestSync);
++			this->glFenceSyncAsyncAEMU(this, var_condition, var_flags, var_guestSync);
++			SET_LASTCALL("glFenceSyncAsyncAEMU");
++			gfxstream::base::endTrace();
++			break;
++		}
+ 		default:
+ 			return ptr - (unsigned char*)buf;
+ 		} //switch
+diff --git a/host/gl/gles2_dec/gles2_opcodes.h b/host/gl/gles2_dec/gles2_opcodes.h
+index 905918f..472142f 100644
+--- a/host/gl/gles2_dec/gles2_opcodes.h
++++ b/host/gl/gles2_dec/gles2_opcodes.h
+@@ -456,7 +456,8 @@
+ #define OP_glBlendFuncSeparateiEXT 					2484
+ #define OP_glColorMaskiEXT 					2485
+ #define OP_glIsEnablediEXT 					2486
+-#define OP_last 					2487
++#define OP_glFenceSyncAsyncAEMU 					2487
++#define OP_last 					2488
+ 
+ 
+ #endif
+diff --git a/host/gl/gles2_dec/gles2_server_context.h b/host/gl/gles2_dec/gles2_server_context.h
+index 33cdd61..190cff6 100644
+--- a/host/gl/gles2_dec/gles2_server_context.h
++++ b/host/gl/gles2_dec/gles2_server_context.h
+@@ -347,6 +347,7 @@ struct gles2_server_context_t {
+ 	glIsSync_server_proc_t glIsSync;
+ 	glGetSynciv_server_proc_t glGetSynciv;
+ 	glFenceSyncAEMU_server_proc_t glFenceSyncAEMU;
++	glFenceSyncAsyncAEMU_server_proc_t glFenceSyncAsyncAEMU;
+ 	glClientWaitSyncAEMU_server_proc_t glClientWaitSyncAEMU;
+ 	glWaitSyncAEMU_server_proc_t glWaitSyncAEMU;
+ 	glDeleteSyncAEMU_server_proc_t glDeleteSyncAEMU;
+diff --git a/host/gl/gles2_dec/gles2_server_proc.h b/host/gl/gles2_dec/gles2_server_proc.h
+index ff7745f..2c81a30 100644
+--- a/host/gl/gles2_dec/gles2_server_proc.h
++++ b/host/gl/gles2_dec/gles2_server_proc.h
+@@ -349,6 +349,7 @@ typedef void (gles2_APIENTRY *glDeleteSync_server_proc_t) (GLsync);
+ typedef GLboolean (gles2_APIENTRY *glIsSync_server_proc_t) (GLsync);
+ typedef void (gles2_APIENTRY *glGetSynciv_server_proc_t) (GLsync, GLenum, GLsizei, GLsizei*, GLint*);
+ typedef uint64_t (gles2_APIENTRY *glFenceSyncAEMU_server_proc_t) (void *ctx, GLenum, GLbitfield);
++typedef void (gles2_APIENTRY *glFenceSyncAsyncAEMU_server_proc_t) (void *ctx, GLenum, GLbitfield, uint64_t);
+ typedef GLenum (gles2_APIENTRY *glClientWaitSyncAEMU_server_proc_t) (void *ctx, uint64_t, GLbitfield, GLuint64);
+ typedef void (gles2_APIENTRY *glWaitSyncAEMU_server_proc_t) (void *ctx, uint64_t, GLbitfield, GLuint64);
+ typedef void (gles2_APIENTRY *glDeleteSyncAEMU_server_proc_t) (void *ctx, uint64_t);
+diff --git a/host/gl/gles2_dec/gles_v2_decoder.cpp b/host/gl/gles2_dec/gles_v2_decoder.cpp
+index 4f43038..4352c05 100644
+--- a/host/gl/gles2_dec/gles_v2_decoder.cpp
++++ b/host/gl/gles2_dec/gles_v2_decoder.cpp
+@@ -17,8 +17,10 @@
+ #include "gles_v2_decoder.h"
+ #include "OpenGLESDispatch/GLESv2Dispatch.h"
+ 
++#include <mutex>
+ #include <string>
+ #include <string.h>
++#include <unordered_map>
+ #include <vector>
+ 
+ #include <EGL/egl.h>
+@@ -155,6 +157,7 @@ int GLESv2Decoder::initGL(get_proc_func_t getProcFunc, void *getProcFuncData)
+     glDrawElementsIndirectOffsetAEMU = s_glDrawElementsIndirectOffsetAEMU;
+ 
+     glFenceSyncAEMU = s_glFenceSyncAEMU;
++    glFenceSyncAsyncAEMU = s_glFenceSyncAsyncAEMU;
+     glClientWaitSyncAEMU = s_glClientWaitSyncAEMU;
+     glWaitSyncAEMU = s_glWaitSyncAEMU;
+     glIsSyncAEMU = s_glIsSyncAEMU;
+@@ -677,34 +680,68 @@ void GLESv2Decoder::s_glDrawElementsIndirectOffsetAEMU(void* self, GLenum mode,
+     ctx->glDrawElementsIndirect(mode, type, SafePointerFromUInt(offset));
+ }
+ 
++namespace {
++static std::mutex sAsyncSyncMutex;
++static std::unordered_map<uint64_t, uint64_t> sAsyncSyncMap;
++static constexpr uint64_t kAsyncSyncHandleFlag = 1ULL << 63;
++
++static uint64_t resolveAsyncSyncHandle(uint64_t handle) {
++    if ((handle & kAsyncSyncHandleFlag) == 0) {
++        return handle;
++    }
++    std::lock_guard<std::mutex> lock(sAsyncSyncMutex);
++    auto it = sAsyncSyncMap.find(handle);
++    return (it != sAsyncSyncMap.end()) ? it->second : 0;
++}
++}  // namespace
++
+ uint64_t GLESv2Decoder::s_glFenceSyncAEMU(void* self, GLenum condition, GLbitfield flags) {
+     GLESv2Decoder *ctx = (GLESv2Decoder *)self;
+     return (uint64_t)(uintptr_t)ctx->glFenceSync(condition, flags);
+ }
+ 
++void GLESv2Decoder::s_glFenceSyncAsyncAEMU(void* self, GLenum condition, GLbitfield flags, uint64_t guest_sync) {
++    GLESv2Decoder *ctx = (GLESv2Decoder *)self;
++    uint64_t host_handle = (uint64_t)(uintptr_t)ctx->glFenceSync(condition, flags);
++    if (host_handle) {
++        std::lock_guard<std::mutex> lock(sAsyncSyncMutex);
++        sAsyncSyncMap[guest_sync] = host_handle;
++    }
++}
++
+ GLenum GLESv2Decoder::s_glClientWaitSyncAEMU(void* self, uint64_t wait_on, GLbitfield flags, GLuint64 timeout) {
+     GLESv2Decoder *ctx = (GLESv2Decoder *)self;
+-    return ctx->glClientWaitSync((GLsync)(uintptr_t)wait_on, flags, timeout);
++    return ctx->glClientWaitSync((GLsync)(uintptr_t)resolveAsyncSyncHandle(wait_on), flags, timeout);
+ }
+ 
+ void GLESv2Decoder::s_glWaitSyncAEMU(void* self, uint64_t wait_on, GLbitfield flags, GLuint64 timeout) {
+     GLESv2Decoder *ctx = (GLESv2Decoder *)self;
+-    ctx->glWaitSync((GLsync)(uintptr_t)wait_on, flags, timeout);
++    ctx->glWaitSync((GLsync)(uintptr_t)resolveAsyncSyncHandle(wait_on), flags, timeout);
+ }
+ 
+ void GLESv2Decoder::s_glDeleteSyncAEMU(void* self, uint64_t to_delete) {
+     GLESv2Decoder *ctx = (GLESv2Decoder *)self;
+-    ctx->glDeleteSync((GLsync)(uintptr_t)to_delete);
++    uint64_t resolved = to_delete;
++    if (to_delete & kAsyncSyncHandleFlag) {
++        std::lock_guard<std::mutex> lock(sAsyncSyncMutex);
++        auto it = sAsyncSyncMap.find(to_delete);
++        if (it == sAsyncSyncMap.end()) {
++            return;
++        }
++        resolved = it->second;
++        sAsyncSyncMap.erase(it);
++    }
++    ctx->glDeleteSync((GLsync)(uintptr_t)resolved);
+ }
+ 
+ GLboolean GLESv2Decoder::s_glIsSyncAEMU(void* self, uint64_t sync) {
+     GLESv2Decoder *ctx = (GLESv2Decoder *)self;
+-    return ctx->glIsSync((GLsync)(uintptr_t)sync);
++    return ctx->glIsSync((GLsync)(uintptr_t)resolveAsyncSyncHandle(sync));
+ }
+ 
+ void GLESv2Decoder::s_glGetSyncivAEMU(void* self, uint64_t sync, GLenum pname, GLsizei bufSize, GLsizei *length, GLint *values) {
+     GLESv2Decoder *ctx = (GLESv2Decoder *)self;
+-    ctx->glGetSynciv((GLsync)(uintptr_t)sync, pname, bufSize, length, values);
++    ctx->glGetSynciv((GLsync)(uintptr_t)resolveAsyncSyncHandle(sync), pname, bufSize, length, values);
+ }
+ 
+ GLboolean GLESv2Decoder::s_glBufferDataSyncAEMU(void* self, GLenum target, GLsizeiptr size, const GLvoid* data, GLenum usage) {
+diff --git a/host/gl/gles2_dec/gles_v2_decoder.h b/host/gl/gles2_dec/gles_v2_decoder.h
+index 05c1c7b..e67f773 100644
+--- a/host/gl/gles2_dec/gles_v2_decoder.h
++++ b/host/gl/gles2_dec/gles_v2_decoder.h
+@@ -105,6 +105,7 @@ private:
+     static void gles2_APIENTRY s_glDrawElementsIndirectOffsetAEMU(void* self, GLenum mode, GLenum type, GLuint offset);
+ 
+     static uint64_t gles2_APIENTRY s_glFenceSyncAEMU(void* self, GLenum condition, GLbitfield flags);
++    static void gles2_APIENTRY s_glFenceSyncAsyncAEMU(void* self, GLenum condition, GLbitfield flags, uint64_t guest_sync);
+     static GLenum gles2_APIENTRY s_glClientWaitSyncAEMU(void* self, uint64_t wait_on, GLbitfield flags, GLuint64 timeout);
+     static void gles2_APIENTRY s_glWaitSyncAEMU(void* self, uint64_t wait_on, GLbitfield flags, GLuint64 timeout);
+     static void gles2_APIENTRY s_glDeleteSyncAEMU(void* self, uint64_t to_delete);
+diff --git a/host/gl/glestranslator/common/gles_context.cpp b/host/gl/glestranslator/common/gles_context.cpp
+index 10aedb1..35efaee 100644
+--- a/host/gl/glestranslator/common/gles_context.cpp
++++ b/host/gl/glestranslator/common/gles_context.cpp
+@@ -2052,17 +2052,25 @@ void GLEScontext::buildStrings(int major, int minor, const char* baseVendor,
+ 
+     size_t baseVendorLen = strlen(baseVendor);
+     vendorString.clear();
++#ifdef __ANDROID__
++    vendorString.assign(baseVendor, baseVendorLen);
++#else
+     vendorString.reserve(baseVendorLen + VENDOR_LEN + 1);
+     vendorString.append(VENDOR, VENDOR_LEN);
+     vendorString.append(baseVendor, baseVendorLen);
+     vendorString.append(")", 1);
++#endif
+ 
+     size_t baseRendererLen = strlen(baseRenderer);
+     rendererString.clear();
++#ifdef __ANDROID__
++    rendererString.assign(baseRenderer, baseRendererLen);
++#else
+     rendererString.reserve(baseRendererLen + RENDERER_LEN + 1);
+     rendererString.append(RENDERER, RENDERER_LEN);
+     rendererString.append(baseRenderer, baseRendererLen);
+     rendererString.append(")", 1);
++#endif
+ 
+     size_t baseVersionLen = strlen(baseVersion);
+     size_t versionLen = strlen(version);
+@@ -2966,6 +2974,43 @@ void GLEScontext::blitFromReadBufferToTextureFlipped(GLuint globalTexObj,
+     (void)type;
+ 
+     auto& gl = dispatcher();
++    if (isGles2Gles() &&
++        getReadBufferSamples() == 0 &&
++        !isIntegerInternalFormat(m_defaultFBOColorFormat) &&
++        m_defaultFBOColorFormat != GL_RGB10_A2 &&
++        width == static_cast<GLuint>(m_defaultFBOWidth) &&
++        height == static_cast<GLuint>(m_defaultFBOHeight)) {
++        if (!m_blitState.fbo) {
++            gl.glGenFramebuffers(1, &m_blitState.fbo);
++        }
++        const bool scissorWasEnabled = isEnabled(GL_SCISSOR_TEST);
++        if (scissorWasEnabled) {
++            gl.glDisable(GL_SCISSOR_TEST);
++        }
++        gl.glBindFramebuffer(GL_READ_FRAMEBUFFER, m_defaultFBO);
++        gl.glBindFramebuffer(GL_DRAW_FRAMEBUFFER, m_blitState.fbo);
++        gl.glFramebufferTexture2D(GL_DRAW_FRAMEBUFFER, GL_COLOR_ATTACHMENT0,
++                                  GL_TEXTURE_2D, globalTexObj, 0);
++        gl.glBlitFramebuffer(0, 0, static_cast<GLint>(width), static_cast<GLint>(height),
++                             0, static_cast<GLint>(height), static_cast<GLint>(width), 0,
++                             GL_COLOR_BUFFER_BIT, GL_NEAREST);
++        gl.glFramebufferTexture2D(GL_DRAW_FRAMEBUFFER, GL_COLOR_ATTACHMENT0,
++                                  GL_TEXTURE_2D, 0, 0);
++
++        GLuint drawFboBinding = getFramebufferBinding(GL_DRAW_FRAMEBUFFER);
++        GLuint readFboBinding = getFramebufferBinding(GL_READ_FRAMEBUFFER);
++        gl.glBindFramebuffer(
++            GL_DRAW_FRAMEBUFFER,
++            drawFboBinding ? getFBOGlobalName(drawFboBinding) : m_defaultFBO);
++        gl.glBindFramebuffer(
++            GL_READ_FRAMEBUFFER,
++            readFboBinding ? getFBOGlobalName(readFboBinding) : m_defaultReadFBO);
++        if (scissorWasEnabled) {
++            gl.glEnable(GL_SCISSOR_TEST);
++        }
++        return;
++    }
++
+     GLint prevViewport[4];
+     getViewport(prevViewport);
+ 
+diff --git a/host/gl/glestranslator/egl/egl_display.h b/host/gl/glestranslator/egl/egl_display.h
+index 2624447..ad2d3c6 100644
+--- a/host/gl/glestranslator/egl/egl_display.h
++++ b/host/gl/glestranslator/egl/egl_display.h
+@@ -83,6 +83,10 @@ public:
+         return nativeType()->destroyImageKHR(dpy, image);
+     }
+ 
++    int exportNativeFenceSyncFD(void (*flushFn)()) {
++        return nativeType()->exportNativeFenceSyncFD(flushFn);
++    }
++
+     EGLDisplay getHostDriverDisplay() {
+         return nativeType()->getNative();
+     }
+diff --git a/host/gl/glestranslator/egl/egl_global_info.cpp b/host/gl/glestranslator/egl/egl_global_info.cpp
+index 03acc22..e82590a 100644
+--- a/host/gl/glestranslator/egl/egl_global_info.cpp
++++ b/host/gl/glestranslator/egl/egl_global_info.cpp
+@@ -37,6 +37,9 @@ static bool sEgl2EglSyncSafeToUse = false;
+ }  // namespace
+ 
+ void EglGlobalInfo::setEgl2Egl(EGLBoolean enable, bool nullEgl) {
++#if defined(ANDROID) || defined(__QNX__)
++    enable = EGL_TRUE;
++#endif
+     if (nullEgl && enable == EGL_FALSE) {
+         // No point in nullEgl backend for non egl2egl cases.
+         GFXSTREAM_FATAL("Enabling non-egl2egl on null egl backend.");
+diff --git a/host/gl/glestranslator/egl/egl_imp.cpp b/host/gl/glestranslator/egl/egl_imp.cpp
+index 5d59055..55e4a04 100644
+--- a/host/gl/glestranslator/egl/egl_imp.cpp
++++ b/host/gl/glestranslator/egl/egl_imp.cpp
+@@ -127,6 +127,7 @@ EGLAPI EGLBoolean EGLAPIENTRY eglQueryVulkanInteropSupportANDROID(void);
+ EGLAPI EGLBoolean EGLAPIENTRY eglGetSyncAttribKHR(EGLDisplay display, EGLSyncKHR sync, EGLint attribute, EGLint *value);
+ EGLAPI EGLBoolean EGLAPIENTRY eglSetNativeTextureDecompressionEnabledANDROID(EGLDisplay display, EGLBoolean enabled);
+ EGLAPI EGLBoolean EGLAPIENTRY eglSetProgramBinaryLinkStatusEnabledANDROID(EGLDisplay display, EGLBoolean enabled);
++EGLAPI EGLint EGLAPIENTRY eglExportNativeFenceFDANDROID(EGLDisplay display);
+ 
+ EGLAPI EGLBoolean EGLAPIENTRY eglSaveConfig(EGLDisplay display, EGLConfig config, EGLStreamKHR stream);
+ EGLAPI EGLConfig EGLAPIENTRY eglLoadConfig(EGLDisplay display, EGLStreamKHR stream);
+@@ -190,6 +191,8 @@ static const ExtensionDescriptor s_eglExtensions[] = {
+                 (__eglMustCastToProperFunctionPointerType)eglSetNativeTextureDecompressionEnabledANDROID },
+         {"eglSetProgramBinaryLinkStatusEnabledANDROID",
+                 (__eglMustCastToProperFunctionPointerType)eglSetProgramBinaryLinkStatusEnabledANDROID },
++        {"eglExportNativeFenceFDANDROID",
++                (__eglMustCastToProperFunctionPointerType)eglExportNativeFenceFDANDROID },
+ };
+ 
+ static const int s_eglExtensionsSize =
+@@ -1648,6 +1651,12 @@ EGLAPI EGLBoolean EGLAPIENTRY eglSetProgramBinaryLinkStatusEnabledANDROID(EGLDis
+     return EGL_TRUE;
+ }
+ 
++EGLAPI EGLint EGLAPIENTRY eglExportNativeFenceFDANDROID(EGLDisplay display) {
++    VALIDATE_DISPLAY_RETURN(display, -2);
++    const GLESiface* iface = g_eglInfo->getIface(GLES_2_0);
++    return dpy->exportNativeFenceSyncFD(iface ? iface->flush : nullptr);
++}
++
+ /*********************************************************************************/
+ 
+ EGLAPI EGLBoolean EGLAPIENTRY eglPreSaveContext(EGLDisplay display, EGLContext contex, EGLStreamKHR stream) {
+diff --git a/host/gl/glestranslator/egl/egl_os_api.h b/host/gl/glestranslator/egl/egl_os_api.h
+index 3c137a2..77a1727 100644
+--- a/host/gl/glestranslator/egl/egl_os_api.h
++++ b/host/gl/glestranslator/egl/egl_os_api.h
+@@ -201,6 +201,14 @@ public:
+             EGLDisplay,
+             EGLImage) { return EGL_FALSE; }
+ 
++    // Exports an Android native fence sync fd from the underlying EGL driver.
++    // Returns >= 0 for an unsignaled sync_file fd, -1 if already signaled,
++    // or -2 if EGL_ANDROID_native_fence_sync is unavailable.
++    virtual int exportNativeFenceSyncFD(void (*flushFn)()) {
++        (void)flushFn;
++        return -2;
++    }
++
+     virtual EGLDisplay getNative() { return (EGLDisplay)0; }
+ 
+     virtual bool releasePbuffer(Surface* pb) = 0;
+diff --git a/host/gl/glestranslator/egl/egl_os_api_egl.cpp b/host/gl/glestranslator/egl/egl_os_api_egl.cpp
+index 9a9038d..c45c98b 100644
+--- a/host/gl/glestranslator/egl/egl_os_api_egl.cpp
++++ b/host/gl/glestranslator/egl/egl_os_api_egl.cpp
+@@ -28,6 +28,7 @@
+ #include "gfxstream/system/System.h"
+ 
+ #ifdef __ANDROID__
++#include <android/hardware_buffer.h>
+ #include <android/native_window.h>
+ #endif
+ 
+@@ -138,6 +139,14 @@ static const char* kGLES2LibName = "libGLESv2.dylib";
+     X(EGLBoolean, eglReleaseThread, (void))                                    \
+     X(EGLint, eglDebugMessageControlKHR,                                       \
+       (EGLDEBUGPROCKHR callback, const EGLAttrib * attrib_list))               \
++    X(EGLClientBuffer, eglGetNativeClientBufferANDROID,                        \
++      (const void* buffer))                                                    \
++    X(EGLSyncKHR, eglCreateSyncKHR,                                            \
++      (EGLDisplay dpy, EGLenum type, const EGLint* attrib_list))               \
++    X(EGLBoolean, eglDestroySyncKHR, (EGLDisplay dpy, EGLSyncKHR sync))        \
++    X(EGLint, eglDupNativeFenceFDANDROID, (EGLDisplay dpy, EGLSyncKHR sync))   \
++    X(EGLint, eglWaitSyncKHR,                                                  \
++      (EGLDisplay dpy, EGLSyncKHR sync, EGLint flags))                         \
+ 
+ namespace {
+ 
+@@ -297,6 +306,7 @@ public:
+     virtual EGLBoolean destroyImageKHR(
+             EGLDisplay dpy,
+             EGLImage image);
++    virtual int exportNativeFenceSyncFD(void (*flushFn)()) override;
+     virtual EGLDisplay getNative();
+     void queryConfigs(int renderableType,
+                       AddConfigCallback* addConfigFunc,
+@@ -485,11 +495,60 @@ EGLImage EglOsEglDisplay::createImageKHR(
+         EGLenum target,
+         EGLClientBuffer buffer,
+         const EGLint *attrib_list) {
+-    if (mDispatcher.eglCreateImageKHR) {
+-        return mDispatcher.eglCreateImageKHR(dpy, ctx, target, buffer, attrib_list);
+-    } else {
++    if (!mDispatcher.eglCreateImageKHR) {
+         return EGL_NO_IMAGE_KHR;
+     }
++#ifdef __ANDROID__
++    if (target == EGL_NATIVE_BUFFER_ANDROID && buffer) {
++        if (!mDispatcher.eglGetNativeClientBufferANDROID) {
++            GFXSTREAM_ERROR("eglGetNativeClientBufferANDROID unavailable");
++            return EGL_NO_IMAGE_KHR;
++        }
++        buffer = mDispatcher.eglGetNativeClientBufferANDROID(buffer);
++        if (!buffer) {
++            GFXSTREAM_ERROR("eglGetNativeClientBufferANDROID returned null");
++            return EGL_NO_IMAGE_KHR;
++        }
++    }
++#endif
++    return mDispatcher.eglCreateImageKHR(dpy, ctx, target, buffer, attrib_list);
++}
++
++int EglOsEglDisplay::exportNativeFenceSyncFD(void (*flushFn)()) {
++#ifdef __ANDROID__
++    if (!mDispatcher.eglCreateSyncKHR || !mDispatcher.eglDupNativeFenceFDANDROID ||
++        !mDispatcher.eglDestroySyncKHR ||
++        !HasExtension(mClientExts.c_str(), "EGL_ANDROID_native_fence_sync")) {
++        return -2;
++    }
++    EGLSyncKHR sync =
++        mDispatcher.eglCreateSyncKHR(mDisplay, EGL_SYNC_NATIVE_FENCE_ANDROID, nullptr);
++    if (sync == EGL_NO_SYNC_KHR) {
++        GFXSTREAM_ERROR("eglCreateSyncKHR(EGL_SYNC_NATIVE_FENCE_ANDROID) failed: 0x%x",
++                        mDispatcher.eglGetError());
++        return -2;
++    }
++    if (flushFn) {
++        flushFn();
++    }
++    EGLint fd = mDispatcher.eglDupNativeFenceFDANDROID(mDisplay, sync);
++    EGLint err = (fd == EGL_NO_NATIVE_FENCE_FD_ANDROID) ? mDispatcher.eglGetError() : EGL_SUCCESS;
++    mDispatcher.eglDestroySyncKHR(mDisplay, sync);
++    if (fd >= 0) {
++        return static_cast<int>(fd);
++    }
++    // EGL_NO_NATIVE_FENCE_FD_ANDROID with EGL_SUCCESS or already-signaled fence:
++    // on Android drivers, duping an already-signaled native fence returns -1 without error
++    // or with EGL_BAD_PARAMETER if not flushed; treat EGL_SUCCESS as already signaled (-1).
++    if (err == EGL_SUCCESS) {
++        return -1;
++    }
++    GFXSTREAM_ERROR("eglDupNativeFenceFDANDROID failed: 0x%x", err);
++    return -2;
++#else
++    (void)flushFn;
++    return -2;
++#endif
+ }
+ 
+ EGLBoolean EglOsEglDisplay::destroyImageKHR(
+diff --git a/host/render_control.cpp b/host/render_control.cpp
+index 4344bbd..aa4e712 100644
+--- a/host/render_control.cpp
++++ b/host/render_control.cpp
+@@ -468,7 +468,12 @@ static EGLint rcGetGLString(EGLenum name, void* buffer, EGLint bufferSize) {
+     bool vulkanAsyncQueueSubmitEnabled = shouldEnableAsyncQueueSubmit(features);
+     bool vulkanQueueSubmitWithCommands = shouldEnableQueueSubmitWithCommands(features);
+     bool vulkanBatchedDescriptorSetUpdate = shouldEnableBatchedDescriptorSetUpdate(features);
++#ifdef __ANDROID__
++    // Avoid per-glBufferData synchronous ASG round-trips on Android.
++    bool syncBufferDataEnabled = false;
++#else
+     bool syncBufferDataEnabled = true;
++#endif
+     bool vulkanAsyncQsri = shouldEnableVulkanAsyncQsri(features);
+     bool readColorBufferDma = directMemEnabled && hasSharedSlotsHostMemoryAllocatorEnabled;
+     bool hwcMultiConfigs = features.HwcMultiConfigs.enabled();
+diff --git a/host/render_thread.cpp b/host/render_thread.cpp
+index 7749260..2d8ac6e 100644
+--- a/host/render_thread.cpp
++++ b/host/render_thread.cpp
+@@ -19,6 +19,7 @@
+ #include <cstring>
+ #include <string.h>
+ #ifndef _WIN32
++#include <sys/resource.h>
+ #include <unistd.h>
+ #endif
+ #include <unordered_map>
+@@ -93,7 +94,9 @@ RenderThread::RenderThread(RenderChannelImpl* channel,
+ 
+ RenderThread::RenderThread(const AsgConsumerCreateInfo& info, Stream* load)
+     : gfxstream::base::Thread(gfxstream::base::ThreadFlags::MaskSignals, 2 * 1024 * 1024,
+-                              info.virtioGpuContextName ? *info.virtioGpuContextName : ""),
++                              (info.virtioGpuContextName && !info.virtioGpuContextName->empty())
++                                  ? *info.virtioGpuContextName
++                                  : "GfxRender"),
+       mRingStream(new RingStream(info, kStreamBufferSize)),
+       mContextId(info.virtioGpuContextId ? *info.virtioGpuContextId : 0),
+       mCapsetId(info.virtioGpuCapsetId ? *info.virtioGpuCapsetId : 0) {
+@@ -273,6 +276,10 @@ intptr_t RenderThread::main() {
+         return 0;
+     }
+ 
++#ifdef __ANDROID__
++    setpriority(PRIO_PROCESS, 0, -8);
++#endif
++
+     std::unique_ptr<RenderThreadInfo> tInfo = std::make_unique<RenderThreadInfo>();
+     ChecksumCalculator& checksumCalc = ChecksumCalculatorThreadInfo::get();
+     bool needRestoreFromSnapshot = false;
+diff --git a/host/virtio_gpu_frontend.cpp b/host/virtio_gpu_frontend.cpp
+index e4a3f69..3f4128b 100644
+--- a/host/virtio_gpu_frontend.cpp
++++ b/host/virtio_gpu_frontend.cpp
+@@ -24,6 +24,10 @@
+ #include <google/protobuf/text_format.h>
+ #endif  // ifdef GFXSTREAM_BUILD_WITH_SNAPSHOT_FRONTEND_SUPPORT
+ 
++#include <atomic>
++#ifndef _WIN32
++#include <unistd.h>
++#endif
+ #include <vulkan/vulkan.h>
+ 
+ #include "frame_buffer.h"
+@@ -292,9 +296,30 @@ int VirtioGpuFrontend::submitCmd(struct stream_renderer_command* cmd) {
+ 
+             uint64_t sync_handle = convert32to64(exportSync.syncHandleLo, exportSync.syncHandleHi);
+ 
++#if GFXSTREAM_ENABLE_HOST_GLES
++#ifdef __ANDROID__
++            int nativeFd = FrameBuffer::getFB()->takeEmulatedEglFenceSyncFd(sync_handle);
++            if (nativeFd >= 0) {
++                auto contextIt = mContexts.find(cmd->ctx_id);
++                if (contextIt == mContexts.end()) {
++                    close(nativeFd);
++                    GFXSTREAM_ERROR("ctx id %u is not found for GLES export sync", cmd->ctx_id);
++                    return -EINVAL;
++                }
++                static std::atomic<uint64_t> sGlExportSyncId{0x8000000000000000ULL};
++                const uint64_t syncId = sGlExportSyncId.fetch_add(1, std::memory_order_relaxed);
++                gfxstream::base::ManagedDescriptor descriptor(nativeFd);
++                if (!ExternalObjectManager::get()->addSyncDescriptorInfo(
++                        cmd->ctx_id, syncId, std::move(descriptor), /*streamHandleType*/ 0)) {
++                    GFXSTREAM_ERROR("Failed to register GLES native sync fd for ctx %u",
++                                    cmd->ctx_id);
++                    return -EINVAL;
++                }
++                return contextIt->second.AcquireSync(syncId);
++            }
++#endif
+             GFXSTREAM_DEBUG("wait for gpu ring %s", to_string(ring).c_str());
+             auto taskId = mVirtioGpuTimelines->enqueueTask(ring);
+-#if GFXSTREAM_ENABLE_HOST_GLES
+             FrameBuffer::getFB()->asyncWaitForGpuWithCb(
+                 sync_handle, [this, taskId] { mVirtioGpuTimelines->notifyTaskCompletion(taskId); });
+ #endif
+diff --git a/host/virtio_gpu_gfxstream_renderer.cpp b/host/virtio_gpu_gfxstream_renderer.cpp
+index d0732dd..c2fd63e 100644
+--- a/host/virtio_gpu_gfxstream_renderer.cpp
++++ b/host/virtio_gpu_gfxstream_renderer.cpp
+@@ -66,8 +66,16 @@ ParseGfxstreamFeatures(const int rendererFlags,
+     gfxstream::host::FeatureSet features;
+     GFXSTREAM_SET_BOOL_FEATURE_ON_CONDITION(
+         &features, EglOnEgl,
+-        rendererFlags & STREAM_RENDERER_FLAGS_USE_EGL_BIT ||
+-        gfxstream::base::getEnvironmentVariable("ANDROID_EGL_ON_EGL") == "1");
++        (rendererFlags & STREAM_RENDERER_FLAGS_USE_EGL_BIT) ||
++#ifdef __ANDROID__
++            (rendererFlags & STREAM_RENDERER_FLAGS_USE_GLES_BIT) ||
++#endif
++            gfxstream::base::getEnvironmentVariable("ANDROID_EGL_ON_EGL") == "1");
++#ifdef __ANDROID__
++    GFXSTREAM_SET_BOOL_FEATURE_ON_CONDITION(
++        &features, AsyncComposeSupport,
++        (rendererFlags & STREAM_RENDERER_FLAGS_USE_GLES_BIT) != 0);
++#endif
+     // Android negotiates each SYNC_FD export before queue submission.
+     GFXSTREAM_SET_BOOL_FEATURE_ON_CONDITION(&features, VulkanExternalSync,
+                                        rendererFlags & STREAM_RENDERER_FLAGS_VULKAN_EXTERNAL_SYNC);
+diff --git a/host/vulkan/vk_android_native_buffer_operations.cpp b/host/vulkan/vk_android_native_buffer_operations.cpp
+index 5c35a91..a72fd6e 100644
+--- a/host/vulkan/vk_android_native_buffer_operations.cpp
++++ b/host/vulkan/vk_android_native_buffer_operations.cpp
+@@ -143,7 +143,10 @@ std::unique_ptr<AndroidNativeBufferInfo> AndroidNativeBufferInfo::create(
+         out->mExternallyBacked = true;
+     }
+ 
+-    out->mUseVulkanNativeImage = (emu && emu->isGuestVulkanOnly()) || colorBufferExportedToGl;
++    out->mUseVulkanNativeImage =
++        (emu && (emu->isGuestVulkanOnly() ||
++                 emu->getExternalMemoryMode() == ExternalMemory::Mode::AndroidAHB)) ||
++        colorBufferExportedToGl;
+ 
+     VkDeviceSize bindOffset = 0;
+     if (out->mExternallyBacked) {
+diff --git a/host/vulkan/vk_decoder_global_state.cpp b/host/vulkan/vk_decoder_global_state.cpp
+index 5723c35..5dde22d 100644
+--- a/host/vulkan/vk_decoder_global_state.cpp
++++ b/host/vulkan/vk_decoder_global_state.cpp
+@@ -422,7 +422,8 @@ class VkDecoderGlobalState::Impl {
+     bool snapshotsEnabled() const { return mSnapshotsEnabled; }
+ 
+     bool guestVulkanOnly() const {
+-        return m_vkEmulation->getFeatures().GuestVulkanOnly.enabled();
++        return m_vkEmulation->getFeatures().GuestVulkanOnly.enabled() ||
++               m_vkEmulation->getExternalMemoryMode() == ExternalMemory::Mode::AndroidAHB;
+     }
+ 
+     bool hasEmulatedTextureDevice() const {
+@@ -8552,7 +8553,7 @@ class VkDecoderGlobalState::Impl {
+         } else {
+             DecoderWriteLock lock(mMutex);
+ 
+-            if (!m_vkEmulation->getFeatures().GuestVulkanOnly.enabled()) {
++            if (!guestVulkanOnly()) {
+                 for (uint32_t i = 0; i < submitCount; i++) {
+                     for (int j = 0; j < getCommandBufferCount(pSubmits[i]); j++) {
+                         VkCommandBuffer cmdBuffer = getCommandBuffer(pSubmits[i], j);

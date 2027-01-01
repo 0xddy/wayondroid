@@ -1,0 +1,1845 @@
+diff --git a/guest/GLESv2_enc/GL2Encoder.cpp b/guest/GLESv2_enc/GL2Encoder.cpp
+index 6fdeea0..0a6a79d 100644
+--- a/guest/GLESv2_enc/GL2Encoder.cpp
++++ b/guest/GLESv2_enc/GL2Encoder.cpp
+@@ -22,6 +22,7 @@
+ #include <GLES3/gl3.h>
+ #include <GLES3/gl31.h>
+ #include <assert.h>
++#include <atomic>
+ #include <ctype.h>
+ 
+ #include <map>
+@@ -119,7 +120,7 @@ GL2Encoder::GL2Encoder(IOStream *stream, ChecksumCalculator *protocol)
+     m_ssbo_offset_align = 0;
+     m_ubo_offset_align = 0;
+ 
+-    m_drawCallFlushInterval = 800;
++    m_drawCallFlushInterval = 16;
+     m_drawCallFlushCount = 0;
+     m_primitiveRestartEnabled = false;
+     m_primitiveRestartIndex = 0;
+@@ -137,6 +138,7 @@ GL2Encoder::GL2Encoder(IOStream *stream, ChecksumCalculator *protocol)
+     OVERRIDE(glPixelStorei);
+     OVERRIDE(glGetString);
+     OVERRIDE(glBindBuffer);
++    OVERRIDE(glGenBuffers);
+     OVERRIDE(glBufferData);
+     OVERRIDE(glBufferSubData);
+     OVERRIDE(glDeleteBuffers);
+@@ -720,7 +722,19 @@ void GL2Encoder::s_glBufferSubData(void * self, GLenum target, GLintptr offset,
+ void GL2Encoder::s_glGenBuffers(void* self, GLsizei n, GLuint* buffers) {
+     GL2Encoder *ctx = (GL2Encoder *) self;
+     SET_ERROR_IF(n<0, GL_INVALID_VALUE);
+-    ctx->m_glGenBuffers_enc(self, n, buffers);
++    if (n == 0) return;
++
++    static constexpr GLsizei kPoolBatch = 128;
++    if (n <= 64 && ctx->m_shared) {
++        if (!ctx->m_shared->takePooledBufferIds(n, buffers)) {
++            GLuint batch[kPoolBatch];
++            ctx->m_glGenBuffers_enc(self, kPoolBatch, batch);
++            memcpy(buffers, batch, static_cast<size_t>(n) * sizeof(GLuint));
++            ctx->m_shared->pushPooledBufferIds(batch + n, kPoolBatch - n);
++        }
++    } else {
++        ctx->m_glGenBuffers_enc(self, n, buffers);
++    }
+     for (int i = 0; i < n; i++) {
+         ctx->m_state->addBuffer(buffers[i]);
+     }
+@@ -730,13 +744,30 @@ void GL2Encoder::s_glDeleteBuffers(void * self, GLsizei n, const GLuint * buffer
+ {
+     GL2Encoder *ctx = (GL2Encoder *) self;
+     SET_ERROR_IF(n<0, GL_INVALID_VALUE);
++    if (n == 0) return;
+     for (int i=0; i<n; i++) {
+         // Technically if the buffer is mapped, we should unmap it, but we won't
+         // use it anymore after this :)
+         ctx->m_shared->deleteBufferData(buffers[i]);
+         ctx->m_state->unBindBuffer(buffers[i]);
+         ctx->m_state->removeBuffer(buffers[i]);
+-        ctx->m_glDeleteBuffers_enc(self,1,&buffers[i]);
++    }
++    ctx->m_glDeleteBuffers_enc(self, n, buffers);
++}
++
++void GL2Encoder::refillIdPoolsIfLow() {
++    static constexpr GLsizei kPoolBatch = 128;
++    static constexpr size_t kPoolLowWater = 48;
++    if (m_shared && m_shared->shouldRefillBufferIdPool(kPoolLowWater)) {
++        GLuint batch[kPoolBatch];
++        m_glGenBuffers_enc(this, kPoolBatch, batch);
++        m_shared->pushPooledBufferIds(batch, kPoolBatch);
++    }
++    if (m_state && m_state->vaoPoolUsed() && m_state->vaoIdPool().size() < kPoolLowWater) {
++        GLuint batch[kPoolBatch];
++        m_glGenVertexArrays_enc(this, kPoolBatch, batch);
++        auto& pool = m_state->vaoIdPool();
++        pool.insert(pool.end(), batch, batch + kPoolBatch);
+     }
+ }
+ 
+@@ -1514,15 +1545,17 @@ void GL2Encoder::s_glDrawElements(void *self, GLenum mode, GLsizei count, GLenum
+     // can more quickly get min/max vertex index by
+     // caching previous results.
+     if (ctx->m_state->currentIndexVbo() != 0) {
+-        buf = ctx->m_shared->getBufferData(ctx->m_state->currentIndexVbo());
+         offset = (GLintptr)indices;
+-        indices = &buf->m_fixedBuffer[offset];
+-        ctx->getBufferIndexRange(buf,
+-                                 indices,
+-                                 type,
+-                                 (size_t)count,
+-                                 (size_t)offset,
+-                                 &minIndex, &maxIndex);
++        if (has_client_vertex_arrays || !has_indirect_arrays) {
++            buf = ctx->m_shared->getBufferData(ctx->m_state->currentIndexVbo());
++            indices = &buf->m_fixedBuffer[offset];
++            ctx->getBufferIndexRange(buf,
++                                     indices,
++                                     type,
++                                     (size_t)count,
++                                     (size_t)offset,
++                                     &minIndex, &maxIndex);
++        }
+     } else {
+         // In this case, the |indices| field holds a real
+         // array, so calculate the indices now. They will
+@@ -3319,8 +3352,26 @@ void GL2Encoder::s_glGenVertexArrays(void* self, GLsizei n, GLuint* arrays) {
+     GL2Encoder* ctx = (GL2Encoder*)self;
+     GLClientState* state = ctx->m_state;
+     SET_ERROR_IF(n < 0, GL_INVALID_VALUE);
+-
+-    ctx->m_glGenVertexArrays_enc(self, n, arrays);
++    if (n == 0) return;
++
++    static constexpr GLsizei kPoolBatch = 128;
++    if (n <= 64) {
++        state->markVaoPoolUsed();
++        auto& pool = state->vaoIdPool();
++        if (pool.size() < static_cast<size_t>(n)) {
++            GLuint batch[kPoolBatch];
++            ctx->m_glGenVertexArrays_enc(self, kPoolBatch, batch);
++            memcpy(arrays, batch, static_cast<size_t>(n) * sizeof(GLuint));
++            pool.insert(pool.end(), batch + n, batch + kPoolBatch);
++        } else {
++            for (GLsizei i = 0; i < n; ++i) {
++                arrays[i] = pool.back();
++                pool.pop_back();
++            }
++        }
++    } else {
++        ctx->m_glGenVertexArrays_enc(self, n, arrays);
++    }
+     for (int i = 0; i < n; i++) {
+         GFXSTREAM_VERBOSE("gen vao %u", arrays[i]);
+     }
+@@ -3343,6 +3394,9 @@ void GL2Encoder::s_glBindVertexArray(void* self, GLuint array) {
+     GFXSTREAM_VERBOSE("call. array=%u\n", array);
+     GL2Encoder* ctx = (GL2Encoder*)self;
+     GLClientState* state = ctx->m_state;
++    if (array == state->currentVertexArrayObject()) {
++        return;
++    }
+     SET_ERROR_IF(!state->isVertexArrayObject(array), GL_INVALID_OPERATION);
+     ctx->m_glBindVertexArray_enc(self, array);
+     state->setVertexArrayObject(array);
+@@ -4720,10 +4774,9 @@ void GL2Encoder::s_glDrawArraysInstanced(void* self, GLenum mode, GLint first, G
+         ctx->sendVertexAttributes(first, count, true, primcount);
+         ctx->m_glDrawArraysInstanced_enc(ctx, mode, 0, count, primcount);
+     } else {
+-        ctx->sendVertexAttributes(0, count, false, primcount);
+         ctx->m_glDrawArraysInstanced_enc(ctx, mode, first, count, primcount);
+     }
+-    ctx->m_stream->flush();
++    ctx->flushDrawCall();
+     ctx->m_state->postDraw();
+ }
+ 
+@@ -4761,15 +4814,17 @@ void GL2Encoder::s_glDrawElementsInstanced(void* self, GLenum mode, GLsizei coun
+     // can more quickly get min/max vertex index by
+     // caching previous results.
+     if (ctx->m_state->currentIndexVbo() != 0) {
+-        buf = ctx->m_shared->getBufferData(ctx->m_state->currentIndexVbo());
+         offset = (GLintptr)indices;
+-        indices = &buf->m_fixedBuffer[offset];
+-        ctx->getBufferIndexRange(buf,
+-                                 indices,
+-                                 type,
+-                                 (size_t)count,
+-                                 (size_t)offset,
+-                                 &minIndex, &maxIndex);
++        if (has_client_vertex_arrays || !has_indirect_arrays) {
++            buf = ctx->m_shared->getBufferData(ctx->m_state->currentIndexVbo());
++            indices = &buf->m_fixedBuffer[offset];
++            ctx->getBufferIndexRange(buf,
++                                     indices,
++                                     type,
++                                     (size_t)count,
++                                     (size_t)offset,
++                                     &minIndex, &maxIndex);
++        }
+     } else {
+         // In this case, the |indices| field holds a real
+         // array, so calculate the indices now. They will
+@@ -4787,7 +4842,9 @@ void GL2Encoder::s_glDrawElementsInstanced(void* self, GLenum mode, GLsizei coun
+     bool adjustIndices = true;
+     if (ctx->m_state->currentIndexVbo() != 0) {
+         if (!has_client_vertex_arrays) {
+-            ctx->sendVertexAttributes(0, maxIndex + 1, false, primcount);
++            if (!has_indirect_arrays) {
++                ctx->sendVertexAttributes(0, maxIndex + 1, false, primcount);
++            }
+             ctx->doBindBufferEncodeCached(GL_ELEMENT_ARRAY_BUFFER, ctx->m_state->currentIndexVbo());
+             ctx->glDrawElementsInstancedOffsetAEMU(ctx, mode, count, type, offset, primcount);
+             ctx->flushDrawCall();
+@@ -4854,21 +4911,23 @@ void GL2Encoder::s_glDrawRangeElements(void* self, GLenum mode, GLuint start, GL
+     // can more quickly get min/max vertex index by
+     // caching previous results.
+     if (ctx->m_state->currentIndexVbo() != 0) {
+-        buf = ctx->m_shared->getBufferData(ctx->m_state->currentIndexVbo());
+-        GFXSTREAM_VERBOSE("Current index vbo: %p len %zu count %zu.", buf, buf->m_fixedBuffer.size(), (size_t)count);
+         offset = (GLintptr)indices;
+-        void* oldIndices = (void*)indices;
+-        indices = &buf->m_fixedBuffer[offset];
+-        GFXSTREAM_VERBOSE("%s: indices arg: %p buffer start: %p indices: %p.",
+-                          (void*)(uintptr_t)(oldIndices),
+-                          buf->m_fixedBuffer.data(),
+-                          indices);
+-        ctx->getBufferIndexRange(buf,
+-                                 indices,
+-                                 type,
+-                                 (size_t)count,
+-                                 (size_t)offset,
+-                                 &minIndex, &maxIndex);
++        if (has_client_vertex_arrays || !has_indirect_arrays) {
++            buf = ctx->m_shared->getBufferData(ctx->m_state->currentIndexVbo());
++            GFXSTREAM_VERBOSE("Current index vbo: %p len %zu count %zu.", buf, buf->m_fixedBuffer.size(), (size_t)count);
++            void* oldIndices = (void*)indices;
++            indices = &buf->m_fixedBuffer[offset];
++            GFXSTREAM_VERBOSE("%s: indices arg: %p buffer start: %p indices: %p.",
++                              (void*)(uintptr_t)(oldIndices),
++                              buf->m_fixedBuffer.data(),
++                              indices);
++            ctx->getBufferIndexRange(buf,
++                                     indices,
++                                     type,
++                                     (size_t)count,
++                                     (size_t)offset,
++                                     &minIndex, &maxIndex);
++        }
+     } else {
+         // In this case, the |indices| field holds a real
+         // array, so calculate the indices now. They will
+@@ -4886,7 +4945,9 @@ void GL2Encoder::s_glDrawRangeElements(void* self, GLenum mode, GLuint start, GL
+     bool adjustIndices = true;
+     if (ctx->m_state->currentIndexVbo() != 0) {
+         if (!has_client_vertex_arrays) {
+-            ctx->sendVertexAttributes(0, maxIndex + 1, false);
++            if (!has_indirect_arrays) {
++                ctx->sendVertexAttributes(0, maxIndex + 1, false);
++            }
+             ctx->doBindBufferEncodeCached(GL_ELEMENT_ARRAY_BUFFER, ctx->m_state->currentIndexVbo());
+             ctx->glDrawElementsOffset(ctx, mode, count, type, offset);
+             ctx->flushDrawCall();
+@@ -5449,7 +5510,10 @@ GLsync GL2Encoder::s_glFenceSync(void* self, GLenum condition, GLbitfield flags)
+     GL2Encoder *ctx = (GL2Encoder *)self;
+     RET_AND_SET_ERROR_IF(condition != GL_SYNC_GPU_COMMANDS_COMPLETE, GL_INVALID_ENUM, 0);
+     RET_AND_SET_ERROR_IF(flags != 0, GL_INVALID_VALUE, 0);
+-    uint64_t syncHandle = ctx->glFenceSyncAEMU(ctx, condition, flags);
++    static std::atomic<uint64_t> sNextAsyncSyncId{1};
++    const uint64_t syncHandle =
++        (1ULL << 63) | sNextAsyncSyncId.fetch_add(1, std::memory_order_relaxed);
++    ctx->glFenceSyncAsyncAEMU(ctx, condition, flags, syncHandle);
+ 
+     GLsync res = (GLsync)(uintptr_t)syncHandle;
+     GLClientState::onFenceCreated(res);
+diff --git a/guest/GLESv2_enc/GL2Encoder.h b/guest/GLESv2_enc/GL2Encoder.h
+index f6aa37a..2d1f500 100644
+--- a/guest/GLESv2_enc/GL2Encoder.h
++++ b/guest/GLESv2_enc/GL2Encoder.h
+@@ -98,6 +98,7 @@ public:
+     const gfxstream::guest::GLClientState *state() { return m_state; }
+     const gfxstream::guest::GLSharedGroupPtr shared() { return m_shared; }
+     void flush() { m_stream->flush(); }
++    void refillIdPoolsIfLow();
+ 
+     void setInitialized(){ m_initialized = true; };
+     bool isInitialized(){ return m_initialized; };
+diff --git a/guest/GLESv2_enc/ProgramBinary.pb.h b/guest/GLESv2_enc/ProgramBinary.pb.h
+new file mode 100644
+index 0000000..2185e30
+--- /dev/null
++++ b/guest/GLESv2_enc/ProgramBinary.pb.h
+@@ -0,0 +1,120 @@
++// Lightweight zero-dependency replacement for ProgramBinary.proto generated
++// header used by GL2Encoder::getProgramBinary / s_glProgramBinary.
++#pragma once
++
++#include <cstdint>
++#include <cstring>
++#include <string>
++#include <vector>
++
++namespace gfxstream {
++namespace guest {
++namespace gles2 {
++
++class ProgramBinaryInfo {
++   public:
++    class GuestProgramInfo {
++       public:
++        void add_external_sampler_uniform_indices(uint64_t idx) {
++            mExternalSamplerUniformIndices.push_back(idx);
++        }
++        const std::vector<uint64_t>& external_sampler_uniform_indices() const {
++            return mExternalSamplerUniformIndices;
++        }
++        std::vector<uint64_t>& mutable_external_sampler_uniform_indices() {
++            return mExternalSamplerUniformIndices;
++        }
++
++       private:
++        std::vector<uint64_t> mExternalSamplerUniformIndices;
++    };
++
++    class HostProgramInfo {
++       public:
++        void set_binary_format(uint64_t fmt) { mBinaryFormat = fmt; }
++        uint64_t binary_format() const { return mBinaryFormat; }
++        void set_binary(const std::string& bin) { mBinary = bin; }
++        const std::string& binary() const { return mBinary; }
++
++       private:
++        uint64_t mBinaryFormat = 0;
++        std::string mBinary;
++    };
++
++    GuestProgramInfo* mutable_guest_program_info() { return &mGuest; }
++    const GuestProgramInfo& guest_program_info() const { return mGuest; }
++
++    HostProgramInfo* mutable_host_program_info() { return &mHost; }
++    const HostProgramInfo& host_program_info() const { return mHost; }
++
++    bool SerializeToString(std::string* out) const {
++        if (!out) return false;
++        static constexpr uint32_t kMagic = 0x47504231u;  // "GPB1"
++        const auto& indices = mGuest.external_sampler_uniform_indices();
++        const uint32_t numIndices = static_cast<uint32_t>(indices.size());
++        const uint64_t fmt = mHost.binary_format();
++        const uint32_t binLen = static_cast<uint32_t>(mHost.binary().size());
++
++        out->clear();
++        out->reserve(sizeof(kMagic) + sizeof(numIndices) +
++                     numIndices * sizeof(uint64_t) + sizeof(fmt) +
++                     sizeof(binLen) + binLen);
++        auto append = [out](const void* p, size_t n) {
++            out->append(reinterpret_cast<const char*>(p), n);
++        };
++        append(&kMagic, sizeof(kMagic));
++        append(&numIndices, sizeof(numIndices));
++        if (numIndices > 0) {
++            append(indices.data(), numIndices * sizeof(uint64_t));
++        }
++        append(&fmt, sizeof(fmt));
++        append(&binLen, sizeof(binLen));
++        if (binLen > 0) {
++            append(mHost.binary().data(), binLen);
++        }
++        return true;
++    }
++
++    bool ParseFromString(const std::string& data) {
++        static constexpr uint32_t kMagic = 0x47504231u;
++        size_t off = 0;
++        auto read = [&data, &off](void* dst, size_t n) -> bool {
++            if (n > data.size() || off > data.size() - n) return false;
++            if (n > 0) std::memcpy(dst, data.data() + off, n);
++            off += n;
++            return true;
++        };
++
++        uint32_t magic = 0;
++        uint32_t numIndices = 0;
++        if (!read(&magic, sizeof(magic)) || magic != kMagic) return false;
++        if (!read(&numIndices, sizeof(numIndices)) || numIndices > (1u << 16)) {
++            return false;
++        }
++        mGuest.mutable_external_sampler_uniform_indices().resize(numIndices);
++        if (numIndices > 0 &&
++            !read(mGuest.mutable_external_sampler_uniform_indices().data(),
++                  numIndices * sizeof(uint64_t))) {
++            return false;
++        }
++        uint64_t fmt = 0;
++        uint32_t binLen = 0;
++        if (!read(&fmt, sizeof(fmt)) || !read(&binLen, sizeof(binLen))) {
++            return false;
++        }
++        if (binLen != data.size() - off) return false;
++        std::string bin(binLen, '\0');
++        if (binLen > 0 && !read(bin.data(), binLen)) return false;
++        mHost.set_binary_format(fmt);
++        mHost.set_binary(bin);
++        return true;
++    }
++
++   private:
++    GuestProgramInfo mGuest;
++    HostProgramInfo mHost;
++};
++
++}  // namespace gles2
++}  // namespace guest
++}  // namespace gfxstream
+diff --git a/guest/GLESv2_enc/gl2_client_context.h b/guest/GLESv2_enc/gl2_client_context.h
+index f2b1dff..705a8f8 100644
+--- a/guest/GLESv2_enc/gl2_client_context.h
++++ b/guest/GLESv2_enc/gl2_client_context.h
+@@ -302,6 +302,7 @@ struct gl2_client_context_t {
+ 	glIsSync_client_proc_t glIsSync;
+ 	glGetSynciv_client_proc_t glGetSynciv;
+ 	glFenceSyncAEMU_client_proc_t glFenceSyncAEMU;
++	glFenceSyncAsyncAEMU_client_proc_t glFenceSyncAsyncAEMU;
+ 	glClientWaitSyncAEMU_client_proc_t glClientWaitSyncAEMU;
+ 	glWaitSyncAEMU_client_proc_t glWaitSyncAEMU;
+ 	glDeleteSyncAEMU_client_proc_t glDeleteSyncAEMU;
+diff --git a/guest/GLESv2_enc/gl2_client_proc.h b/guest/GLESv2_enc/gl2_client_proc.h
+index ac42f98..3816b6a 100644
+--- a/guest/GLESv2_enc/gl2_client_proc.h
++++ b/guest/GLESv2_enc/gl2_client_proc.h
+@@ -304,6 +304,7 @@ typedef void (gl2_APIENTRY *glDeleteSync_client_proc_t) (void * ctx, GLsync);
+ typedef GLboolean (gl2_APIENTRY *glIsSync_client_proc_t) (void * ctx, GLsync);
+ typedef void (gl2_APIENTRY *glGetSynciv_client_proc_t) (void * ctx, GLsync, GLenum, GLsizei, GLsizei*, GLint*);
+ typedef uint64_t (gl2_APIENTRY *glFenceSyncAEMU_client_proc_t) (void * ctx, GLenum, GLbitfield);
++typedef void (gl2_APIENTRY *glFenceSyncAsyncAEMU_client_proc_t) (void * ctx, GLenum, GLbitfield, uint64_t);
+ typedef GLenum (gl2_APIENTRY *glClientWaitSyncAEMU_client_proc_t) (void * ctx, uint64_t, GLbitfield, GLuint64);
+ typedef void (gl2_APIENTRY *glWaitSyncAEMU_client_proc_t) (void * ctx, uint64_t, GLbitfield, GLuint64);
+ typedef void (gl2_APIENTRY *glDeleteSyncAEMU_client_proc_t) (void * ctx, uint64_t);
+diff --git a/guest/GLESv2_enc/gl2_enc.cpp b/guest/GLESv2_enc/gl2_enc.cpp
+index 8e9253c..7b3e0a6 100644
+--- a/guest/GLESv2_enc/gl2_enc.cpp
++++ b/guest/GLESv2_enc/gl2_enc.cpp
+@@ -20,6 +20,7 @@
+ #include "gl2_opcodes.h"
+ 
+ #include "gl2_enc.h"
++#include "GL2Encoder.h"
+ 
+ 
+ #include <vector>
+@@ -400,29 +401,47 @@ void glBufferData_enc(void *self , GLenum target, GLsizeiptr size, const GLvoid*
+ 	 const size_t sizeWithoutChecksum = 8 + 4 + 4 + __size_data + 4 + 1*4;
+ 	 const size_t checksumSize = checksumCalculator->checksumByteSize();
+ 	 const size_t totalSize = sizeWithoutChecksum + checksumSize;
+-	buf = stream->alloc(8 + 4 + 4);
++	if (totalSize <= stream->idealAllocSize(1)) {
++		buf = stream->alloc(totalSize);
++		ptr = buf;
++		int tmp = OP_glBufferData;memcpy(ptr, &tmp, 4); ptr += 4;
++		memcpy(ptr, &totalSize, 4);  ptr += 4;
++		memcpy(ptr, &target, 4); ptr += 4;
++		memcpy(ptr, &size, 4); ptr += 4;
++		memcpy(ptr, &__size_data, 4); ptr += 4;
++		if (data != NULL && __size_data > 0) {
++			memcpy(ptr, data, __size_data); ptr += __size_data;
++		}
++		memcpy(ptr, &usage, 4); ptr += 4;
++		if (useChecksum) {
++			checksumCalculator->addBuffer(buf, ptr-buf);
++			checksumCalculator->writeChecksum(ptr, checksumSize);
++		}
++		return;
++	}
++	buf = stream->alloc(8 + 4 + 4 + 4);
+ 	ptr = buf;
+ 	int tmp = OP_glBufferData;memcpy(ptr, &tmp, 4); ptr += 4;
+ 	memcpy(ptr, &totalSize, 4);  ptr += 4;
+ 
+ 		memcpy(ptr, &target, 4); ptr += 4;
+ 		memcpy(ptr, &size, 4); ptr += 4;
++		memcpy(ptr, &__size_data, 4); ptr += 4;
+ 
+ 	if (useChecksum) checksumCalculator->addBuffer(buf, ptr-buf);
+-	stream->flush();
+-	stream->writeFully(&__size_data,4);
+-	if (useChecksum) checksumCalculator->addBuffer(&__size_data,4);
+-	if (data != NULL) {
+-		stream->writeFully(data, __size_data);
++	if (data != NULL && __size_data > 0) {
++		stream->flush();
++		stream->writeFullyAsync(data, __size_data);
+ 		if (useChecksum) checksumCalculator->addBuffer(data, __size_data);
+ 	}
+-	buf = stream->alloc(4);
++	buf = stream->alloc(4 + checksumSize);
+ 	ptr = buf;
+ 		memcpy(ptr, &usage, 4); ptr += 4;
+ 
+-	if (useChecksum) checksumCalculator->addBuffer(buf, ptr-buf);
+-	buf = stream->alloc(checksumSize);
+-	if (useChecksum) checksumCalculator->writeChecksum(buf, checksumSize);
++	if (useChecksum) {
++		checksumCalculator->addBuffer(buf, 4);
++		checksumCalculator->writeChecksum(ptr, checksumSize);
++	}
+ 
+ }
+ 
+@@ -442,7 +461,25 @@ void glBufferSubData_enc(void *self , GLenum target, GLintptr offset, GLsizeiptr
+ 	 const size_t sizeWithoutChecksum = 8 + 4 + 4 + 4 + __size_data + 1*4;
+ 	 const size_t checksumSize = checksumCalculator->checksumByteSize();
+ 	 const size_t totalSize = sizeWithoutChecksum + checksumSize;
+-	buf = stream->alloc(8 + 4 + 4 + 4);
++	if (totalSize <= stream->idealAllocSize(1)) {
++		buf = stream->alloc(totalSize);
++		ptr = buf;
++		int tmp = OP_glBufferSubData;memcpy(ptr, &tmp, 4); ptr += 4;
++		memcpy(ptr, &totalSize, 4);  ptr += 4;
++		memcpy(ptr, &target, 4); ptr += 4;
++		memcpy(ptr, &offset, 4); ptr += 4;
++		memcpy(ptr, &size, 4); ptr += 4;
++		memcpy(ptr, &__size_data, 4); ptr += 4;
++		if (data != NULL && __size_data > 0) {
++			memcpy(ptr, data, __size_data); ptr += __size_data;
++		}
++		if (useChecksum) {
++			checksumCalculator->addBuffer(buf, ptr-buf);
++			checksumCalculator->writeChecksum(ptr, checksumSize);
++		}
++		return;
++	}
++	buf = stream->alloc(8 + 4 + 4 + 4 + 4);
+ 	ptr = buf;
+ 	int tmp = OP_glBufferSubData;memcpy(ptr, &tmp, 4); ptr += 4;
+ 	memcpy(ptr, &totalSize, 4);  ptr += 4;
+@@ -450,17 +487,18 @@ void glBufferSubData_enc(void *self , GLenum target, GLintptr offset, GLsizeiptr
+ 		memcpy(ptr, &target, 4); ptr += 4;
+ 		memcpy(ptr, &offset, 4); ptr += 4;
+ 		memcpy(ptr, &size, 4); ptr += 4;
++		memcpy(ptr, &__size_data, 4); ptr += 4;
+ 
+ 	if (useChecksum) checksumCalculator->addBuffer(buf, ptr-buf);
+-	stream->flush();
+-	stream->writeFully(&__size_data,4);
+-	if (useChecksum) checksumCalculator->addBuffer(&__size_data,4);
+-	if (data != NULL) {
+-		stream->writeFully(data, __size_data);
++	if (data != NULL && __size_data > 0) {
++		stream->flush();
++		stream->writeFullyAsync(data, __size_data);
+ 		if (useChecksum) checksumCalculator->addBuffer(data, __size_data);
+ 	}
+-	buf = stream->alloc(checksumSize);
+-	if (useChecksum) checksumCalculator->writeChecksum(buf, checksumSize);
++	if (checksumSize > 0) {
++		buf = stream->alloc(checksumSize);
++		if (useChecksum) checksumCalculator->writeChecksum(buf, checksumSize);
++	}
+ 
+ }
+ 
+@@ -689,7 +727,29 @@ void glCompressedTexImage2D_enc(void *self , GLenum target, GLint level, GLenum
+ 	 const size_t sizeWithoutChecksum = 8 + 4 + 4 + 4 + 4 + 4 + 4 + 4 + __size_data + 1*4;
+ 	 const size_t checksumSize = checksumCalculator->checksumByteSize();
+ 	 const size_t totalSize = sizeWithoutChecksum + checksumSize;
+-	buf = stream->alloc(8 + 4 + 4 + 4 + 4 + 4 + 4 + 4);
++	if (totalSize <= stream->idealAllocSize(1)) {
++		buf = stream->alloc(totalSize);
++		ptr = buf;
++		int tmp = OP_glCompressedTexImage2D;memcpy(ptr, &tmp, 4); ptr += 4;
++		memcpy(ptr, &totalSize, 4);  ptr += 4;
++		memcpy(ptr, &target, 4); ptr += 4;
++		memcpy(ptr, &level, 4); ptr += 4;
++		memcpy(ptr, &internalformat, 4); ptr += 4;
++		memcpy(ptr, &width, 4); ptr += 4;
++		memcpy(ptr, &height, 4); ptr += 4;
++		memcpy(ptr, &border, 4); ptr += 4;
++		memcpy(ptr, &imageSize, 4); ptr += 4;
++		memcpy(ptr, &__size_data, 4); ptr += 4;
++		if (data != NULL && __size_data > 0) {
++			memcpy(ptr, data, __size_data); ptr += __size_data;
++		}
++		if (useChecksum) {
++			checksumCalculator->addBuffer(buf, ptr-buf);
++			checksumCalculator->writeChecksum(ptr, checksumSize);
++		}
++		return;
++	}
++	buf = stream->alloc(8 + 4 + 4 + 4 + 4 + 4 + 4 + 4 + 4);
+ 	ptr = buf;
+ 	int tmp = OP_glCompressedTexImage2D;memcpy(ptr, &tmp, 4); ptr += 4;
+ 	memcpy(ptr, &totalSize, 4);  ptr += 4;
+@@ -701,17 +761,18 @@ void glCompressedTexImage2D_enc(void *self , GLenum target, GLint level, GLenum
+ 		memcpy(ptr, &height, 4); ptr += 4;
+ 		memcpy(ptr, &border, 4); ptr += 4;
+ 		memcpy(ptr, &imageSize, 4); ptr += 4;
++		memcpy(ptr, &__size_data, 4); ptr += 4;
+ 
+ 	if (useChecksum) checksumCalculator->addBuffer(buf, ptr-buf);
+-	stream->flush();
+-	stream->writeFully(&__size_data,4);
+-	if (useChecksum) checksumCalculator->addBuffer(&__size_data,4);
+-	if (data != NULL) {
+-		stream->writeFully(data, __size_data);
++	if (data != NULL && __size_data > 0) {
++		stream->flush();
++		stream->writeFullyAsync(data, __size_data);
+ 		if (useChecksum) checksumCalculator->addBuffer(data, __size_data);
+ 	}
+-	buf = stream->alloc(checksumSize);
+-	if (useChecksum) checksumCalculator->writeChecksum(buf, checksumSize);
++	if (useChecksum) {
++		buf = stream->alloc(checksumSize);
++		checksumCalculator->writeChecksum(buf, checksumSize);
++	}
+ 
+ }
+ 
+@@ -731,7 +792,30 @@ void glCompressedTexSubImage2D_enc(void *self , GLenum target, GLint level, GLin
+ 	 const size_t sizeWithoutChecksum = 8 + 4 + 4 + 4 + 4 + 4 + 4 + 4 + 4 + __size_data + 1*4;
+ 	 const size_t checksumSize = checksumCalculator->checksumByteSize();
+ 	 const size_t totalSize = sizeWithoutChecksum + checksumSize;
+-	buf = stream->alloc(8 + 4 + 4 + 4 + 4 + 4 + 4 + 4 + 4);
++	if (totalSize <= stream->idealAllocSize(1)) {
++		buf = stream->alloc(totalSize);
++		ptr = buf;
++		int tmp = OP_glCompressedTexSubImage2D;memcpy(ptr, &tmp, 4); ptr += 4;
++		memcpy(ptr, &totalSize, 4);  ptr += 4;
++		memcpy(ptr, &target, 4); ptr += 4;
++		memcpy(ptr, &level, 4); ptr += 4;
++		memcpy(ptr, &xoffset, 4); ptr += 4;
++		memcpy(ptr, &yoffset, 4); ptr += 4;
++		memcpy(ptr, &width, 4); ptr += 4;
++		memcpy(ptr, &height, 4); ptr += 4;
++		memcpy(ptr, &format, 4); ptr += 4;
++		memcpy(ptr, &imageSize, 4); ptr += 4;
++		memcpy(ptr, &__size_data, 4); ptr += 4;
++		if (data != NULL && __size_data > 0) {
++			memcpy(ptr, data, __size_data); ptr += __size_data;
++		}
++		if (useChecksum) {
++			checksumCalculator->addBuffer(buf, ptr-buf);
++			checksumCalculator->writeChecksum(ptr, checksumSize);
++		}
++		return;
++	}
++	buf = stream->alloc(8 + 4 + 4 + 4 + 4 + 4 + 4 + 4 + 4 + 4);
+ 	ptr = buf;
+ 	int tmp = OP_glCompressedTexSubImage2D;memcpy(ptr, &tmp, 4); ptr += 4;
+ 	memcpy(ptr, &totalSize, 4);  ptr += 4;
+@@ -744,17 +828,18 @@ void glCompressedTexSubImage2D_enc(void *self , GLenum target, GLint level, GLin
+ 		memcpy(ptr, &height, 4); ptr += 4;
+ 		memcpy(ptr, &format, 4); ptr += 4;
+ 		memcpy(ptr, &imageSize, 4); ptr += 4;
++		memcpy(ptr, &__size_data, 4); ptr += 4;
+ 
+ 	if (useChecksum) checksumCalculator->addBuffer(buf, ptr-buf);
+-	stream->flush();
+-	stream->writeFully(&__size_data,4);
+-	if (useChecksum) checksumCalculator->addBuffer(&__size_data,4);
+-	if (data != NULL) {
+-		stream->writeFully(data, __size_data);
++	if (data != NULL && __size_data > 0) {
++		stream->flush();
++		stream->writeFullyAsync(data, __size_data);
+ 		if (useChecksum) checksumCalculator->addBuffer(data, __size_data);
+ 	}
+-	buf = stream->alloc(checksumSize);
+-	if (useChecksum) checksumCalculator->writeChecksum(buf, checksumSize);
++	if (useChecksum) {
++		buf = stream->alloc(checksumSize);
++		checksumCalculator->writeChecksum(buf, checksumSize);
++	}
+ 
+ }
+ 
+@@ -3512,6 +3597,57 @@ void glTexImage2D_enc(void *self , GLenum target, GLint level, GLint internalfor
+ 	 const size_t sizeWithoutChecksum = 8 + 4 + 4 + 4 + 4 + 4 + 4 + 4 + 4 + __size_pixels + 1*4;
+ 	 const size_t checksumSize = checksumCalculator->checksumByteSize();
+ 	 const size_t totalSize = sizeWithoutChecksum + checksumSize;
++	bool contiguousPixels = (pixels == NULL);
++	if (pixels != NULL) {
++		GL2Encoder *gl2 = static_cast<GL2Encoder *>(self);
++		int bpp = 0, startOffset = 0, pixelRowSize = 0, totalRowSize = 0, skipRows = 0;
++		gl2->state()->getUnpackingOffsets2D(width, height, format, type,
++			&bpp, &startOffset, &pixelRowSize, &totalRowSize, &skipRows);
++		contiguousPixels = (startOffset == 0 && pixelRowSize == totalRowSize);
++	}
++	if (contiguousPixels && totalSize <= stream->idealAllocSize(1)) {
++		buf = stream->alloc(totalSize);
++		ptr = buf;
++		int tmp = OP_glTexImage2D;memcpy(ptr, &tmp, 4); ptr += 4;
++		memcpy(ptr, &totalSize, 4);  ptr += 4;
++		memcpy(ptr, &target, 4); ptr += 4;
++		memcpy(ptr, &level, 4); ptr += 4;
++		memcpy(ptr, &internalformat, 4); ptr += 4;
++		memcpy(ptr, &width, 4); ptr += 4;
++		memcpy(ptr, &height, 4); ptr += 4;
++		memcpy(ptr, &border, 4); ptr += 4;
++		memcpy(ptr, &format, 4); ptr += 4;
++		memcpy(ptr, &type, 4); ptr += 4;
++		memcpy(ptr, &__size_pixels, 4); ptr += 4;
++		if (pixels != NULL && __size_pixels > 0) {
++			memcpy(ptr, pixels, __size_pixels); ptr += __size_pixels;
++		}
++		if (useChecksum) {
++			checksumCalculator->addBuffer(buf, ptr-buf);
++			checksumCalculator->writeChecksum(ptr, checksumSize);
++		}
++		return;
++	}
++	if (contiguousPixels && !useChecksum) {
++		buf = stream->alloc(8 + 4 + 4 + 4 + 4 + 4 + 4 + 4 + 4 + 4);
++		ptr = buf;
++		int tmp = OP_glTexImage2D;memcpy(ptr, &tmp, 4); ptr += 4;
++		memcpy(ptr, &totalSize, 4);  ptr += 4;
++		memcpy(ptr, &target, 4); ptr += 4;
++		memcpy(ptr, &level, 4); ptr += 4;
++		memcpy(ptr, &internalformat, 4); ptr += 4;
++		memcpy(ptr, &width, 4); ptr += 4;
++		memcpy(ptr, &height, 4); ptr += 4;
++		memcpy(ptr, &border, 4); ptr += 4;
++		memcpy(ptr, &format, 4); ptr += 4;
++		memcpy(ptr, &type, 4); ptr += 4;
++		memcpy(ptr, &__size_pixels, 4); ptr += 4;
++		if (pixels != NULL && __size_pixels > 0) {
++			stream->flush();
++			stream->writeFullyAsync(pixels, __size_pixels);
++		}
++		return;
++	}
+ 	buf = stream->alloc(8 + 4 + 4 + 4 + 4 + 4 + 4 + 4 + 4);
+ 	ptr = buf;
+ 	int tmp = OP_glTexImage2D;memcpy(ptr, &tmp, 4); ptr += 4;
+@@ -3675,6 +3811,57 @@ void glTexSubImage2D_enc(void *self , GLenum target, GLint level, GLint xoffset,
+ 	 const size_t sizeWithoutChecksum = 8 + 4 + 4 + 4 + 4 + 4 + 4 + 4 + 4 + __size_pixels + 1*4;
+ 	 const size_t checksumSize = checksumCalculator->checksumByteSize();
+ 	 const size_t totalSize = sizeWithoutChecksum + checksumSize;
++	bool contiguousPixels = (pixels == NULL);
++	if (pixels != NULL) {
++		GL2Encoder *gl2 = static_cast<GL2Encoder *>(self);
++		int bpp = 0, startOffset = 0, pixelRowSize = 0, totalRowSize = 0, skipRows = 0;
++		gl2->state()->getUnpackingOffsets2D(width, height, format, type,
++			&bpp, &startOffset, &pixelRowSize, &totalRowSize, &skipRows);
++		contiguousPixels = (startOffset == 0 && pixelRowSize == totalRowSize);
++	}
++	if (contiguousPixels && totalSize <= stream->idealAllocSize(1)) {
++		buf = stream->alloc(totalSize);
++		ptr = buf;
++		int tmp = OP_glTexSubImage2D;memcpy(ptr, &tmp, 4); ptr += 4;
++		memcpy(ptr, &totalSize, 4);  ptr += 4;
++		memcpy(ptr, &target, 4); ptr += 4;
++		memcpy(ptr, &level, 4); ptr += 4;
++		memcpy(ptr, &xoffset, 4); ptr += 4;
++		memcpy(ptr, &yoffset, 4); ptr += 4;
++		memcpy(ptr, &width, 4); ptr += 4;
++		memcpy(ptr, &height, 4); ptr += 4;
++		memcpy(ptr, &format, 4); ptr += 4;
++		memcpy(ptr, &type, 4); ptr += 4;
++		memcpy(ptr, &__size_pixels, 4); ptr += 4;
++		if (pixels != NULL && __size_pixels > 0) {
++			memcpy(ptr, pixels, __size_pixels); ptr += __size_pixels;
++		}
++		if (useChecksum) {
++			checksumCalculator->addBuffer(buf, ptr-buf);
++			checksumCalculator->writeChecksum(ptr, checksumSize);
++		}
++		return;
++	}
++	if (contiguousPixels && !useChecksum) {
++		buf = stream->alloc(8 + 4 + 4 + 4 + 4 + 4 + 4 + 4 + 4 + 4);
++		ptr = buf;
++		int tmp = OP_glTexSubImage2D;memcpy(ptr, &tmp, 4); ptr += 4;
++		memcpy(ptr, &totalSize, 4);  ptr += 4;
++		memcpy(ptr, &target, 4); ptr += 4;
++		memcpy(ptr, &level, 4); ptr += 4;
++		memcpy(ptr, &xoffset, 4); ptr += 4;
++		memcpy(ptr, &yoffset, 4); ptr += 4;
++		memcpy(ptr, &width, 4); ptr += 4;
++		memcpy(ptr, &height, 4); ptr += 4;
++		memcpy(ptr, &format, 4); ptr += 4;
++		memcpy(ptr, &type, 4); ptr += 4;
++		memcpy(ptr, &__size_pixels, 4); ptr += 4;
++		if (pixels != NULL && __size_pixels > 0) {
++			stream->flush();
++			stream->writeFullyAsync(pixels, __size_pixels);
++		}
++		return;
++	}
+ 	buf = stream->alloc(8 + 4 + 4 + 4 + 4 + 4 + 4 + 4 + 4);
+ 	ptr = buf;
+ 	int tmp = OP_glTexSubImage2D;memcpy(ptr, &tmp, 4); ptr += 4;
+@@ -7235,6 +7422,34 @@ uint64_t glFenceSyncAEMU_enc(void *self , GLenum condition, GLbitfield flags)
+ 	return retval;
+ }
+ 
++void glFenceSyncAsyncAEMU_enc(void *self , GLenum condition, GLbitfield flags, uint64_t guestSync)
++{
++	ENCODER_DEBUG_LOG("glFenceSyncAsyncAEMU(condition:0x%08x, flags:0x%08x, guestSync:0x%016lx)", condition, flags, guestSync);
++	AEMU_SCOPED_TRACE("glFenceSyncAsyncAEMU encode");
++
++	gl2_encoder_context_t *ctx = (gl2_encoder_context_t *)self;
++	IOStream *stream = ctx->m_stream;
++	gfxstream::guest::ChecksumCalculator *checksumCalculator = ctx->m_checksumCalculator;
++	bool useChecksum = checksumCalculator->getVersion() > 0;
++
++	 unsigned char *ptr;
++	 unsigned char *buf;
++	 const size_t sizeWithoutChecksum = 8 + 4 + 4 + 8;
++	 const size_t checksumSize = checksumCalculator->checksumByteSize();
++	 const size_t totalSize = sizeWithoutChecksum + checksumSize;
++	buf = stream->alloc(totalSize);
++	ptr = buf;
++	int tmp = OP_glFenceSyncAsyncAEMU;memcpy(ptr, &tmp, 4); ptr += 4;
++	memcpy(ptr, &totalSize, 4);  ptr += 4;
++
++		memcpy(ptr, &condition, 4); ptr += 4;
++		memcpy(ptr, &flags, 4); ptr += 4;
++		memcpy(ptr, &guestSync, 8); ptr += 8;
++
++	if (useChecksum) checksumCalculator->addBuffer(buf, ptr-buf);
++	if (useChecksum) checksumCalculator->writeChecksum(ptr, checksumSize); ptr += checksumSize;
++}
++
+ GLenum glClientWaitSyncAEMU_enc(void *self , uint64_t wait_on, GLbitfield flags, GLuint64 timeout)
+ {
+ 	ENCODER_DEBUG_LOG("glClientWaitSyncAEMU(wait_on:0x%016lx, flags:0x%08x, timeout:0x%016lx)", wait_on, flags, timeout);
+@@ -12128,7 +12343,28 @@ void glUnmapBufferAsyncAEMU_enc(void *self , GLenum target, GLintptr offset, GLs
+ 	 const size_t sizeWithoutChecksum = 8 + 4 + 4 + 4 + 4 + __size_guest_buffer + __size_out_res + 2*4;
+ 	 const size_t checksumSize = checksumCalculator->checksumByteSize();
+ 	 const size_t totalSize = sizeWithoutChecksum + checksumSize;
+-	buf = stream->alloc(8 + 4 + 4 + 4 + 4);
++	if (totalSize <= stream->idealAllocSize(1)) {
++		buf = stream->alloc(totalSize);
++		ptr = buf;
++		int tmp = OP_glUnmapBufferAsyncAEMU;memcpy(ptr, &tmp, 4); ptr += 4;
++		memcpy(ptr, &totalSize, 4);  ptr += 4;
++		memcpy(ptr, &target, 4); ptr += 4;
++		memcpy(ptr, &offset, 4); ptr += 4;
++		memcpy(ptr, &length, 4); ptr += 4;
++		memcpy(ptr, &access, 4); ptr += 4;
++		memcpy(ptr, &__size_guest_buffer, 4); ptr += 4;
++		if (guest_buffer != NULL && __size_guest_buffer > 0) {
++			memcpy(ptr, guest_buffer, __size_guest_buffer); ptr += __size_guest_buffer;
++		}
++		memcpy(ptr, &__size_out_res, 4); ptr += 4;
++		memcpy(ptr, out_res, __size_out_res); ptr += __size_out_res;
++		if (useChecksum) {
++			checksumCalculator->addBuffer(buf, ptr-buf);
++			checksumCalculator->writeChecksum(ptr, checksumSize);
++		}
++		return;
++	}
++	buf = stream->alloc(8 + 4 + 4 + 4 + 4 + 4);
+ 	ptr = buf;
+ 	int tmp = OP_glUnmapBufferAsyncAEMU;memcpy(ptr, &tmp, 4); ptr += 4;
+ 	memcpy(ptr, &totalSize, 4);  ptr += 4;
+@@ -12137,23 +12373,23 @@ void glUnmapBufferAsyncAEMU_enc(void *self , GLenum target, GLintptr offset, GLs
+ 		memcpy(ptr, &offset, 4); ptr += 4;
+ 		memcpy(ptr, &length, 4); ptr += 4;
+ 		memcpy(ptr, &access, 4); ptr += 4;
++		memcpy(ptr, &__size_guest_buffer, 4); ptr += 4;
+ 
+ 	if (useChecksum) checksumCalculator->addBuffer(buf, ptr-buf);
+-	stream->flush();
+-	stream->writeFully(&__size_guest_buffer,4);
+-	if (useChecksum) checksumCalculator->addBuffer(&__size_guest_buffer,4);
+-	if (guest_buffer != NULL) {
+-		stream->writeFully(guest_buffer, __size_guest_buffer);
++	if (guest_buffer != NULL && __size_guest_buffer > 0) {
++		stream->flush();
++		stream->writeFullyAsync(guest_buffer, __size_guest_buffer);
+ 		if (useChecksum) checksumCalculator->addBuffer(guest_buffer, __size_guest_buffer);
+ 	}
+-	buf = stream->alloc(__size_out_res + 1*4);
++	buf = stream->alloc(__size_out_res + 1*4 + checksumSize);
+ 	ptr = buf;
+ 	memcpy(ptr, &__size_out_res, 4); ptr += 4;
+ 	memcpy(ptr, out_res, __size_out_res);ptr += __size_out_res;
+ 
+-	if (useChecksum) checksumCalculator->addBuffer(buf, ptr-buf);
+-	buf = stream->alloc(checksumSize);
+-	if (useChecksum) checksumCalculator->writeChecksum(buf, checksumSize);
++	if (useChecksum) {
++		checksumCalculator->addBuffer(buf, ptr-buf);
++		checksumCalculator->writeChecksum(ptr, checksumSize);
++	}
+ 
+ }
+ 
+@@ -12173,7 +12409,26 @@ void glFlushMappedBufferRangeAEMU2_enc(void *self , GLenum target, GLintptr offs
+ 	 const size_t sizeWithoutChecksum = 8 + 4 + 4 + 4 + 4 + __size_guest_buffer + 1*4;
+ 	 const size_t checksumSize = checksumCalculator->checksumByteSize();
+ 	 const size_t totalSize = sizeWithoutChecksum + checksumSize;
+-	buf = stream->alloc(8 + 4 + 4 + 4 + 4);
++	if (totalSize <= stream->idealAllocSize(1)) {
++		buf = stream->alloc(totalSize);
++		ptr = buf;
++		int tmp = OP_glFlushMappedBufferRangeAEMU2;memcpy(ptr, &tmp, 4); ptr += 4;
++		memcpy(ptr, &totalSize, 4);  ptr += 4;
++		memcpy(ptr, &target, 4); ptr += 4;
++		memcpy(ptr, &offset, 4); ptr += 4;
++		memcpy(ptr, &length, 4); ptr += 4;
++		memcpy(ptr, &access, 4); ptr += 4;
++		memcpy(ptr, &__size_guest_buffer, 4); ptr += 4;
++		if (guest_buffer != NULL && __size_guest_buffer > 0) {
++			memcpy(ptr, guest_buffer, __size_guest_buffer); ptr += __size_guest_buffer;
++		}
++		if (useChecksum) {
++			checksumCalculator->addBuffer(buf, ptr-buf);
++			checksumCalculator->writeChecksum(ptr, checksumSize);
++		}
++		return;
++	}
++	buf = stream->alloc(8 + 4 + 4 + 4 + 4 + 4);
+ 	ptr = buf;
+ 	int tmp = OP_glFlushMappedBufferRangeAEMU2;memcpy(ptr, &tmp, 4); ptr += 4;
+ 	memcpy(ptr, &totalSize, 4);  ptr += 4;
+@@ -12182,17 +12437,18 @@ void glFlushMappedBufferRangeAEMU2_enc(void *self , GLenum target, GLintptr offs
+ 		memcpy(ptr, &offset, 4); ptr += 4;
+ 		memcpy(ptr, &length, 4); ptr += 4;
+ 		memcpy(ptr, &access, 4); ptr += 4;
++		memcpy(ptr, &__size_guest_buffer, 4); ptr += 4;
+ 
+ 	if (useChecksum) checksumCalculator->addBuffer(buf, ptr-buf);
+-	stream->flush();
+-	stream->writeFully(&__size_guest_buffer,4);
+-	if (useChecksum) checksumCalculator->addBuffer(&__size_guest_buffer,4);
+-	if (guest_buffer != NULL) {
+-		stream->writeFully(guest_buffer, __size_guest_buffer);
++	if (guest_buffer != NULL && __size_guest_buffer > 0) {
++		stream->flush();
++		stream->writeFullyAsync(guest_buffer, __size_guest_buffer);
+ 		if (useChecksum) checksumCalculator->addBuffer(guest_buffer, __size_guest_buffer);
+ 	}
+-	buf = stream->alloc(checksumSize);
+-	if (useChecksum) checksumCalculator->writeChecksum(buf, checksumSize);
++	if (checksumSize > 0) {
++		buf = stream->alloc(checksumSize);
++		if (useChecksum) checksumCalculator->writeChecksum(buf, checksumSize);
++	}
+ 
+ }
+ 
+@@ -12893,6 +13149,7 @@ gl2_encoder_context_t::gl2_encoder_context_t(IOStream *stream, ChecksumCalculato
+ 	this->glIsSync = (glIsSync_client_proc_t) &enc_unsupported;
+ 	this->glGetSynciv = (glGetSynciv_client_proc_t) &enc_unsupported;
+ 	this->glFenceSyncAEMU = &glFenceSyncAEMU_enc;
++	this->glFenceSyncAsyncAEMU = &glFenceSyncAsyncAEMU_enc;
+ 	this->glClientWaitSyncAEMU = &glClientWaitSyncAEMU_enc;
+ 	this->glWaitSyncAEMU = &glWaitSyncAEMU_enc;
+ 	this->glDeleteSyncAEMU = &glDeleteSyncAEMU_enc;
+diff --git a/guest/GLESv2_enc/gl2_opcodes.h b/guest/GLESv2_enc/gl2_opcodes.h
+index 4bac353..0e73316 100644
+--- a/guest/GLESv2_enc/gl2_opcodes.h
++++ b/guest/GLESv2_enc/gl2_opcodes.h
+@@ -456,7 +456,8 @@
+ #define OP_glBlendFuncSeparateiEXT 					2484
+ #define OP_glColorMaskiEXT 					2485
+ #define OP_glIsEnablediEXT 					2486
+-#define OP_last 					2487
++#define OP_glFenceSyncAsyncAEMU 					2487
++#define OP_last 					2488
+ 
+ 
+ #endif
+diff --git a/guest/OpenglCodecCommon/GLClientState.cpp b/guest/OpenglCodecCommon/GLClientState.cpp
+index 931c9b4..82e01cf 100644
+--- a/guest/OpenglCodecCommon/GLClientState.cpp
++++ b/guest/OpenglCodecCommon/GLClientState.cpp
+@@ -295,7 +295,6 @@ void GLClientState::setVertexArrayObject(GLuint name) {
+     }
+ 
+     if (name && m_currVaoState.vaoId() == name) {
+-        GFXSTREAM_ERROR("set vao to self, no-op (%u)", name);
+         return;
+     }
+ 
+diff --git a/guest/OpenglCodecCommon/GLSharedGroup.cpp b/guest/OpenglCodecCommon/GLSharedGroup.cpp
+index 4487f55..8c6c1f8 100644
+--- a/guest/OpenglCodecCommon/GLSharedGroup.cpp
++++ b/guest/OpenglCodecCommon/GLSharedGroup.cpp
+@@ -279,8 +279,10 @@ AttribValidationInfo ProgramData::compileAttribValidationInfo(bool* error) const
+ GLSharedGroup::GLSharedGroup() { }
+ 
+ GLSharedGroup::~GLSharedGroup() {
+-    m_buffers.clear();
+-    m_programs.clear();
++    for (GLuint i = 0; i < kFastBufferLimit; ++i) {
++        delete m_fastBuffers[i];
++        m_fastBuffers[i] = nullptr;
++    }
+     clearObjectMap(m_buffers);
+     clearObjectMap(m_programs);
+     clearObjectMap(m_shaders);
+@@ -300,7 +302,7 @@ BufferData* GLSharedGroup::getBufferData(GLuint bufferId) {
+ 
+     AutoLock<Lock> _lock(m_lock);
+ 
+-    return findObjectOrDefault(m_buffers, bufferId);
++    return findBufferLocked(bufferId);
+ }
+ 
+ SharedTextureDataMap* GLSharedGroup::getTextureData() {
+@@ -319,31 +321,49 @@ void GLSharedGroup::addBufferData(GLuint bufferId, GLsizeiptr size, const void*
+ 
+     AutoLock<Lock> _lock(m_lock);
+ 
+-    m_buffers[bufferId] = new BufferData(size, data);
++    if (BufferData* existing = findBufferLocked(bufferId)) {
++        delete existing;
++    }
++    setBufferLocked(bufferId, new BufferData(size, data));
+ }
+ 
+ void GLSharedGroup::updateBufferData(GLuint bufferId, GLsizeiptr size, const void* data) {
+ 
+     AutoLock<Lock> _lock(m_lock);
+ 
+-    BufferData* currentBuffer = findObjectOrDefault(m_buffers, bufferId);
++    BufferData* currentBuffer = findBufferLocked(bufferId);
+ 
+-    if (currentBuffer) delete currentBuffer;
++    if (currentBuffer) {
++        currentBuffer->m_size = size;
++        currentBuffer->m_mapped = false;
++        currentBuffer->m_mappedAccess = 0;
++        currentBuffer->m_mappedOffset = 0;
++        currentBuffer->m_mappedLength = 0;
++        if (size > static_cast<GLsizeiptr>(currentBuffer->m_fixedBuffer.size())) {
++            currentBuffer->m_fixedBuffer.resize(size);
++        }
++        if (data && size > 0) {
++            memcpy(currentBuffer->m_fixedBuffer.data(), data, size);
++        }
++        currentBuffer->m_indexRangeCache.clear();
++        return;
++    }
+ 
+-    m_buffers[bufferId] = new BufferData(size, data);
++    setBufferLocked(bufferId, new BufferData(size, data));
+ }
+ 
+ void GLSharedGroup::setBufferUsage(GLuint bufferId, GLenum usage) {
+ 
+     AutoLock<Lock> _lock(m_lock);
+ 
+-    BufferData* data = findObjectOrDefault(m_buffers, bufferId);
++    BufferData* data = findBufferLocked(bufferId);
+ 
+     if (data) data->m_usage = usage;
+ }
+ 
+ void GLSharedGroup::setBufferMapped(GLuint bufferId, bool mapped) {
+-    BufferData* buf = findObjectOrDefault(m_buffers, bufferId);
++    AutoLock<Lock> _lock(m_lock);
++    BufferData* buf = findBufferLocked(bufferId);
+ 
+     if (!buf) return;
+ 
+@@ -351,7 +371,8 @@ void GLSharedGroup::setBufferMapped(GLuint bufferId, bool mapped) {
+ }
+ 
+ GLenum GLSharedGroup::getBufferUsage(GLuint bufferId) {
+-    BufferData* buf = findObjectOrDefault(m_buffers, bufferId);
++    AutoLock<Lock> _lock(m_lock);
++    BufferData* buf = findBufferLocked(bufferId);
+ 
+     if (!buf) return 0;
+ 
+@@ -359,7 +380,8 @@ GLenum GLSharedGroup::getBufferUsage(GLuint bufferId) {
+ }
+ 
+ bool GLSharedGroup::isBufferMapped(GLuint bufferId) {
+-    BufferData* buf = findObjectOrDefault(m_buffers, bufferId);
++    AutoLock<Lock> _lock(m_lock);
++    BufferData* buf = findBufferLocked(bufferId);
+ 
+     if (!buf) return false;
+ 
+@@ -370,7 +392,7 @@ GLenum GLSharedGroup::subUpdateBufferData(GLuint bufferId, GLintptr offset, GLsi
+ 
+     AutoLock<Lock> _lock(m_lock);
+ 
+-    BufferData* buf = findObjectOrDefault(m_buffers, bufferId);
++    BufferData* buf = findBufferLocked(bufferId);
+ 
+     if ((!buf) || (buf->m_size < offset+size) || (offset < 0) || (size<0)) {
+         return GL_INVALID_VALUE;
+@@ -386,10 +408,14 @@ void GLSharedGroup::deleteBufferData(GLuint bufferId) {
+ 
+     AutoLock<Lock> _lock(m_lock);
+ 
+-    BufferData* buf = findObjectOrDefault(m_buffers, bufferId);
++    BufferData* buf = findBufferLocked(bufferId);
+     if (buf) {
+         delete buf;
+-        m_buffers.erase(bufferId);
++        if (bufferId < kFastBufferLimit) {
++            m_fastBuffers[bufferId] = nullptr;
++        } else {
++            m_buffers.erase(bufferId);
++        }
+     }
+ }
+ 
+diff --git a/guest/OpenglCodecCommon/include/gfxstream/guest/GLClientState.h b/guest/OpenglCodecCommon/include/gfxstream/guest/GLClientState.h
+index d0ec825..0ae171c 100644
+--- a/guest/OpenglCodecCommon/include/gfxstream/guest/GLClientState.h
++++ b/guest/OpenglCodecCommon/include/gfxstream/guest/GLClientState.h
+@@ -256,6 +256,9 @@ public:
+     // Vertex array objects and vertex attributes
+     void addVertexArrayObjects(GLsizei n, GLuint* arrays);
+     void removeVertexArrayObjects(GLsizei n, const GLuint* arrays);
++    std::vector<GLuint>& vaoIdPool() { return m_vaoIdPool; }
++    bool vaoPoolUsed() const { return m_vaoPoolUsed; }
++    void markVaoPoolUsed() { m_vaoPoolUsed = true; }
+     void addVertexArrayObject(GLuint name);
+     void removeVertexArrayObject(GLuint name);
+     void setVertexArrayObject(GLuint vao);
+@@ -720,6 +723,8 @@ private:
+         GLenum readFboCheckStatus;
+     };
+     FboState mFboState;
++    std::vector<GLuint> m_vaoIdPool;
++    bool m_vaoPoolUsed = false;
+     void addFreshFramebuffer(GLuint name);
+     FboProps& boundFboProps(GLenum target);
+     const FboProps& boundFboProps_const(GLenum target) const;
+diff --git a/guest/OpenglCodecCommon/include/gfxstream/guest/GLSharedGroup.h b/guest/OpenglCodecCommon/include/gfxstream/guest/GLSharedGroup.h
+index 9220035..5d0cf20 100644
+--- a/guest/OpenglCodecCommon/include/gfxstream/guest/GLSharedGroup.h
++++ b/guest/OpenglCodecCommon/include/gfxstream/guest/GLSharedGroup.h
+@@ -168,13 +168,31 @@ public:
+ class GLSharedGroup {
+ private:
+     SharedTextureDataMap m_textureRecs;
++    static constexpr GLuint kFastBufferLimit = 4096;
+     std::map<GLuint, BufferData*> m_buffers;
++    BufferData* m_fastBuffers[kFastBufferLimit] = {};
++    BufferData* findBufferLocked(GLuint bufferId) const {
++        if (bufferId < kFastBufferLimit) {
++            return m_fastBuffers[bufferId];
++        }
++        auto it = m_buffers.find(bufferId);
++        return (it != m_buffers.end()) ? it->second : nullptr;
++    }
++    void setBufferLocked(GLuint bufferId, BufferData* data) {
++        if (bufferId < kFastBufferLimit) {
++            m_fastBuffers[bufferId] = data;
++        } else {
++            m_buffers[bufferId] = data;
++        }
++    }
+     std::map<GLuint, ProgramData*> m_programs;
+     std::map<GLuint, ShaderData*> m_shaders;
+     std::map<uint32_t, ShaderProgramData*> m_shaderPrograms;
+     std::map<GLuint, uint32_t> m_shaderProgramIdMap;
+     RenderbufferInfo m_renderbufferInfo;
+     SamplerInfo m_samplerInfo;
++    std::vector<GLuint> m_bufferIdPool;
++    bool m_bufferPoolUsed = false;
+ 
+     Lock m_lock;
+ 
+@@ -200,6 +218,27 @@ public:
+     bool    isBufferMapped(GLuint bufferId);
+     GLenum  subUpdateBufferData(GLuint bufferId, GLintptr offset, GLsizeiptr size, const void* data);
+     void    deleteBufferData(GLuint);
++    bool    takePooledBufferIds(GLsizei n, GLuint* out) {
++        AutoLock lock(m_lock);
++        m_bufferPoolUsed = true;
++        if (static_cast<size_t>(n) > m_bufferIdPool.size()) {
++            return false;
++        }
++        for (GLsizei i = 0; i < n; ++i) {
++            out[i] = m_bufferIdPool.back();
++            m_bufferIdPool.pop_back();
++        }
++        return true;
++    }
++    void    pushPooledBufferIds(const GLuint* ids, GLsizei count) {
++        AutoLock lock(m_lock);
++        m_bufferPoolUsed = true;
++        m_bufferIdPool.insert(m_bufferIdPool.end(), ids, ids + count);
++    }
++    bool    shouldRefillBufferIdPool(size_t lowWater) {
++        AutoLock lock(m_lock);
++        return m_bufferPoolUsed && m_bufferIdPool.size() < lowWater;
++    }
+ 
+     bool    isProgram(GLuint program);
+     bool    isProgramInitialized(GLuint program);
+diff --git a/guest/OpenglSystemCommon/HostConnection.cpp b/guest/OpenglSystemCommon/HostConnection.cpp
+index 18d4721..51cbfd0 100644
+--- a/guest/OpenglSystemCommon/HostConnection.cpp
++++ b/guest/OpenglSystemCommon/HostConnection.cpp
+@@ -15,7 +15,9 @@
+ */
+ #include "HostConnection.h"
+ 
++#ifndef GFXSTREAM_KUMQUAT_ONLY
+ #include "GoldfishAddressSpaceStream.h"
++#endif
+ #include "VirtioGpuAddressSpaceStream.h"
+ #include "aemu/base/threads/AndroidThread.h"
+ #if defined(__ANDROID__)
+@@ -57,10 +59,12 @@ public:
+ #include <unistd.h>
+ 
+ #include "ProcessPipe.h"
++#ifndef GFXSTREAM_KUMQUAT_ONLY
+ #include "QemuPipeStream.h"
++#include "VirtioGpuPipeStream.h"
++#endif
+ #include "ThreadInfo.h"
+ #include "VirtGpu.h"
+-#include "VirtioGpuPipeStream.h"
+ 
+ #if defined(__linux__) || defined(__ANDROID__)
+ #include <fstream>
+@@ -71,7 +75,8 @@ public:
+ #define STREAM_BUFFER_SIZE  (4*1024*1024)
+ 
+ static HostConnectionType getConnectionTypeFromProperty(enum VirtGpuCapset capset) {
+-#if defined(__Fuchsia__) || defined(LINUX_GUEST_BUILD)
++#if defined(__Fuchsia__) || defined(LINUX_GUEST_BUILD) || defined(GFXSTREAM_KUMQUAT_ONLY)
++    (void)capset;
+     return HOST_CONNECTION_VIRTIO_GPU_ADDRESS_SPACE;
+ #else
+     std::string transport;
+@@ -154,6 +159,7 @@ std::unique_ptr<HostConnection> HostConnection::connect(enum VirtGpuCapset capse
+     con->m_connectionType = connType;
+ 
+     switch (connType) {
++#ifndef GFXSTREAM_KUMQUAT_ONLY
+         case HOST_CONNECTION_ADDRESS_SPACE: {
+ #if defined(__ANDROID__)
+             auto stream = createGoldfishAddressSpaceStream(STREAM_BUFFER_SIZE);
+@@ -201,12 +207,23 @@ std::unique_ptr<HostConnection> HostConnection::connect(enum VirtGpuCapset capse
+             con->m_rendernodeFd = rendernodeFd;
+             break;
+         }
++#endif  // !GFXSTREAM_KUMQUAT_ONLY
+         case HOST_CONNECTION_VIRTIO_GPU_ADDRESS_SPACE: {
++#ifdef GFXSTREAM_KUMQUAT_ONLY
++            const enum VirtGpuCapset actualCapset =
++                (capset == kCapsetNone) ? kCapsetGfxStreamGles : capset;
++#else
+             // Use kCapsetGfxStreamVulkan for now, Ranchu HWC needs to be modified to pass in
+             // right capset.
+-            auto device = VirtGpuDevice::getInstance(kCapsetGfxStreamVulkan);
++            const enum VirtGpuCapset actualCapset = kCapsetGfxStreamVulkan;
++#endif
++            auto device = VirtGpuDevice::getInstance(actualCapset);
++            if (!device) {
++                GFXSTREAM_ERROR("Failed to get VirtGpuDevice instance.");
++                return nullptr;
++            }
+             auto deviceHandle = device->getDeviceHandle();
+-            auto stream = createVirtioGpuAddressSpaceStream(kCapsetGfxStreamVulkan);
++            auto stream = createVirtioGpuAddressSpaceStream(actualCapset);
+             if (!stream) {
+                 GFXSTREAM_ERROR("Failed to create virtgpu AddressSpaceStream.");
+                 return nullptr;
+@@ -299,7 +316,9 @@ GLEncoder *HostConnection::glEncoder()
+ {
+     if (!m_glEnc) {
+         m_glEnc = std::make_unique<GLEncoder>(m_stream, &m_checksumHelper);
++#ifndef GFXSTREAM_KUMQUAT_ONLY
+         m_glEnc->setContextAccessor(s_getGLContext);
++#endif
+     }
+     return m_glEnc.get();
+ }
+@@ -308,7 +327,9 @@ GL2Encoder *HostConnection::gl2Encoder()
+ {
+     if (!m_gl2Enc) {
+         m_gl2Enc = std::make_unique<GL2Encoder>(m_stream, &m_checksumHelper);
++#ifndef GFXSTREAM_KUMQUAT_ONLY
+         m_gl2Enc->setContextAccessor(s_getGL2Context);
++#endif
+         m_gl2Enc->setNoHostError(m_noHostError);
+         m_gl2Enc->setDrawCallFlushInterval(
+             getDrawCallFlushIntervalFromProperty());
+diff --git a/guest/OpenglSystemCommon/ProcessPipe.cpp b/guest/OpenglSystemCommon/ProcessPipe.cpp
+index ac195a9..18626de 100644
+--- a/guest/OpenglSystemCommon/ProcessPipe.cpp
++++ b/guest/OpenglSystemCommon/ProcessPipe.cpp
+@@ -21,7 +21,7 @@
+ 
+ #include "HostConnection.h"
+ 
+-#ifndef __Fuchsia__
++#if !defined(__Fuchsia__) && !defined(GFXSTREAM_KUMQUAT_ONLY)
+ #include <qemu_pipe_bp.h>
+ 
+ #include "QemuPipeStream.h"
+@@ -32,7 +32,7 @@ static QemuPipeStream* sQemuPipeStream = nullptr;
+ static VirtioGpuPipeStream* sVirtioGpuPipeStream = nullptr;
+ static int sStreamHandle = -1;
+ 
+-#endif  // !__Fuchsia__
++#endif  // !__Fuchsia__ && !GFXSTREAM_KUMQUAT_ONLY
+ // sProcUID is a unique ID per process assigned by the host.
+ // It is different from getpid().
+ static uint64_t           sProcUID = 0;
+@@ -53,6 +53,11 @@ static void processPipeDoInit(uint32_t noRenderControlEnc) {
+     // Note: sProcUID is not initialized.
+     GFXSTREAM_ERROR("Fuchsia: requires noRenderControlEnc");
+     abort();
++#elif defined(GFXSTREAM_KUMQUAT_ONLY)
++    // Kumquat ASG contexts do not use a secondary process pipe; host
++    // rcSetPuid ignores kInvalidPUID ((uint64_t)-1) and tracks resources by
++    // virtio-gpu context lifetime.
++    sProcUID = static_cast<uint64_t>(-1);
+ #else
+     switch (sConnType) {
+         // TODO: Move those over too
+@@ -73,9 +78,11 @@ static void processPipeDoInit(uint32_t noRenderControlEnc) {
+ 
+ bool processPipeInit(int streamHandle, HostConnectionType connType, uint32_t noRenderControlEnc) {
+     sConnType = connType;
+-#ifndef __Fuchsia__
++#if !defined(__Fuchsia__) && !defined(GFXSTREAM_KUMQUAT_ONLY)
+     sStreamHandle = streamHandle;
+-#endif // !__Fuchsia
++#else
++    (void)streamHandle;
++#endif
+ 
+     {
+         std::lock_guard<std::mutex> lock(sNeedInitMutex);
+@@ -88,7 +95,7 @@ bool processPipeInit(int streamHandle, HostConnectionType connType, uint32_t noR
+                 return true;
+             }
+ 
+-#ifndef __Fuchsia__
++#if !defined(__Fuchsia__) && !defined(GFXSTREAM_KUMQUAT_ONLY)
+             if (!sQemuPipeStream && !sVirtioGpuPipeStream) {
+                 return false;
+             }
+diff --git a/guest/egl/egl.cpp b/guest/egl/egl.cpp
+index fe7183e..e18d44f 100644
+--- a/guest/egl/egl.cpp
++++ b/guest/egl/egl.cpp
+@@ -18,11 +18,16 @@
+ #include <assert.h>
+ 
+ #include <poll.h>
++#ifndef GFXSTREAM_KUMQUAT_ONLY
+ #include <qemu_pipe_bp.h>
+-#include <time.h>
+ #include <xf86drm.h>
++#endif
++#include <time.h>
+ 
++#include <algorithm>
+ #include <atomic>
++#include <climits>
++#include <cerrno>
+ #include <vector>
+ 
+ #ifdef __ANDROID__
+@@ -47,7 +52,9 @@
+ #include "gfxstream/common/logging.h"
+ #include "gfxstream/guest/GLClientState.h"
+ #include "gfxstream/guest/GLSharedGroup.h"
++#ifndef GFXSTREAM_KUMQUAT_ONLY
+ #include "gfxstream/guest/goldfish_sync.h"
++#endif
+ 
+ using gfxstream::guest::GLClientState;
+ using gfxstream::guest::getCurrentThreadId;
+@@ -230,18 +237,22 @@ EGLContext_t::EGLContext_t(EGLDisplay dpy, EGLConfig config, EGLContext_t* share
+ };
+ 
+ int EGLContext_t::getGoldfishSyncFd() {
++#ifndef GFXSTREAM_KUMQUAT_ONLY
+     if (goldfishSyncFd < 0) {
+         goldfishSyncFd = goldfish_sync_open();
+     }
++#endif
+     return goldfishSyncFd;
+ }
+ 
+ EGLContext_t::~EGLContext_t()
+ {
++#ifndef GFXSTREAM_KUMQUAT_ONLY
+     if (goldfishSyncFd > 0) {
+         goldfish_sync_close(goldfishSyncFd);
+         goldfishSyncFd = -1;
+     }
++#endif
+     assert(dpy == (EGLDisplay)&s_display);
+     s_display.onDestroyContext((EGLContext)this);
+     delete clientState;
+@@ -441,6 +452,7 @@ private:
+ 
+     EGLNativeWindowType nativeWindow;
+     EGLClientBuffer     buffer;
++    int                 pendingAcquireFenceFd;
+     bool collectingTimestamps;
+ };
+ 
+@@ -450,6 +462,7 @@ egl_window_surface_t::egl_window_surface_t (
+ :   egl_surface_t(dpy, config, surfType),
+     nativeWindow(window),
+     buffer(NULL),
++    pendingAcquireFenceFd(-1),
+     collectingTimestamps(false)
+ {
+ }
+@@ -531,6 +544,12 @@ egl_window_surface_t* egl_window_surface_t::create(
+ 
+ egl_window_surface_t::~egl_window_surface_t() {
+     DEFINE_HOST_CONNECTION;
++    if (pendingAcquireFenceFd >= 0 && hostCon) {
++        auto* syncHelper = hostCon->syncHelper();
++        syncHelper->wait(pendingAcquireFenceFd, -1);
++        syncHelper->close(pendingAcquireFenceFd);
++        pendingAcquireFenceFd = -1;
++    }
+     if (rcSurface && rcEnc) {
+         rcEnc->rcDestroyWindowSurface(rcEnc, rcSurface);
+     }
+@@ -573,6 +592,7 @@ static uint64_t createNativeSync(EGLenum type,
+                            &sync_handle,
+                            &thread_handle);
+ 
++#ifndef GFXSTREAM_KUMQUAT_ONLY
+     if (type == EGL_SYNC_NATIVE_FENCE_ANDROID && fd_in < 0) {
+         int queue_work_err =
+             goldfish_sync_queue_work(
+@@ -586,6 +606,10 @@ static uint64_t createNativeSync(EGLenum type,
+         DPRINT("got native fence fd=%d queue_work_err=%d",
+                *fd_out, queue_work_err);
+     }
++#else
++    (void)fd_in;
++    (void)fd_out;
++#endif
+ 
+     return sync_handle;
+ }
+@@ -608,8 +632,15 @@ static uint64_t createNativeSync_virtioGpu(
+     int* fd_out) {
+     DEFINE_HOST_CONNECTION;
+ 
+-    uint64_t sync_handle;
+-    uint64_t thread_handle;
++    uint64_t sync_handle = 0;
++    uint64_t thread_handle = 0;
++
++    if (type == EGL_SYNC_NATIVE_FENCE_ANDROID && fd_in >= 0) {
++        // Per EGL_ANDROID_native_fence_sync, EGL takes ownership of fd_in.
++        // Do not allocate an unrelated host sync object.
++        *fd_out = fd_in;
++        return 0;
++    }
+ 
+     EGLint* actual_attribs =
+         (EGLint*)(num_actual_attribs == 0 ? NULL : attrib_list);
+@@ -622,19 +653,12 @@ static uint64_t createNativeSync_virtioGpu(
+                            &sync_handle,
+                            &thread_handle);
+ 
+-    if (type == EGL_SYNC_NATIVE_FENCE_ANDROID && fd_in >= 0) {
+-        // Import fence fd; dup and close
+-        int importedFd = dup(fd_in);
+-        if (importedFd < 0) {
+-            GFXSTREAM_ERROR("Failed to dup imported fd. original: %d errno %d", fd_in, errno);
+-        }
+-
+-        *fd_out = importedFd;
+-
+-        if (close(fd_in)) {
+-            GFXSTREAM_ERROR("Failed to close imported fd. original: %d errno %d", fd_in, errno);
++    if (type == EGL_SYNC_NATIVE_FENCE_ANDROID && fd_in < 0) {
++        if (sync_handle == 0 && thread_handle == 0) {
++            // Host native fence was already signaled and auto-destroyed.
++            *fd_out = -1;
++            return 0;
+         }
+-    } else if (type == EGL_SYNC_NATIVE_FENCE_ANDROID && fd_in < 0) {
+         // Export fence fd
+         struct VirtGpuExecBuffer exec = { };
+         struct gfxstreamCreateExportSync exportSync = { };
+@@ -645,15 +669,18 @@ static uint64_t createNativeSync_virtioGpu(
+         VirtGpuDevice* instance = VirtGpuDevice::getInstance();
+         exec.command = static_cast<void*>(&exportSync);
+         exec.command_size = sizeof(exportSync);
+-        exec.flags = kFenceOut;
++        exec.flags = (thread_handle == 1)
++                         ? (kFenceOut | kRingIdx | kShareableOut)
++                         : (kFenceOut | kRingIdx);
+         if (instance->execBuffer(exec, /*blob=*/nullptr)) {
+             GFXSTREAM_ERROR("Failed to execbuffer to create sync.");
++            *fd_out = -1;
+             return 0;
+         }
+-        *fd_out = exec.handle.osHandle
++        *fd_out = static_cast<int>(exec.handle.osHandle);
+ 
+-        DPRINT("virtio-gpu: got native fence fd=%d queue_work_err=%d",
+-               *fd_out, queue_work_err);
++        DPRINT("virtio-gpu: got native fence fd=%d thread_handle=%llu",
++               *fd_out, (unsigned long long)thread_handle);
+     }
+ 
+     return sync_handle;
+@@ -699,7 +726,7 @@ static FrameTracingState sFrameTracingState;
+ 
+ static void sFlushBufferAndCreateFence(
+     HostConnection*, ExtendedRCEncoderContext* rcEnc, uint32_t rcSurface, uint32_t frameNumber, int* presentFenceFd) {
+-#ifdef __ANDROID__
++#if defined(__ANDROID__) && !defined(GFXSTREAM_KUMQUAT_ONLY)
+     atrace_int(ATRACE_TAG_GRAPHICS, "gfxstreamFrameNumber", (int32_t)frameNumber);
+ #endif
+ 
+@@ -749,8 +776,37 @@ EGLBoolean egl_window_surface_t::swapBuffers()
+     int presentFenceFd = -1;
+ 
+     if (buffer == NULL) {
+-        GFXSTREAM_ERROR("egl_window_surface_t::swapBuffers called with NULL buffer");
+-        setErrorReturn(EGL_BAD_SURFACE, EGL_FALSE);
++        // Lazy dequeue: kick off host GLES decoding of the current frame into
++        // the private pbuffer while dequeuing the next AHB and waiting for its
++        // release fence, avoiding holding a buffer hostage across physics/render.
++        hostCon->flush();
++
++        int acquireFenceFd = -1;
++        if (anwHelper->dequeueBuffer(nativeWindow, &buffer, &acquireFenceFd)) {
++            buffer = NULL;
++            setErrorReturn(EGL_BAD_SURFACE, EGL_FALSE);
++        }
++
++        DPRINT("lazy dequeueBuffer with fence %d", acquireFenceFd);
++
++        if (acquireFenceFd >= 0) {
++            auto* syncHelper = hostCon->syncHelper();
++            syncHelper->wait(acquireFenceFd, -1);
++            syncHelper->close(acquireFenceFd);
++        }
++
++        const int hostHandle = anwHelper->getHostHandle(buffer, grallocHelper);
++        rcEnc->rcSetWindowColorBuffer(rcEnc, rcSurface, hostHandle);
++        setWidth(anwHelper->getWidth(buffer));
++        setHeight(anwHelper->getHeight(buffer));
++    } else if (pendingAcquireFenceFd >= 0) {
++        // Kick off host GLES decoding of the current frame into the private
++        // pbuffer while waiting for the target AHB's release fence.
++        hostCon->flush();
++        auto* syncHelper = hostCon->syncHelper();
++        syncHelper->wait(pendingAcquireFenceFd, -1);
++        syncHelper->close(pendingAcquireFenceFd);
++        pendingAcquireFenceFd = -1;
+     }
+ 
+     sFlushBufferAndCreateFence(
+@@ -759,30 +815,34 @@ EGLBoolean egl_window_surface_t::swapBuffers()
+ 
+     DPRINT("queueBuffer with fence %d", presentFenceFd);
+     anwHelper->queueBuffer(nativeWindow, buffer, presentFenceFd);
++    buffer = NULL;
+ 
+     appTimeMetric.onQueueBufferReturn();
+ 
+-    DPRINT("calling dequeueBuffer...");
+-
+-    int acquireFenceFd = -1;
+-    if (anwHelper->dequeueBuffer(nativeWindow, &buffer, &acquireFenceFd)) {
+-        buffer = NULL;
+-        setErrorReturn(EGL_BAD_SURFACE, EGL_FALSE);
++    // Only dequeue eagerly if the native window dimensions changed (e.g. rotation),
++    // so the host pbuffer resizes before the next frame draws.
++    const int nativeW = anwHelper->getWidth(nativeWindow);
++    const int nativeH = anwHelper->getHeight(nativeWindow);
++    if (nativeW > 0 && nativeH > 0 && (nativeW != getWidth() || nativeH != getHeight())) {
++        int acquireFenceFd = -1;
++        if (anwHelper->dequeueBuffer(nativeWindow, &buffer, &acquireFenceFd)) {
++            buffer = NULL;
++            setErrorReturn(EGL_BAD_SURFACE, EGL_FALSE);
++        }
++        pendingAcquireFenceFd = acquireFenceFd;
++        const int hostHandle = anwHelper->getHostHandle(buffer, grallocHelper);
++        rcEnc->rcSetWindowColorBuffer(rcEnc, rcSurface, hostHandle);
++        setWidth(anwHelper->getWidth(buffer));
++        setHeight(anwHelper->getHeight(buffer));
+     }
+ 
+-    DPRINT("dequeueBuffer with fence %d", acquireFenceFd);
+-
+-    if (acquireFenceFd > 0) {
+-        auto* syncHelper = hostCon->syncHelper();
+-        syncHelper->close(acquireFenceFd);
++    EGLContext_t* curCtx = getEGLThreadInfo()->currentContext;
++    if (curCtx && curCtx->majorVersion >= 2 && curCtx->draw == (EGLSurface)this) {
++        if (auto* gl2 = hostCon->gl2Encoder()) {
++            gl2->refillIdPoolsIfLow();
++        }
+     }
+ 
+-    const int hostHandle = anwHelper->getHostHandle(buffer, grallocHelper);
+-    rcEnc->rcSetWindowColorBuffer(rcEnc, rcSurface, hostHandle);
+-
+-    setWidth(anwHelper->getWidth(buffer));
+-    setHeight(anwHelper->getHeight(buffer));
+-
+     sFrameTracingState.onSwapBuffersSuccesful(rcEnc);
+     appTimeMetric.onSwapBuffersReturn();
+ 
+@@ -809,13 +869,18 @@ private:
+     EGLBoolean init(GLenum format);
+ 
+     uint32_t rcColorBuffer;
++#ifndef GFXSTREAM_KUMQUAT_ONLY
+     QEMU_PIPE_HANDLE refcountPipeFd;
++#endif
+ };
+ 
+ egl_pbuffer_surface_t::egl_pbuffer_surface_t(EGLDisplay dpy, EGLConfig config,
+         EGLint surfType, int32_t w, int32_t h)
+ :   egl_surface_t(dpy, config, surfType),
+-    rcColorBuffer(0), refcountPipeFd(QEMU_PIPE_INVALID_HANDLE)
++    rcColorBuffer(0)
++#ifndef GFXSTREAM_KUMQUAT_ONLY
++    , refcountPipeFd(QEMU_PIPE_INVALID_HANDLE)
++#endif
+ {
+     setWidth(w);
+     setHeight(h);
+@@ -826,9 +891,12 @@ egl_pbuffer_surface_t::~egl_pbuffer_surface_t()
+     DEFINE_HOST_CONNECTION;
+     if (rcEnc) {
+         if (rcColorBuffer){
++#ifndef GFXSTREAM_KUMQUAT_ONLY
+             if(qemu_pipe_valid(refcountPipeFd)) {
+                 qemu_pipe_close(refcountPipeFd);
+-            } else {
++            } else
++#endif
++            {
+                 rcEnc->rcCloseColorBuffer(rcEnc, rcColorBuffer);
+             }
+         }
+@@ -887,13 +955,16 @@ EGLBoolean egl_pbuffer_surface_t::init(GLenum pixelFormat)
+     if (!rcColorBuffer) {
+         GFXSTREAM_ERROR("rcCreateColorBuffer returned 0");
+         return EGL_FALSE;
+-    } else {
++    }
++#ifndef GFXSTREAM_KUMQUAT_ONLY
++    else {
+         refcountPipeFd = qemu_pipe_open("refcount");
+         //Send color buffer handle in case RefCountPipe feature is turned on.
+         if (qemu_pipe_valid(refcountPipeFd)) {
+             qemu_pipe_write(refcountPipeFd, &rcColorBuffer, 4);
+         }
+     }
++#endif
+ 
+     rcEnc->rcSetWindowColorBuffer(rcEnc, rcSurface, rcColorBuffer);
+ 
+@@ -1808,7 +1879,7 @@ EGLContext eglCreateContext(EGLDisplay dpy, EGLConfig config, EGLContext share_c
+         }
+         break;
+     default:
+-        GFXSTREAM_ERROR("%s:%d EGL_BAD_CONFIG: invalid major GLES version: %d", majorVersion);
++        GFXSTREAM_ERROR("%s:%d EGL_BAD_CONFIG: invalid major GLES version: %d", __func__, __LINE__, majorVersion);
+         setErrorReturn(EGL_BAD_CONFIG, EGL_NO_CONTEXT);
+     }
+ 
+@@ -2409,9 +2480,13 @@ EGLSyncKHR eglCreateSyncKHR(EGLDisplay dpy, EGLenum type,
+ 
+     if (type == EGL_SYNC_NATIVE_FENCE_ANDROID) {
+         syncRes->type = EGL_SYNC_NATIVE_FENCE_ANDROID;
++        syncRes->is_imported_fence = (inputFenceFd >= 0);
+ 
+         if (rcEnc->hasVirtioGpuNativeSync()) {
+             syncRes->android_native_fence_fd = newFenceFd;
++            if (newFenceFd < 0) {
++                syncRes->status = EGL_SIGNALED_KHR;
++            }
+         } else {
+             if (inputFenceFd < 0) {
+                 syncRes->android_native_fence_fd = newFenceFd;
+@@ -2443,18 +2518,20 @@ EGLBoolean eglDestroySyncKHR(EGLDisplay dpy, EGLSyncKHR eglsync)
+ 
+     EGLSync_t* sync = static_cast<EGLSync_t*>(eglsync);
+ 
+-    if (sync && sync->android_native_fence_fd > 0) {
++    if (sync && sync->android_native_fence_fd >= 0) {
+         close(sync->android_native_fence_fd);
+         sync->android_native_fence_fd = -1;
+     }
+ 
+     if (sync) {
+-        DEFINE_HOST_CONNECTION;
+-        if (rcEnc->hasVirtioGpuNativeSync() || rcEnc->hasNativeSync()) {
+-            if (rcEnc->hasAsyncFrameCommands()) {
+-                rcEnc->rcDestroySyncKHRAsync(rcEnc, sync->handle);
+-            } else {
+-                rcEnc->rcDestroySyncKHR(rcEnc, sync->handle);
++        if (sync->handle != 0) {
++            DEFINE_HOST_CONNECTION;
++            if (rcEnc && (rcEnc->hasVirtioGpuNativeSync() || rcEnc->hasNativeSync())) {
++                if (rcEnc->hasAsyncFrameCommands()) {
++                    rcEnc->rcDestroySyncKHRAsync(rcEnc, sync->handle);
++                } else {
++                    rcEnc->rcDestroySyncKHR(rcEnc, sync->handle);
++                }
+             }
+         }
+         delete sync;
+@@ -2480,25 +2557,32 @@ EGLint eglClientWaitSyncKHR(EGLDisplay dpy, EGLSyncKHR eglsync, EGLint flags,
+ 
+     DEFINE_HOST_CONNECTION;
+ 
++    if (sync->type == EGL_SYNC_NATIVE_FENCE_ANDROID) {
++        if (sync->android_native_fence_fd < 0) {
++            sync->status = EGL_SIGNALED_KHR;
++            return EGL_CONDITION_SATISFIED_KHR;
++        }
++        int timeoutMs = (timeout == EGL_FOREVER_KHR)
++                            ? -1
++                            : static_cast<int>(std::min<uint64_t>(
++                                  timeout / 1000000ULL, static_cast<uint64_t>(INT_MAX)));
++        if (hostCon && hostCon->syncHelper()->wait(sync->android_native_fence_fd, timeoutMs) == 0) {
++            sync->status = EGL_SIGNALED_KHR;
++            return EGL_CONDITION_SATISFIED_KHR;
++        }
++        return EGL_TIMEOUT_EXPIRED_KHR;
++    }
++
+     EGLint retval;
+-    if (rcEnc->hasVirtioGpuNativeSync() || rcEnc->hasNativeSync()) {
++    if (sync->handle != 0 && (rcEnc->hasVirtioGpuNativeSync() || rcEnc->hasNativeSync())) {
+         retval = rcEnc->rcClientWaitSyncKHR
+             (rcEnc, sync->handle, flags, timeout);
+     } else {
+         retval = EGL_CONDITION_SATISFIED_KHR;
+     }
+-    EGLint res_status;
+-    switch (sync->type) {
+-        case EGL_SYNC_FENCE_KHR:
+-            res_status = EGL_SIGNALED_KHR;
+-            break;
+-        case EGL_SYNC_NATIVE_FENCE_ANDROID:
+-            res_status = EGL_SYNC_NATIVE_FENCE_SIGNALED_ANDROID;
+-            break;
+-        default:
+-            res_status = EGL_SIGNALED_KHR;
++    if (retval == EGL_CONDITION_SATISFIED_KHR) {
++        sync->status = EGL_SIGNALED_KHR;
+     }
+-    sync->status = res_status;
+     return retval;
+ }
+ 
+@@ -2526,9 +2610,14 @@ EGLBoolean eglGetSyncAttribKHR(EGLDisplay dpy, EGLSyncKHR eglsync,
+             *value = sync->status;
+             return EGL_TRUE;
+         } else {
+-            // ask the host again
+             DEFINE_HOST_CONNECTION;
+-            if (rcEnc->hasVirtioGpuNativeSync() || rcEnc->hasNativeSyncV4()) {
++            if (sync->type == EGL_SYNC_NATIVE_FENCE_ANDROID) {
++                if (sync->android_native_fence_fd < 0 ||
++                    (hostCon && hostCon->syncHelper()->wait(sync->android_native_fence_fd, 0) == 0)) {
++                    sync->status = EGL_SIGNALED_KHR;
++                }
++            } else if (sync->handle != 0 &&
++                       (rcEnc->hasVirtioGpuNativeSync() || rcEnc->hasNativeSyncV4())) {
+                 if (rcEnc->rcIsSyncSignaled(rcEnc, sync->handle)) {
+                     sync->status = EGL_SIGNALED_KHR;
+                 }
+@@ -2538,7 +2627,9 @@ EGLBoolean eglGetSyncAttribKHR(EGLDisplay dpy, EGLSyncKHR eglsync,
+         }
+     }
+     case EGL_SYNC_CONDITION_KHR:
+-        *value = EGL_SYNC_PRIOR_COMMANDS_COMPLETE_KHR;
++        *value = (sync->type == EGL_SYNC_NATIVE_FENCE_ANDROID)
++                     ? EGL_SYNC_NATIVE_FENCE_SIGNALED_ANDROID
++                     : EGL_SYNC_PRIOR_COMMANDS_COMPLETE_KHR;
+         return EGL_TRUE;
+     default:
+         setErrorReturn(EGL_BAD_ATTRIBUTE, EGL_FALSE);
+@@ -2551,7 +2642,7 @@ int eglDupNativeFenceFDANDROID(EGLDisplay dpy, EGLSyncKHR eglsync) {
+     DPRINT("call");
+ 
+     EGLSync_t* sync = (EGLSync_t*)eglsync;
+-    if (sync && sync->android_native_fence_fd > 0) {
++    if (sync && sync->android_native_fence_fd >= 0) {
+         int res = dup(sync->android_native_fence_fd);
+         return res;
+     } else {
+@@ -2573,8 +2664,14 @@ EGLint eglWaitSyncKHR(EGLDisplay dpy, EGLSyncKHR eglsync, EGLint flags) {
+     }
+ 
+     DEFINE_HOST_CONNECTION;
+-    if (rcEnc->hasVirtioGpuNativeSync() || rcEnc->hasNativeSyncV3()) {
+-        EGLSync_t* sync = (EGLSync_t*)eglsync;
++    EGLSync_t* sync = (EGLSync_t*)eglsync;
++    if (sync->type == EGL_SYNC_NATIVE_FENCE_ANDROID) {
++        if (sync->android_native_fence_fd >= 0 && hostCon) {
++            hostCon->syncHelper()->wait(sync->android_native_fence_fd, -1);
++        }
++        return EGL_TRUE;
++    }
++    if (sync->handle != 0 && (rcEnc->hasVirtioGpuNativeSync() || rcEnc->hasNativeSyncV3())) {
+         rcEnc->rcWaitSyncKHR(rcEnc, sync->handle, flags);
+     }
+ 
+diff --git a/guest/egl/eglDisplay.cpp b/guest/egl/eglDisplay.cpp
+index 4607b10..d537f40 100644
+--- a/guest/egl/eglDisplay.cpp
++++ b/guest/egl/eglDisplay.cpp
+@@ -280,7 +280,12 @@ EGLClient_glesInterface *eglDisplay::loadGLESClientAPI(const char *basename,
+ #if defined(__ANDROID__)
+     // Try to load from the current linker namespace first.
+     paths.push_back(basename + std::string(LIBSUFFIX));
+-    // And then look into the known location.
++    // Vendor EGL location (OpenDroid / Android Treble SP-HAL).
++    paths.push_back(std::string("/vendor") +
++                    std::string(LIBDIR) +
++                    basename +
++                    std::string(LIBSUFFIX));
++    // And then look into the known system location.
+     paths.push_back(std::string(PARTITION) +
+                     std::string(LIBDIR) +
+                     basename +
+@@ -413,8 +418,12 @@ const char *eglDisplay::queryString(EGLint name)
+         const char *hostVendor = queryHostEGLString(EGL_VENDOR);
+ 
+         if (hostVendor) {
++#ifdef __ANDROID__
++            m_vendorString = strdup(hostVendor);
++#else
+             asprintf(&m_vendorString, "%s Host: %s",
+                                      systemEGLVendor, hostVendor);
++#endif
+             free((char*)hostVendor);
+         }
+         else {
+diff --git a/guest/egl/eglSync.h b/guest/egl/eglSync.h
+index 9f84a4e..06b63e9 100644
+--- a/guest/egl/eglSync.h
++++ b/guest/egl/eglSync.h
+@@ -32,11 +32,13 @@ struct EGLSync_t {
+     EGLSync_t(uint64_t handle_in) :
+         handle(handle_in), android_native_fence_fd(-1),
+         type(EGL_SYNC_FENCE_KHR),
+-        status(EGL_UNSIGNALED_KHR) { }
++        status(EGL_UNSIGNALED_KHR),
++        is_imported_fence(false) { }
+     uint64_t handle;
+     int android_native_fence_fd;
+     EGLint type;
+     EGLint status;
++    bool is_imported_fence;
+ };
+ 
+ #endif

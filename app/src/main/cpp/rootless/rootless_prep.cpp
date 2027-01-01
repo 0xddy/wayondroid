@@ -166,11 +166,12 @@ bool prepare_waydroid_services(const Layout& l, const PrepOptions& o, std::strin
         symlink("media_codecs_ffmpeg_c2.xml", list.c_str()) && errno != EEXIST)
         return fail_errno(error, "publish FFmpeg Codec2 list");
 
-    // The Android 16 loader selects Vulkan from /data after reading
-    // vendor properties. Only remove the exact entry installed by us.
+    // The Android 16 loader selects Vulkan/EGL from /data after reading
+    // vendor properties. Only manage the exact block installed by us.
     const auto dir = l.data + "/misc";
     const auto path = dir + "/waydroid_settings";
-    const std::string managed = "# OpenDroid GPU\nro.hardware.vulkan=gfxstream\n";
+    const std::string managed = "# OpenDroid GPU\nro.hardware.vulkan=gfxstream\nro.hardware.egl=emulation\n";
+    const std::string legacy_managed = "# OpenDroid GPU\nro.hardware.vulkan=gfxstream\n";
     if (o.gpu || path_exists(path)) {
         if (!mkdirs_or_fail(dir, error)) return false;
         std::string text;
@@ -182,15 +183,34 @@ bool prepare_waydroid_services(const Layout& l, const PrepOptions& o, std::strin
             text = *input;
         }
         const auto start = text.find(managed);
+        const auto legacy_start = (start == text.npos) ? text.find(legacy_managed) : text.npos;
         if (o.gpu && start == text.npos) {
-            if (text.find("ro.hardware.vulkan=") != text.npos)
-                return fail(error, "the guest already has a custom Vulkan driver setting");
-            if (!write_mode(path, managed + text, 0600, error)) return false;
-        } else if (!o.gpu && start != text.npos && (!start || text[start - 1] == '\n')) {
-            text.erase(start, managed.size());
-            if (!text.empty()) {
-                if (!write_mode(path, text, 0600, error)) return false;
-            } else if (unlink(path.c_str())) return fail_errno(error, "remove graphics setting");
+            if (legacy_start != text.npos && (!legacy_start || text[legacy_start - 1] == '\n')) {
+                text.erase(legacy_start, legacy_managed.size());
+                if (text.find("ro.hardware.egl=") != text.npos)
+                    return fail(error, "the guest already has a custom EGL driver setting");
+                if (!write_mode(path, managed + text, 0600, error)) return false;
+            } else {
+                if (text.find("ro.hardware.vulkan=") != text.npos)
+                    return fail(error, "the guest already has a custom Vulkan driver setting");
+                if (text.find("ro.hardware.egl=") != text.npos)
+                    return fail(error, "the guest already has a custom EGL driver setting");
+                if (!write_mode(path, managed + text, 0600, error)) return false;
+            }
+        } else if (!o.gpu) {
+            bool changed = false;
+            if (start != text.npos && (!start || text[start - 1] == '\n')) {
+                text.erase(start, managed.size());
+                changed = true;
+            } else if (legacy_start != text.npos && (!legacy_start || text[legacy_start - 1] == '\n')) {
+                text.erase(legacy_start, legacy_managed.size());
+                changed = true;
+            }
+            if (changed) {
+                if (!text.empty()) {
+                    if (!write_mode(path, text, 0600, error)) return false;
+                } else if (unlink(path.c_str())) return fail_errno(error, "remove graphics setting");
+            }
         }
     }
     return prepare_kernel_reader(l, o, error);
@@ -282,15 +302,15 @@ std::string rootless_rc(bool own_audio_hal, bool gpu, int ram_mb) {
 // check aborts.
 std::string waydroid_prop(int dpi, bool gpu, bool dma_heap) {
     return std::string(gpu ? "ro.hardware.gralloc=vine\n" : "ro.hardware.gralloc=default\n") +
-           "ro.hardware.egl=angle\n" +
+           (gpu ? "ro.hardware.egl=emulation\n" : "ro.hardware.egl=angle\n") +
            (gpu ? "ro.hardware.vulkan=gfxstream\nro.vendor.vine.gpu=1\nro.zygote.disable_gl_preload=true\n" : "ro.hardware.vulkan=lvp\n") +
            "sys.use_memfd=true\n" +
            // Leave Codec2 defaults intact when the host allocator works.
            (dma_heap ? "" : "debug.stagefright.c2-poolmask=851968\n") +
            // The phone's own volume sets the loudness; a guest volume
            // below max only attenuates twice
-           "ro.config.media_vol_default=15\n"
-           "ro.opengles.version=196610\n"
+           "ro.config.media_vol_default=15\n" +
+           (gpu ? "ro.opengles.version=196609\n" : "ro.opengles.version=196610\n") +
            "ro.sf.lcd_density=" + std::to_string(dpi) + "\n"
            "waydroid.background_start=false\n"
            "waydroid.stub_sensors_hal=1\n";
@@ -794,8 +814,13 @@ bool prepare_rootfs(const Layout& l, const PrepOptions& o, std::string* error) {
     // display query past system_server's pre-watchdog. Compile on demand.
     if (has_packaged_apex(R)) props += "service.sf.prime_shader_cache=false\n";
     if (!write_mode(R + "/vendor/waydroid.prop", props, 0644, error)) return false;
+    const std::string egl = R + "/vendor/lib64/egl";
     if (o.gpu && (!copy_mode(o.lib_dir + "/libvine_vk_gfxstream.so", hw + "/vulkan.gfxstream.so", 0644, error) ||
-                  !copy_mode(o.lib_dir + "/libvine_gralloc.so", hw + "/gralloc.vine.so", 0644, error)))
+                  !copy_mode(o.lib_dir + "/libvine_gralloc.so", hw + "/gralloc.vine.so", 0644, error) ||
+                  !mkdirs_or_fail(egl, error) ||
+                  !copy_mode(o.lib_dir + "/libvine_egl_gfxstream.so", egl + "/libEGL_emulation.so", 0644, error) ||
+                  !copy_mode(o.lib_dir + "/libvine_glesv1_gfxstream.so", egl + "/libGLESv1_CM_emulation.so", 0644, error) ||
+                  !copy_mode(o.lib_dir + "/libvine_glesv2_gfxstream.so", egl + "/libGLESv2_emulation.so", 0644, error)))
         return false;
 
     // A first boot has no app ops recorded, and LineageOS 20's SystemUI

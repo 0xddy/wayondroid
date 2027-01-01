@@ -378,7 +378,9 @@ bool Instance::start(std::string* error) {
             return false;
         }
     }
-    for (const char* tool : {"libvine_kumquat.so", "libgfxstream_backend.so", "libvine_vk_gfxstream.so"}) {
+    for (const char* tool : {"libvine_kumquat.so", "libgfxstream_backend.so", "libvine_vk_gfxstream.so",
+                             "libvine_egl_gfxstream.so", "libvine_glesv1_gfxstream.so",
+                             "libvine_glesv2_gfxstream.so"}) {
         if (cfg_.gpu && !is_regular_file(cfg_.lib_dir + "/" + tool)) {
             if (error) *error = "this build has no GPU acceleration";
             return false;
