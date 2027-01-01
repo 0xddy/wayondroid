@@ -60,9 +60,9 @@ inline int64_t nowNs() {
 // Adjacent synchronous Vulkan operations often finish within a scheduler
 // handoff. Bound the active part by both time and iterations.
 template<class Predicate>
-inline bool spinUntil(Predicate progressed) {
-    const auto limit = nowNs() + 24000;
-    for (int batch = 0; batch < 128; ++batch) {
+inline bool spinUntil(Predicate progressed, int64_t budgetNs = 48000) {
+    const auto limit = nowNs() + budgetNs;
+    for (int batch = 0; batch < 512; ++batch) {
         for (int i = 0; i < 32; ++i) if (progressed()) return true;
         if (nowNs() >= limit) break;
     }
@@ -71,7 +71,9 @@ inline bool spinUntil(Predicate progressed) {
 
 template<class Predicate>
 inline void wait(uint32_t& word, Predicate progressed) {
-    if (spinUntil(progressed)) return;
+    // Transfers with a request already in flight have a longer budget
+    // than the gap between successive submissions on an idle receiver.
+    if (spinUntil(progressed, 80000)) return;
     uint32_t expected = ready;
     if (!__atomic_compare_exchange_n(&word, &expected, armed, false,
                                      __ATOMIC_SEQ_CST, __ATOMIC_SEQ_CST)) {

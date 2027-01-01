@@ -17,6 +17,24 @@
  }
 
  AddressSpaceStream::~AddressSpaceStream() {
+@@ -172,7 +175,7 @@
+             m_read = m_readLeft = actual;
+         }
+
+-        if (actual == 0) {
++        if (actual <= 0) {
+             mesa_logd("%s: end of pipe", __FUNCTION__);
+             return NULL;
+         }
+@@ -192,7 +195,7 @@
+
+         actual = speculativeRead(m_readBuf, kReadSize);
+
+-        if (actual == 0) {
++        if (actual <= 0) {
+             mesa_logd("%s: Failed reading from pipe: %d", __FUNCTION__, errno);
+             return NULL;
+         }
 @@ -245,15 +248,19 @@
                  &m_context.to_host_large_xfer.view,
                  bufferBytes + sent, sendThisTime, 1);
@@ -57,7 +75,25 @@
          }
 
          sent += sentChunks * sendThisTime;
-@@ -384,8 +395,11 @@
+@@ -367,13 +378,14 @@
+ }
+
+ bool AddressSpaceStream::isInError() const {
+-    return 1 == m_context.ring_config->in_error;
++    return __atomic_load_n(&m_context.ring_config->in_error, __ATOMIC_ACQUIRE) != 0;
+ }
+
+ ssize_t AddressSpaceStream::speculativeRead(unsigned char* readBuffer, size_t trySize) {
+     ensureType3Finished();
+-    ensureType1Finished();
+-
++
++    // A read waits for a reply. Waking on each request dequeue first
++    // adds a second scheduler handoff without making the reply readable.
+     size_t actuallyRead = 0;
+
+     while (!actuallyRead) {
+@@ -384,11 +396,18 @@
                  &m_context.from_host_large_xfer.view);
 
          if (!readAvail) {
@@ -71,7 +107,14 @@
              continue;
          }
 
-@@ -396,6 +410,7 @@
++        // Preserve the shared payload ownership barrier before touching
++        // the returned bytes, including replies that arrived early.
++        ensureType1Finished();
++        if (isInError()) return -1;
+         uint32_t toRead = readAvail > trySize ?  trySize : readAvail;
+
+         long stepsRead = ring_buffer_view_read(
+@@ -396,6 +415,7 @@
              &m_context.from_host_large_xfer.view,
              readBuffer, toRead, 1);
 
@@ -79,7 +122,7 @@
          actuallyRead += stepsRead * toRead;
 
          if (isInError()) {
-@@ -408,10 +423,22 @@
+@@ -408,10 +428,22 @@
 
  void AddressSpaceStream::notifyAvailable() {
      MESA_TRACE_SCOPE("PING");
@@ -103,7 +146,7 @@
      ++m_notifs;
  }
 
-@@ -431,15 +458,17 @@
+@@ -431,15 +463,17 @@
      uint32_t currAvailRead = ring_buffer_available_read(m_context.to_host, 0);
 
      while (currAvailRead) {
@@ -124,7 +167,7 @@
              notifyAvailable();
              break;
          }
-@@ -455,8 +484,9 @@
+@@ -455,8 +489,9 @@
          ring_buffer_available_read(m_context.to_host, 0);
 
      while (currAvailRead) {
@@ -136,7 +179,7 @@
          currAvailRead = ring_buffer_available_read(m_context.to_host, 0);
          if (isInError()) {
              return;
-@@ -471,14 +501,16 @@
+@@ -471,14 +506,16 @@
              m_context.to_host_large_xfer.ring,
              &m_context.to_host_large_xfer.view);
      while (availReadLarge) {
@@ -157,7 +200,7 @@
              notifyAvailable();
          }
          if (isInError()) {
-@@ -511,6 +543,10 @@
+@@ -511,6 +548,10 @@
      uint32_t ringAvailReadNow = ring_buffer_available_read(m_context.to_host, 0);
 
      while (ringAvailReadNow >= maxOutstanding * sizeForRing) {
@@ -168,7 +211,7 @@
          ringAvailReadNow = ring_buffer_available_read(m_context.to_host, 0);
      }
 
-@@ -523,15 +559,16 @@
+@@ -523,15 +564,16 @@
              sizeForRing - sent, 1);
 
          if (!hostPinged &&
