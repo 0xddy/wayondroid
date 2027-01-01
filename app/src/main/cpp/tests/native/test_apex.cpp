@@ -152,6 +152,30 @@ int main(int argc, char** argv) {
         assert(!vine_hwc_can_passthrough(&disp.header, nullptr));
         ints[VINE_CB_INT_MAGIC] = (int)VINE_CB_MAGIC;
         assert(vine_hwc_can_passthrough(&disp.header, nullptr));
+
+        // Monotonic host_handle -> unique native_handle_t* key cache prevents
+        // hwcomposer.waydroid.so stale buffer_map hits after app force-stop/relaunch.
+        vine_device_key_cache_t cache{};
+        alignas(8) uint8_t slots[4][VINE_HANDLE_KEY_SLOT_BYTES];
+        assert(vine_copy_native_handle_to_slot(slots[0], sizeof(slots[0]),
+                                               reinterpret_cast<const vine_native_handle_t*>(&cb)));
+        const auto* k0 = reinterpret_cast<const vine_native_handle_t*>(slots[0]);
+        vine_gpu_handle_info_t copied{};
+        assert(vine_hwc_extract_gpu_handle(k0, &copied) && copied.host_handle == 42 &&
+               copied.width == 1600 && copied.height == 720);
+        assert(vine_device_key_find(&cache, 42) == nullptr);
+        vine_device_key_insert(&cache, 42, slots[0]);
+        assert(vine_device_key_find(&cache, 42) == slots[0]);
+
+        // Simulated relaunch: same caller native_handle_t* address now holds host_handle=99.
+        ints[VINE_CB_INT_HOST_HANDLE] = 99;
+        assert(vine_device_key_find(&cache, 99) == nullptr);
+        assert(vine_copy_native_handle_to_slot(slots[1], sizeof(slots[1]),
+                                               reinterpret_cast<const vine_native_handle_t*>(&cb)));
+        assert(static_cast<void*>(slots[1]) != static_cast<void*>(slots[0]));
+        vine_device_key_insert(&cache, 99, slots[1]);
+        assert(vine_device_key_find(&cache, 99) == slots[1]);
+        assert(vine_device_key_find(&cache, 42) == slots[0]);
     }
     if (argc == 2) {
         test_init(argv[1]);

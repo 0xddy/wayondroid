@@ -38,6 +38,10 @@ const GlobalInfo kGlobals[G_COUNT] = {
 constexpr uint32_t kDisplayId = 1;
 constexpr size_t kMaxMessage = 4096;
 constexpr size_t kMaxFds = 28;
+// Keep at most this many idle (not currently scanning out) GPU buffers holding
+// their duplicate gralloc fds so force-stopped games never leak GPU memory
+// even when hwcomposer.waydroid.so keeps old wl_buffer ids in its single-window map.
+constexpr size_t kMaxIdleGpuFdBuffers = 12;
 // A replaced GPU buffer goes back after this long even if the host never
 // said it moved on (no display attached)
 constexpr uint32_t kHoldMaxMs = 100;
@@ -238,9 +242,17 @@ public:
     void supersede(uint32_t surface);
     void drop_held(uint32_t buffer);
     bool is_resource_held(uint32_t resource) const;
+    bool is_buffer_held(uint32_t buffer) const;
     bool attach_release_fence(uint32_t resource, int fd);
     // Releases the buffers the host is done with; true while some wait
     int release_held(uint32_t now);
+    // Closes duplicate gralloc fds on excess idle GPU buffers beyond kMaxIdleGpuFdBuffers.
+    void trim_idle_gpu_buffers();
+    void note_gpu_fd_buffer(int delta) {
+        if (delta > 0) gpu_fd_buffers_ += (size_t)delta;
+        else if (gpu_fd_buffers_ >= (size_t)(-delta)) gpu_fd_buffers_ -= (size_t)(-delta);
+    }
+    uint64_t next_buffer_use() { return ++buffer_use_seq_; }
     void feedback(uint32_t id, uint32_t seq);
     void presented(uint32_t seq, uint64_t ns);
     void discard(uint32_t object) {
@@ -280,6 +292,8 @@ private:
     uint64_t last_present_ns_ = 0;
     std::unordered_map<uint32_t, std::unique_ptr<Object>> objects_;
     std::vector<uint32_t> dead_;
+    uint64_t buffer_use_seq_ = 0;
+    size_t gpu_fd_buffers_ = 0;
     bool broken_ = false;
 };
 
@@ -315,6 +329,13 @@ bool Client::is_resource_held(uint32_t resource) const {
     if (!resource) return false;
     for (const Held& h : held_) {
         if (h.resource == resource) return true;
+    }
+    return false;
+}
+
+bool Client::is_buffer_held(uint32_t buffer) const {
+    for (const Held& h : held_) {
+        if (h.buffer == buffer) return true;
     }
     return false;
 }
@@ -418,9 +439,11 @@ struct Buffer : Object {
     // android_wlegl: a host GPU resource, its handle's fds held while the
     // buffer lives (one of them keeps the resource alive)
     uint32_t gpu_resource = 0;
+    uint64_t last_used_seq = 0;
     std::vector<int> fds;
     ~Buffer() override {
         client->drop_held(id); // the id may come back as another buffer
+        if (gpu_resource && !fds.empty()) client->note_gpu_fd_buffer(-1);
         for (int f : fds) close(f);
     }
     void request(Msg& m) override {
@@ -432,6 +455,26 @@ struct Buffer : Object {
         return mem->data + offset;
     }
 };
+
+void Client::trim_idle_gpu_buffers() {
+    if (gpu_fd_buffers_ <= kMaxIdleGpuFdBuffers) return;
+    std::vector<Buffer*> idle;
+    for (auto& [oid, obj] : objects_) {
+        auto* b = dynamic_cast<Buffer*>(obj.get());
+        if (b && b->gpu_resource && !b->fds.empty() && !is_buffer_held(oid)) {
+            idle.push_back(b);
+        }
+    }
+    if (idle.size() <= kMaxIdleGpuFdBuffers) return;
+    std::sort(idle.begin(), idle.end(),
+              [](const Buffer* a, const Buffer* b) { return a->last_used_seq < b->last_used_seq; });
+    const size_t drop = idle.size() - kMaxIdleGpuFdBuffers;
+    for (size_t i = 0; i < drop; ++i) {
+        for (int f : idle[i]->fds) close(f);
+        idle[i]->fds.clear();
+        note_gpu_fd_buffer(-1);
+    }
+}
 
 struct ShmPool : Object {
     std::shared_ptr<PoolMem> mem = std::make_shared<PoolMem>();
@@ -565,8 +608,11 @@ struct Wlegl : Object {
                 b->stride = stride;
                 b->format = (cb_dims_valid && cb_fmt) ? cb_fmt : (uint32_t)format;
                 b->gpu_resource = (uint32_t)handle->ints[kCbHostHandleInt];
+                b->last_used_seq = client->next_buffer_use();
                 b->fds = std::move(handle->fds);
                 handle->fds.clear();
+                if (!b->fds.empty()) client->note_gpu_fd_buffer(+1);
+                client->trim_idle_gpu_buffers();
             }
         }
     }
@@ -696,6 +742,7 @@ void Surface::commit() {
         Buffer* b = pending_buffer ? client->get<Buffer>(pending_buffer) : nullptr;
         if (b && xdg && xdg->toplevel) {
             if (b->gpu_resource) {
+                b->last_used_seq = client->next_buffer_use();
                 FrameSink* sink = client->server()->sink();
                 sink->gpu_frame(b->gpu_resource, (uint32_t)b->width, (uint32_t)b->height, b->format,
                                 wl_transform_to_hal(pending_wl_transform));
@@ -1376,6 +1423,7 @@ void Server::service(Client* c, uint32_t events) {
     bool keep = (events & EPOLLIN) ? c->on_readable() : !(events & (EPOLLHUP | EPOLLERR));
     if (keep) {
         const int left = c->release_held(now_ms());
+        c->trim_idle_gpu_buffers();
         if (left >= 0) c->release_key = port_.at(CompletionPort::now() + left, [this, c] { service(c, 0); });
         keep = (!c->wants_write() || c->flush()) &&
                port_.update(c->socket_key, c->wants_write() ? EPOLLIN | EPOLLOUT : EPOLLIN);

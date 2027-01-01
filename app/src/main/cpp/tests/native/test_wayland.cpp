@@ -367,7 +367,7 @@ void test_session(const std::string& dir) {
 
 // A GPU gralloc buffer as the hwcomposer sends it: two fds and a
 // cb_handle_t's 17 ints, magic at 7 and the resource id at 8
-wl_buffer* gpu_buffer(Client& c, uint32_t resource) {
+wl_buffer* gpu_buffer_with_fd(Client& c, uint32_t resource, int track_fd) {
     std::vector<int32_t> ints(17, 0);
     ints[7] = (int32_t)0xABFABF05u;
     ints[8] = (int32_t)resource;
@@ -376,14 +376,23 @@ wl_buffer* gpu_buffer(Client& c, uint32_t resource) {
     memcpy(wl_array_add(&arr, ints.size() * 4), ints.data(), ints.size() * 4);
     android_wlegl_handle* h = android_wlegl_create_handle(c.wlegl, 2, &arr);
     wl_array_release(&arr);
-    for (int i = 0; i < 2; ++i) {
-        const int fd = memfd(4096);
-        android_wlegl_handle_add_fd(h, fd);
-        close(fd);
+    const int fd0 = memfd(4096);
+    android_wlegl_handle_add_fd(h, fd0);
+    close(fd0);
+    if (track_fd >= 0) {
+        android_wlegl_handle_add_fd(h, track_fd);
+    } else {
+        const int fd1 = memfd(4096);
+        android_wlegl_handle_add_fd(h, fd1);
+        close(fd1);
     }
     wl_buffer* b = android_wlegl_create_buffer(c.wlegl, (int32_t)W, (int32_t)H, (int32_t)W, 1, 0x300, h);
     android_wlegl_handle_destroy(h);
     return b;
+}
+
+wl_buffer* gpu_buffer(Client& c, uint32_t resource) {
+    return gpu_buffer_with_fd(c, resource, -1);
 }
 
 void test_wlegl(const std::string& dir) {
@@ -515,6 +524,59 @@ void test_wlegl(const std::string& dir) {
 
     wl_buffer_destroy(a);
     wl_buffer_destroy(b);
+    wl_display_roundtrip(c.display);
+
+    // Excess idle GPU buffers beyond kMaxIdleGpuFdBuffers (12) have their
+    // duplicate gralloc fds closed while currently held buffers stay pinned
+    // and trimmed Buffer objects remain usable if the guest still owns them.
+    {
+        auto fd_closed = [](int read_fd) {
+            pollfd p{read_fd, POLLIN | POLLHUP, 0};
+            return poll(&p, 1, 0) == 1 && (p.revents & POLLHUP) != 0;
+        };
+        int cur_pipe[2];
+        CHECK(pipe(cur_pipe) == 0, "pipe for held buffer");
+        wl_buffer* held_buf = gpu_buffer_with_fd(c, 500, cur_pipe[1]);
+        close(cur_pipe[1]);
+        wl_surface_attach(surf, held_buf, 0, 0);
+        wl_surface_commit(surf);
+        wl_display_roundtrip(c.display);
+        CHECK(!fd_closed(cur_pipe[0]), "held buffer keeps its gralloc fd open");
+
+        constexpr int kIdleCount = 15;
+        std::vector<wl_buffer*> idle_bufs(kIdleCount, nullptr);
+        std::vector<int> idle_rfd(kIdleCount, -1);
+        for (int i = 0; i < kIdleCount; ++i) {
+            int p[2];
+            CHECK(pipe(p) == 0, "pipe for idle buffer %d", i);
+            idle_rfd[i] = p[0];
+            idle_bufs[i] = gpu_buffer_with_fd(c, (uint32_t)(600 + i), p[1]);
+            close(p[1]);
+        }
+        wl_display_roundtrip(c.display);
+        CHECK(!fd_closed(cur_pipe[0]), "held buffer fd never trimmed even when oldest");
+        for (int i = 0; i < 3; ++i) {
+            CHECK(fd_closed(idle_rfd[i]), "excess old idle buffer %d fd trimmed", i);
+        }
+        for (int i = 3; i < kIdleCount; ++i) {
+            CHECK(!fd_closed(idle_rfd[i]), "recent idle buffer %d fd retained", i);
+        }
+        // Re-attaching a trimmed buffer still delivers its gpu_resource without protocol error.
+        wl_surface_attach(surf, idle_bufs[0], 0, 0);
+        wl_surface_commit(surf);
+        wl_display_roundtrip(c.display);
+        CHECK(sink.gpu_resource == 600, "trimmed buffer still commits its gpu_resource (%u)", sink.gpu_resource);
+        CHECK(wl_display_get_error(c.display) == 0, "no protocol error after trimming (%d)",
+              wl_display_get_error(c.display));
+
+        for (int i = 0; i < kIdleCount; ++i) {
+            wl_buffer_destroy(idle_bufs[i]);
+            close(idle_rfd[i]);
+        }
+        wl_buffer_destroy(held_buf);
+        close(cur_pipe[0]);
+    }
+
     xdg_toplevel_destroy(tl);
     xdg_surface_destroy(xs);
     wl_surface_destroy(surf);

@@ -6,6 +6,7 @@
 #include <stdbool.h>
 #include <stddef.h>
 #include <stdint.h>
+#include <string.h>
 
 #ifdef __cplusplus
 extern "C" {
@@ -215,6 +216,79 @@ static inline bool vine_hwc_can_passthrough(const vine_hwc_display_contents_1_t*
         return false;
     }
     if (out_info) *out_info = info;
+    return true;
+}
+
+// Stable, unique native_handle_t* key table keyed by monotonic Kumquat
+// host_handle (ColorBuffer id). hwcomposer.waydroid.so in single-window mode
+// (use_subsurface == false) keeps buffer_map keyed only by the native_handle_t*
+// pointer address and skips buffer_map.clear() even on HWC_GEOMETRY_CHANGED.
+// Giving every newly observed host_handle a never-reused key pointer from a
+// monotonic arena guarantees hwcomposer.waydroid.so never hits a stale
+// wl_buffer when an app is force-stopped and relaunched and scudo recycles the
+// same native_handle_t* heap addresses.
+#define VINE_DEVICE_KEY_CACHE_CAP 32
+#define VINE_HANDLE_KEY_SLOT_BYTES 128
+#define VINE_HANDLE_KEY_MAX_DATA_INTS 28
+
+typedef struct vine_device_key_entry {
+    uint32_t host_handle;
+    uint64_t last_use;
+    void* key_slot;
+} vine_device_key_entry_t;
+
+typedef struct vine_device_key_cache {
+    vine_device_key_entry_t entries[VINE_DEVICE_KEY_CACHE_CAP];
+    size_t count;
+    uint64_t clock;
+} vine_device_key_cache_t;
+
+static inline void* vine_device_key_find(vine_device_key_cache_t* cache, uint32_t host_handle) {
+    if (!cache || host_handle == 0) return NULL;
+    for (size_t i = 0; i < cache->count; ++i) {
+        if (cache->entries[i].host_handle == host_handle) {
+            cache->entries[i].last_use = ++cache->clock;
+            return cache->entries[i].key_slot;
+        }
+    }
+    return NULL;
+}
+
+static inline void vine_device_key_insert(vine_device_key_cache_t* cache,
+                                          uint32_t host_handle,
+                                          void* key_slot) {
+    if (!cache || host_handle == 0 || !key_slot) return;
+    for (size_t i = 0; i < cache->count; ++i) {
+        if (cache->entries[i].host_handle == host_handle) {
+            cache->entries[i].key_slot = key_slot;
+            cache->entries[i].last_use = ++cache->clock;
+            return;
+        }
+    }
+    size_t slot = cache->count;
+    if (slot >= VINE_DEVICE_KEY_CACHE_CAP) {
+        slot = 0;
+        for (size_t i = 1; i < cache->count; ++i) {
+            if (cache->entries[i].last_use < cache->entries[slot].last_use) slot = i;
+        }
+    } else {
+        ++cache->count;
+    }
+    cache->entries[slot].host_handle = host_handle;
+    cache->entries[slot].key_slot = key_slot;
+    cache->entries[slot].last_use = ++cache->clock;
+}
+
+static inline bool vine_copy_native_handle_to_slot(void* dst_slot,
+                                                   size_t dst_bytes,
+                                                   const vine_native_handle_t* src) {
+    if (!dst_slot || !src || src->numFds < 0 || src->numInts < 0) return false;
+    const size_t data_count = (size_t)src->numFds + (size_t)src->numInts;
+    if (data_count == 0 || data_count > VINE_HANDLE_KEY_MAX_DATA_INTS) return false;
+    const size_t total = offsetof(vine_native_handle_t, data) + data_count * sizeof(int);
+    if (total > dst_bytes) return false;
+    memset(dst_slot, 0, dst_bytes);
+    memcpy(dst_slot, src, total);
     return true;
 }
 

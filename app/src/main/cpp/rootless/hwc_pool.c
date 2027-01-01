@@ -19,6 +19,7 @@
 #include <stdlib.h>
 #include <string.h>
 #include <sys/eventfd.h>
+#include <sys/mman.h>
 #include <sys/socket.h>
 #include <sys/system_properties.h>
 #include <sys/un.h>
@@ -225,12 +226,18 @@ static void wait_and_close_acquire_fence(int fd, int timeout_ms) {
 }
 
 // ---- HWC1 prepare/set wrapper state ----
-#define HANDLE_CACHE_CAP 32
+// Monotonic demand-paged arena of 128-byte native_handle_t key slots so each
+// distinct Kumquat host_handle presents a never-reused pointer address to
+// hwcomposer.waydroid.so (whose single-window buffer_map is pointer-keyed and
+// never cleared on HWC_GEOMETRY_CHANGED).
+#define KEY_ARENA_SLOTS_PER_CHUNK 8192u
+#define KEY_ARENA_CHUNK_BYTES (KEY_ARENA_SLOTS_PER_CHUNK * VINE_HANDLE_KEY_SLOT_BYTES)
 
-typedef struct {
-    const vine_native_handle_t* ptr;
-    uint32_t host_handle;
-} handle_entry_t;
+typedef struct key_arena_chunk {
+    struct key_arena_chunk* next;
+    uint8_t* base;
+    size_t used_slots;
+} key_arena_chunk_t;
 
 static pthread_mutex_t g_hwc_lock = PTHREAD_MUTEX_INITIALIZER;
 static const vine_hw_module_t* g_real_module = NULL;
@@ -243,39 +250,63 @@ static int (*g_real_set)(vine_hwc_composer_device_1_t*, size_t,
                          vine_hwc_display_contents_1_t**) = NULL;
 static int (*g_real_close)(vine_hw_device_t*) = NULL;
 
-static bool g_prev_was_passthrough = false;
-static handle_entry_t g_handle_cache[HANDLE_CACHE_CAP];
-static size_t g_handle_cache_count = 0;
+static vine_device_key_cache_t g_device_keys;
+static key_arena_chunk_t* g_key_arena = NULL;
 
-static void clear_handle_cache(void) { g_handle_cache_count = 0; }
-
-// Returns true if handle pointer was previously mapped to a different GPU resource
-// (allocator reused the native_handle_t* address), requiring HWC_GEOMETRY_CHANGED
-// so hwcomposer.waydroid.so flushes its pointer-keyed buffer_map.
-static bool check_and_record_handle(const vine_native_handle_t* ptr, uint32_t host_handle) {
-    for (size_t i = 0; i < g_handle_cache_count; ++i) {
-        if (g_handle_cache[i].ptr == ptr) {
-            if (g_handle_cache[i].host_handle != host_handle) {
-                clear_handle_cache();
-                g_handle_cache[0].ptr = ptr;
-                g_handle_cache[0].host_handle = host_handle;
-                g_handle_cache_count = 1;
-                return true;
-            }
-            return false;
+// Caller holds g_hwc_lock. Returns a brand-new, never-reused 128-byte slot.
+static void* alloc_unique_handle_slot_locked(void) {
+    if (!g_key_arena || g_key_arena->used_slots >= KEY_ARENA_SLOTS_PER_CHUNK) {
+        key_arena_chunk_t* chunk = (key_arena_chunk_t*)calloc(1, sizeof(*chunk));
+        if (!chunk) return NULL;
+        void* mem = mmap(NULL, KEY_ARENA_CHUNK_BYTES, PROT_READ | PROT_WRITE,
+                         MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
+        if (mem == MAP_FAILED) {
+            free(chunk);
+            return NULL;
         }
+        chunk->base = (uint8_t*)mem;
+        chunk->used_slots = 0;
+        chunk->next = g_key_arena;
+        g_key_arena = chunk;
     }
-    if (g_handle_cache_count >= HANDLE_CACHE_CAP) {
-        clear_handle_cache();
-        g_handle_cache[0].ptr = ptr;
-        g_handle_cache[0].host_handle = host_handle;
-        g_handle_cache_count = 1;
-        return true;
+    void* slot = g_key_arena->base + (g_key_arena->used_slots * VINE_HANDLE_KEY_SLOT_BYTES);
+    ++g_key_arena->used_slots;
+    return slot;
+}
+
+static void reset_device_key_cache_locked(void) {
+    memset(&g_device_keys, 0, sizeof(g_device_keys));
+}
+
+// Maps a Kumquat host_handle to a stable, never-reused native_handle_t* slot
+// and refreshes the slot's copied bytes from src on every frame so both cache
+// misses and hits see live fds/ints while hwcomposer.waydroid.so's pointer-keyed
+// buffer_map stays collision-free across app force-stop/relaunch and reallocs.
+static const vine_native_handle_t* resolve_stable_gpu_handle(const vine_native_handle_t* src,
+                                                             uint32_t host_handle,
+                                                             void** new_slot_out) {
+    *new_slot_out = NULL;
+    if (!src || host_handle == 0) return src;
+    pthread_mutex_lock(&g_hwc_lock);
+    void* slot = vine_device_key_find(&g_device_keys, host_handle);
+    bool created = false;
+    if (!slot) {
+        slot = alloc_unique_handle_slot_locked();
+        created = (slot != NULL);
     }
-    g_handle_cache[g_handle_cache_count].ptr = ptr;
-    g_handle_cache[g_handle_cache_count].host_handle = host_handle;
-    ++g_handle_cache_count;
-    return false;
+    const bool copied =
+        slot && vine_copy_native_handle_to_slot(slot, VINE_HANDLE_KEY_SLOT_BYTES, src);
+    pthread_mutex_unlock(&g_hwc_lock);
+    if (!copied) return src;
+    if (created) *new_slot_out = slot;
+    return (const vine_native_handle_t*)slot;
+}
+
+static void commit_stable_gpu_handle(uint32_t host_handle, void* new_slot) {
+    if (!new_slot || host_handle == 0) return;
+    pthread_mutex_lock(&g_hwc_lock);
+    vine_device_key_insert(&g_device_keys, host_handle, new_slot);
+    pthread_mutex_unlock(&g_hwc_lock);
 }
 
 static int vine_hwc_prepare(vine_hwc_composer_device_1_t* dev, size_t numDisplays,
@@ -313,25 +344,23 @@ static int vine_hwc_set(vine_hwc_composer_device_1_t* dev, size_t numDisplays,
         vine_hwc_can_passthrough(d0, &gpu_info);
 
     if (!is_device_passthrough) {
-        uint32_t orig_flags = 0;
-        bool forced_geom = false;
-        pthread_mutex_lock(&g_hwc_lock);
-        if (g_prev_was_passthrough) {
-            g_prev_was_passthrough = false;
-            clear_handle_cache();
-            if (d0) {
-                orig_flags = d0->flags;
-                d0->flags |= VINE_HWC_GEOMETRY_CHANGED;
-                forced_geom = true;
+        // Also key CLIENT framebuffer target handles by monotonic host_handle so
+        // FramebufferSurface reallocations can never hit stale buffer_map entries.
+        if (d0 && d0->numHwLayers >= 1) {
+            vine_hwc_layer_1_t* target = &d0->hwLayers[d0->numHwLayers - 1];
+            vine_gpu_handle_info_t fb_info;
+            if (target->compositionType == VINE_HWC_FRAMEBUFFER_TARGET &&
+                vine_hwc_extract_gpu_handle(target->handle, &fb_info)) {
+                const vine_native_handle_t* saved_handle = target->handle;
+                void* new_slot = NULL;
+                target->handle = resolve_stable_gpu_handle(saved_handle, fb_info.host_handle, &new_slot);
+                const int rc = real_set(dev, numDisplays, displays);
+                target->handle = saved_handle;
+                if (rc == 0) commit_stable_gpu_handle(fb_info.host_handle, new_slot);
+                return rc;
             }
-        } else if (d0 && (d0->flags & VINE_HWC_GEOMETRY_CHANGED)) {
-            clear_handle_cache();
         }
-        pthread_mutex_unlock(&g_hwc_lock);
-
-        const int rc = real_set(dev, numDisplays, displays);
-        if (forced_geom && d0) d0->flags = orig_flags;
-        return rc;
+        return real_set(dev, numDisplays, displays);
     }
 
     // Single-layer fullscreen DEVICE passthrough path:
@@ -341,18 +370,13 @@ static int vine_hwc_set(vine_hwc_composer_device_1_t* dev, size_t numDisplays,
     d0->hwLayers[0].acquireFenceFd = -1;
     wait_and_close_acquire_fence(acquire_fd, 500);
 
-    // 2. Track pointer reuse & mode transitions so hwcomposer.waydroid.so clears
-    //    its pointer-keyed wl_buffer map whenever a handle address is recycled.
-    bool need_geom_clear = false;
-    pthread_mutex_lock(&g_hwc_lock);
-    if (!g_prev_was_passthrough || (d0->flags & VINE_HWC_GEOMETRY_CHANGED)) {
-        clear_handle_cache();
-        need_geom_clear = true;
-    }
-    if (check_and_record_handle(d0->hwLayers[0].handle, gpu_info.host_handle)) {
-        need_geom_clear = true;
-    }
-    pthread_mutex_unlock(&g_hwc_lock);
+    // 2. Map this Kumquat host_handle to a stable, never-reused native_handle_t*
+    //    slot so hwcomposer.waydroid.so's pointer-keyed buffer_map hits on
+    //    steady-state swapchain frames and ALWAYS misses on brand-new buffers
+    //    after an app force-stop/relaunch (even when scudo reuses heap addresses).
+    void* new_key_slot = NULL;
+    const vine_native_handle_t* key_handle =
+        resolve_stable_gpu_handle(d0->hwLayers[0].handle, gpu_info.host_handle, &new_key_slot);
 
     // 3. Temporarily present layer 0 through HWC_FRAMEBUFFER_TARGET so
     //    hwcomposer.waydroid.so reuses its existing Wayland/android_wlegl/
@@ -361,11 +385,9 @@ static int vine_hwc_set(vine_hwc_composer_device_1_t* dev, size_t numDisplays,
     //    in DEVICE mode; close it here so no eventfd leaks.
     const vine_hwc_layer_1_t saved_layer0 = d0->hwLayers[0];
     const vine_hwc_layer_1_t saved_target = d0->hwLayers[1];
-    const uint32_t saved_flags = d0->flags;
     if (saved_target.acquireFenceFd >= 0) close(saved_target.acquireFenceFd);
 
-    if (need_geom_clear) d0->flags |= VINE_HWC_GEOMETRY_CHANGED;
-    d0->hwLayers[1].handle = saved_layer0.handle;
+    d0->hwLayers[1].handle = key_handle;
     d0->hwLayers[1].transform = saved_layer0.transform;
     d0->hwLayers[1].blending = saved_layer0.blending;
     d0->hwLayers[1].sourceCropf = saved_layer0.sourceCropf;
@@ -377,9 +399,10 @@ static int vine_hwc_set(vine_hwc_composer_device_1_t* dev, size_t numDisplays,
 
     const int rc = real_set(dev, numDisplays, displays);
 
+    if (rc == 0) commit_stable_gpu_handle(gpu_info.host_handle, new_key_slot);
+
     const int target_release_fd = d0->hwLayers[1].releaseFenceFd;
     if (target_release_fd >= 0) close(target_release_fd);
-    d0->flags = saved_flags;
     d0->hwLayers[0] = saved_layer0;
     d0->hwLayers[1] = saved_target;
     d0->hwLayers[0].acquireFenceFd = -1;
@@ -393,9 +416,6 @@ static int vine_hwc_set(vine_hwc_composer_device_1_t* dev, size_t numDisplays,
     d0->hwLayers[1].acquireFenceFd = -1;
     d0->hwLayers[1].releaseFenceFd = -1;
 
-    pthread_mutex_lock(&g_hwc_lock);
-    g_prev_was_passthrough = true;
-    pthread_mutex_unlock(&g_hwc_lock);
     return rc;
 }
 
@@ -408,8 +428,7 @@ static int vine_hwc_close(vine_hw_device_t* device) {
         g_real_prepare = NULL;
         g_real_set = NULL;
         g_real_close = NULL;
-        g_prev_was_passthrough = false;
-        clear_handle_cache();
+        reset_device_key_cache_locked();
         sync_disconnect();
     }
     pthread_mutex_unlock(&g_hwc_lock);
@@ -434,8 +453,7 @@ static int wrapped_hwc_open(const vine_hw_module_t* module, const char* id,
         g_real_prepare = hwc->prepare;
         g_real_set = hwc->set;
         g_real_close = hwc->common.close;
-        g_prev_was_passthrough = false;
-        clear_handle_cache();
+        reset_device_key_cache_locked();
         hwc->prepare = vine_hwc_prepare;
         hwc->set = vine_hwc_set;
         hwc->common.close = vine_hwc_close;
