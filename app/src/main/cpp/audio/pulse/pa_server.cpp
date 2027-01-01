@@ -1,3 +1,4 @@
+#include "../../utils/completion_port.h"
 #include "pa_server.h"
 
 #include <algorithm>
@@ -11,6 +12,7 @@
 #include <map>
 #include <mutex>
 #include <poll.h>
+#include <sys/eventfd.h>
 #include <sys/socket.h>
 #include <sys/time.h>
 #include <sys/un.h>
@@ -211,8 +213,11 @@ public:
         for (auto& [index, s] : playbacks_) ended(*s);
         playbacks_.clear();
         records_.clear();
+        if (signal >= 0) close(signal);
         if (fd_ >= 0) close(fd_);
     }
+    int signal = eventfd(0, EFD_NONBLOCK | EFD_CLOEXEC);
+    CompletionPort::Key socket_key = 0, signal_key = 0;
     int fd() const { return fd_; }
     bool wants_write() const { return !out_.empty(); }
     bool on_readable();
@@ -446,10 +451,10 @@ void Connection::create_playback(uint32_t tag, TagReader& r) {
     s->index = next_index_++;
 
     Playback* raw = s.get();
-    Server* server = server_;
-    s->device = server_->backend()->open_output(s->ss, [raw, server](uint8_t* dst, size_t bytes) {
+    s->device = server_->backend()->open_output(s->ss, [raw, wake = signal](uint8_t* dst, size_t bytes) {
         raw->pull(dst, bytes);
-        server->wake();
+        const uint64_t one = 1;
+        (void)!write(wake, &one, sizeof one);
     });
     if (!s->device) {
         error(tag, kErrNoEntity);
@@ -495,10 +500,10 @@ void Connection::create_record(uint32_t tag, TagReader& r) {
     s->index = next_index_++;
 
     Record* raw = s.get();
-    Server* server = server_;
-    s->device = server_->backend()->open_input(s->ss, [raw, server](const uint8_t* src, size_t bytes) {
+    s->device = server_->backend()->open_input(s->ss, [raw, wake = signal](const uint8_t* src, size_t bytes) {
         raw->push(src, bytes);
-        server->wake();
+        const uint64_t one = 1;
+        (void)!write(wake, &one, sizeof one);
     });
     if (!s->device) {
         error(tag, kErrNoEntity);
@@ -739,7 +744,6 @@ void Connection::packet(const uint8_t* p, size_t n) {
 // ---- server -----------------------------------------------------------
 
 Server::Server(Backend* backend, Log log) : backend_(backend), log_(std::move(log)) {
-    if (pipe2(wake_, O_CLOEXEC | O_NONBLOCK) != 0) wake_[0] = wake_[1] = -1;
     if (pipe2(stop_, O_CLOEXEC | O_NONBLOCK) != 0) stop_[0] = stop_[1] = -1;
 }
 
@@ -749,8 +753,6 @@ Server::~Server() {
         close(listen_fd_);
         unlink(path_.c_str());
     }
-    for (int f : wake_)
-        if (f >= 0) close(f);
     for (int f : stop_)
         if (f >= 0) close(f);
 }
@@ -779,54 +781,48 @@ bool Server::listen(const std::string& path, std::string* error) {
     return true;
 }
 
-void Server::wake() {
-    if (wake_[1] >= 0) (void)!write(wake_[1], "w", 1);
-}
-
 void Server::stop() {
     if (stop_[1] >= 0) (void)!write(stop_[1], "s", 1);
 }
 
 bool Server::run() {
-    for (;;) {
-        std::vector<pollfd> pfds;
-        pfds.push_back({stop_[0], POLLIN, 0});
-        pfds.push_back({wake_[0], POLLIN, 0});
-        pfds.push_back({listen_fd_, POLLIN, 0});
-        for (auto& c : conns_) pfds.push_back({c->fd(), (short)(POLLIN | (c->wants_write() ? POLLOUT : 0)), 0});
-        if (poll(pfds.data(), pfds.size(), -1) < 0) {
-            if (errno == EINTR) continue;
-            return false;
+    CompletionPort port;
+    if (!port.watch(stop_[0], EPOLLIN, [&](uint32_t) { port.stop(); })) return false;
+    // A device signals only its connection. Retiring both keys before
+    // destruction invalidates any second event in the current CQ batch.
+    auto service = [&](Connection* c, uint32_t events) {
+        bool keep = (events & EPOLLIN) ? c->on_readable() : !(events & (EPOLLERR | EPOLLHUP));
+        if (keep) {
+            c->service();
+            keep = c->flush() && port.update(c->socket_key, c->wants_write() ? EPOLLIN | EPOLLOUT : EPOLLIN);
         }
-        if (pfds[0].revents) return true;
-        if (pfds[1].revents) {
-            char buf[256];
-            while (read(wake_[0], buf, sizeof buf) > 0) {}
+        if (!keep) {
+            port.cancel(c->socket_key);
+            port.cancel(c->signal_key);
+            conns_.erase(std::find_if(conns_.begin(), conns_.end(), [c](auto& p) { return p.get() == c; }));
+            log("client gone");
         }
-        if (pfds[2].revents & POLLIN) {
-            const int fd = accept4(listen_fd_, nullptr, nullptr, SOCK_CLOEXEC | SOCK_NONBLOCK);
-            if (fd >= 0) {
-                conns_.push_back(std::make_unique<Connection>(this, fd));
-                log("client connected");
-            }
+    };
+    if (!port.watch(listen_fd_, EPOLLIN, [&](uint32_t) {
+        const int fd = accept4(listen_fd_, nullptr, nullptr, SOCK_CLOEXEC | SOCK_NONBLOCK);
+        if (fd < 0) return;
+        auto owned = std::make_unique<Connection>(this, fd);
+        auto* c = owned.get();
+        c->socket_key = port.watch(fd, EPOLLIN, [&, c](uint32_t events) { service(c, events); });
+        c->signal_key = port.watch(c->signal, EPOLLIN, [&, c](uint32_t) {
+            uint64_t count;
+            (void)!read(c->signal, &count, sizeof count);
+            service(c, 0);
+        });
+        if (!c->socket_key || !c->signal_key) {
+            port.cancel(c->socket_key);
+            port.cancel(c->signal_key);
+            return;
         }
-        for (size_t i = 3, k = 0; i < pfds.size(); ++i) {
-            Connection* c = conns_[k].get();
-            bool keep = true;
-            if (pfds[i].revents & POLLIN) keep = c->on_readable();
-            else if (pfds[i].revents & (POLLERR | POLLHUP)) keep = false;
-            if (keep) {
-                c->service();
-                keep = c->flush();
-            }
-            if (keep) {
-                ++k;
-            } else {
-                conns_.erase(conns_.begin() + (ptrdiff_t)k);
-                log("client gone");
-            }
-        }
-    }
+        conns_.push_back(std::move(owned));
+        log("client connected");
+    })) return false;
+    return port.run();
 }
 
 // ---- clock backend ----------------------------------------------------

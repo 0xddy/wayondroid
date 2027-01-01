@@ -1,5 +1,7 @@
 #include "display_bridge.h"
 #include "../utils/vine_log.h"
+#include "../utils/completion_port.h"
+#include <utility>
 
 #include <cstring>
 #include <cerrno>
@@ -68,29 +70,49 @@ bool DisplayBridge::open(const std::string& vinefb_path, std::string* error) {
 void DisplayBridge::close() {
     stop();
     set_surface(nullptr);
+    consume_control();
     std::lock_guard<std::mutex> lock(mapping_);
     reader_.close();
 }
 
 void DisplayBridge::set_surface(ANativeWindow* window) {
-    std::lock_guard<std::mutex> lock(window_mutex_);
-    if (window_) ANativeWindow_release(window_);
-    window_ = window;
-    window_w_ = window_h_ = 0; // geometry is applied again on the next frame
-    force_redraw_.store(true);
-    if (window_) ANativeWindow_acquire(window_);
-    gpu_.set_window(window_);
+    if (window) ANativeWindow_acquire(window);
+    {
+        std::lock_guard<std::mutex> lock(control_mutex_);
+        std::swap(next_window_, window);
+        window_changed_ = true;
+    }
+    if (window) ANativeWindow_release(window);
     wake();
-    apply_frame_rate();
 }
 
 void DisplayBridge::set_frame_rate(int refresh_hz) {
-    std::lock_guard<std::mutex> lock(window_mutex_);
-    refresh_hz_ = refresh_hz;
-    apply_frame_rate();
+    {
+        std::lock_guard<std::mutex> lock(control_mutex_);
+        next_hz_ = refresh_hz;
+        rate_changed_ = true;
+    }
+    wake();
 }
 
-void DisplayBridge::apply_frame_rate() {
+void DisplayBridge::consume_control() {
+    ANativeWindow* next = nullptr;
+    bool changed;
+    {
+        std::lock_guard<std::mutex> lock(control_mutex_);
+        changed = std::exchange(window_changed_, false);
+        if (!changed && !rate_changed_) return;
+        if (changed) next = std::exchange(next_window_, nullptr);
+        refresh_hz_ = next_hz_;
+        rate_changed_ = false;
+    }
+    if (changed) {
+        gpu_.set_window(next);
+        if (window_) ANativeWindow_release(window_);
+        window_ = next;
+        window_w_ = window_h_ = 0;
+        force_redraw_.store(true);
+    }
     gpu_.set_frame_rate((float)refresh_hz_);
     if (window_ && window_set_frame_rate()) window_set_frame_rate()(window_, (float)refresh_hz_, 0);
 }
@@ -117,6 +139,11 @@ void DisplayBridge::on_frames(std::function<void()> available, std::function<voi
     submitted_ = std::move(submitted);
 }
 
+void DisplayBridge::on_next_frame(std::function<void()> callback) {
+    std::lock_guard<std::mutex> lock(control_mutex_);
+    next_frame_.swap(callback);
+}
+
 bool DisplayBridge::start() {
     std::lock_guard<std::mutex> lock(lifecycle_);
     if (running_.load()) return true;
@@ -138,7 +165,17 @@ void DisplayBridge::loop() {
     pthread_setname_np(pthread_self(), "VineDisplay");
 #endif
     int frames = -1;
+    CompletionPort loop;
+    CompletionPort::Key subscription = 0;
+    bool dirty = true;
+    auto control = loop.watch(wake_, EPOLLIN, [&](uint32_t) {
+        uint64_t count;
+        (void)!read(wake_, &count, sizeof count);
+        dirty = true;
+    });
+    std::vector<pollfd> transient;
     while (running_.load()) {
+        if (dirty) { consume_control(); dirty = false; }
         if (frames < 0) {
             frames = subscribe(reader_.path());
             if (reader_.replaced()) {
@@ -154,6 +191,24 @@ void DisplayBridge::loop() {
                 }
             }
             gpu_.set_notifications(frames);
+            if (frames >= 0) {
+                subscription = loop.watch(frames, EPOLLIN, [&](uint32_t) {
+                    char buf[4096];
+                    ssize_t n;
+                    do { n = read(frames, buf, sizeof buf); } while (n > 0 || (n < 0 && errno == EINTR));
+                    if (!n || errno != EAGAIN) {
+                        loop.cancel(subscription);
+                        gpu_.set_notifications(-1);
+                        ::close(frames);
+                        frames = -1;
+                    }
+                });
+                if (!subscription) {
+                    gpu_.set_notifications(-1);
+                    ::close(frames);
+                    frames = -1;
+                }
+            }
         }
         if (frames >= 0 && available_) {
             FrameInfo frame;
@@ -162,34 +217,35 @@ void DisplayBridge::loop() {
                 callback();
             }
         }
-        if (draw_if_changed() && submitted_) {
-            auto callback = std::move(submitted_);
-            callback();
+        if (draw_if_changed()) {
+            std::function<void()> next;
+            {
+                std::lock_guard<std::mutex> lock(control_mutex_);
+                next.swap(next_frame_);
+            }
+            if (submitted_) {
+                auto callback = std::move(submitted_);
+                callback();
+            }
+            if (next) next();
         }
-        pollfd fds[] = {{wake_, POLLIN, 0}, {frames, POLLIN, 0}, {gpu_.pending_fd(), POLLIN, 0}};
         int timeout = gpu_.timeout_ms();
-        // Only retry while the display server is starting or disconnected.
         if (frames < 0 && (timeout < 0 || timeout > 200)) timeout = 200;
-        if (poll(fds, 3, timeout) < 0) {
+        transient.clear();
+        if (!control) transient.push_back({wake_, POLLIN, 0});
+        const int gpuFd = gpu_.pending_fd();
+        if (gpuFd >= 0) transient.push_back({gpuFd, POLLIN, 0});
+        if (loop.wait(transient, timeout) < 0) {
             if (errno == EINTR) continue;
             break;
         }
-        if (fds[0].revents) {
+        if (!control && transient.front().revents) {
             uint64_t count;
             (void)!read(wake_, &count, sizeof count);
+            dirty = true;
         }
         if (!running_.load()) break;
-        if (fds[1].revents) {
-            char buf[4096];
-            ssize_t n;
-            do { n = read(frames, buf, sizeof buf); } while (n > 0 || (n < 0 && errno == EINTR));
-            if (!n || errno != EAGAIN) {
-                gpu_.set_notifications(-1);
-                ::close(frames);
-                frames = -1;
-            }
-        }
-        gpu_.advance(fds[2].revents);
+        gpu_.advance(gpuFd >= 0 ? transient.back().revents : 0);
     }
     gpu_.cancel_pending();
     gpu_.set_notifications(-1);
@@ -197,7 +253,6 @@ void DisplayBridge::loop() {
 }
 
 bool DisplayBridge::draw_if_changed() {
-    std::lock_guard<std::mutex> lock(window_mutex_);
     if (!window_) return false;
 
     const uint32_t seq = reader_.sequence();

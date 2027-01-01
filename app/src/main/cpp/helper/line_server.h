@@ -1,9 +1,10 @@
 #pragma once
 
 #include <cstdint>
-#include <poll.h>
+#include "../utils/completion_port.h"
 #include <string>
 #include <deque>
+#include <unordered_map>
 #include <vector>
 
 namespace vine {
@@ -24,6 +25,7 @@ public:
     bool listen_debug(const std::string& path, std::string* error);
 
 protected:
+    CompletionPort port_;
     virtual void dispatch(const std::string& id, const std::string& cmd, const std::vector<std::string>& args) = 0;
     // Return the next deadline (-1 to sleep until a descriptor is ready).
     virtual int prepare_wait(std::vector<pollfd>&) { return 200; }
@@ -40,13 +42,15 @@ private:
     void write_out(const std::string& line);
     struct Peer {
         int fd;
-        int64_t deadline;
-        std::string token, original, input, output;
+        CompletionPort::Key socket = 0, deadline = 0;
+        std::string original, input, output;
         size_t sent = 0;
     };
-    void serve_debug(Peer& peer, short events);
+    void accept_debug();
+    void close_debug(const std::string& token);
+    void serve_debug(const std::string& token, uint32_t events);
     void drain_out();
-    std::vector<Peer> peers_;
+    std::unordered_map<std::string, Peer> peers_;
     uint64_t serial_ = 0;
     std::deque<std::string> output_;
     size_t offset_ = 0, queued_ = 0;

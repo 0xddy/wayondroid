@@ -100,7 +100,7 @@ RootlessServer::~RootlessServer() {
 
 bool RootlessServer::path_allowed(const std::string& path) const {
     return !options_.base_dir.empty() && path.size() > options_.base_dir.size() && path[0] == '/' &&
-           path_is_within(path, options_.base_dir);
+           path_is_within(path, options_.base_dir) && !path_is_within(options_.base_dir, path);
 }
 
 Instance* RootlessServer::find(const std::string& instance) {
@@ -125,12 +125,6 @@ int RootlessServer::prepare_wait(std::vector<pollfd>& fds) {
         if (ms >= 0 && (wait < 0 || ms < wait)) wait = ms;
     };
     for (const auto& entry : instances_) shorten(entry.second->prepare_wait(fds));
-    const auto now = monotonic_ms();
-    for (const auto& entry : jobs_) {
-        const auto& job = entry.second.job;
-        if (job.fd >= 0) fds.push_back({job.fd, POLLIN, 0});
-        if (job.deadline >= 0) shorten((int)std::max<int64_t>(0, job.deadline - now));
-    }
     return wait;
 }
 
@@ -139,62 +133,135 @@ void RootlessServer::submit(const std::string& id, Instance* in, const std::vect
     if (id == "-" || jobs_.count(id) || jobs_.size() >= 16) return reply(id, false, "guest command queue busy");
     auto job = in->submit(args, timeout);
     if (job.pid < 0) return reply(id, false, job.error);
-    jobs_.emplace(id, Pending{in->config().id, std::move(job), std::move(complete)});
+    auto& p = jobs_.emplace(id, Pending{in->config().id, std::move(job), std::move(complete)}).first->second;
+    children_.emplace(p.job.pid, id);
+    p.pipe = port_.watch(p.job.fd, EPOLLIN, [this, id](uint32_t) { advance(id); });
+    if (!p.pipe) {
+        disconnected(id);
+        return reply(id, false, "could not register guest pipe");
+    }
+    p.deadline = port_.at(p.job.deadline, [this, id] {
+        auto it = jobs_.find(id);
+        if (it == jobs_.end()) return;
+        it->second.job.timed_out = true;
+        retire(it->second);
+        advance(id);
+    });
+}
+
+// A command has two independent completions, pipe EOF and child exit.
+// Neither ordering requires inspecting any unrelated command.
+void RootlessServer::advance(const std::string& id) {
+    auto it = jobs_.find(id);
+    if (it == jobs_.end()) return;
+    auto& p = it->second;
+    if (p.job.fd >= 0 && p.job.drain()) {
+        port_.cancel(p.pipe);
+        close(p.job.fd);
+        p.job.fd = -1;
+        p.pipe = 0;
+    }
+    if (p.job.pid > 0 || p.job.fd >= 0) return;
+    port_.cancel(p.deadline);
+    auto done = std::move(p);
+    jobs_.erase(it);
+    if (done.complete) done.complete(done.job);
+}
+
+void RootlessServer::retire(Pending& p) {
+    port_.cancel(p.pipe);
+    port_.cancel(p.deadline);
+    p.pipe = p.deadline = 0;
+    p.job.cancel();
 }
 
 void RootlessServer::disconnected(const std::string& id) {
     auto it = jobs_.find(id);
     if (it == jobs_.end()) return;
     it->second.complete = {};
-    it->second.job.cancel();
+    retire(it->second);
+    if (it->second.job.pid < 0) jobs_.erase(it);
 }
 
 void RootlessServer::cancel_for(const std::string& name) {
-    for (auto& [id, p] : jobs_) {
-        if (p.instance != name || !p.complete) continue;
-        p.complete = {};
-        p.job.cancel();
+    std::vector<std::string> ids;
+    for (auto& [id, p] : jobs_) if (p.instance == name && p.complete) ids.push_back(id);
+    for (const auto& id : ids) {
+        disconnected(id);
         reply(id, false, "instance stopped");
     }
 }
 
+void RootlessServer::reap_children() {
+    for (;;) {
+        int status;
+        const auto pid = waitpid(-1, &status, WNOHANG);
+        if (pid < 0 && errno == EINTR) continue;
+        if (pid <= 0) break;
+        auto it = children_.find(pid);
+        if (it != children_.end()) {
+            auto id = std::move(it->second);
+            children_.erase(it);
+            auto& job = jobs_.at(id).job;
+            job.pid = -1;
+            if (WIFEXITED(status)) job.exit_code = WEXITSTATUS(status);
+            advance(id);
+            continue;
+        }
+        auto removal = removals_.find(pid);
+        if (removal != removals_.end()) {
+            const bool ok = WIFEXITED(status) && WEXITSTATUS(status) == 0;
+            reply(removal->second.id, ok, ok ? "" : "could not delete everything");
+            removals_.erase(removal);
+            continue;
+        }
+        for (const auto& entry : instances_) if (entry.second->record_exit(pid, status)) break;
+    }
+}
+
+bool RootlessServer::removing(const std::string& path) const {
+    for (const auto& [pid, r] : removals_)
+        if (path_is_within(path, r.path) || path_is_within(r.path, path)) return true;
+    return false;
+}
+
 void RootlessServer::tick() {
     uint64_t count;
-    if (child_event >= 0) (void)!read(child_event, &count, sizeof count);
-    for (auto it = jobs_.begin(); it != jobs_.end();) {
-        auto& p = it->second;
-        if (!p.job.advance()) { ++it; continue; }
-        if (p.complete) p.complete(p.job);
-        it = jobs_.erase(it);
-    }
+    if (child_event < 0 || read(child_event, &count, sizeof count) > 0) reap_children();
     for (auto& [name, in] : instances_) {
         in->poll();
-        if (in->stopping() || !in->active()) cancel_for(name);
-        if (in->stopping()) continue;
+        auto& last = last_state_[name];
+        if (in->stopping()) {
+            if (last != "stopping" && !stops_.count(name)) cancel_for(name);
+            last = "stopping";
+            continue;
+        }
+        if (!in->active() && last != "stopping" && last != rootless::state_name(in->state())) cancel_for(name);
         auto stop = stops_.find(name);
         if (stop != stops_.end()) {
             for (const auto& id : stop->second) reply(id, true, rootless::state_name(in->state()));
             stops_.erase(stop);
         }
         const std::string now = rootless::state_name(in->state());
-        std::string& last = last_state_[name];
         if (now != last) {
             last = now;
-            emit("state", {name, now, in->state() == Instance::State::Error ? in->error() : ""});
+            emit("state", {name, now, in->state() == Instance::State::Error ? in->error() : "", in->config().run});
         }
     }
 }
 
 void RootlessServer::shutdown() {
-    for (auto& [id, p] : jobs_) p.job.cancel();
+    std::vector<std::string> ids;
+    for (auto& [id, p] : jobs_) ids.push_back(id);
+    for (auto& id : ids) disconnected(id);
     for (auto& [name, in] : instances_) in->stop();
     for (;;) {
-        bool busy = !jobs_.empty();
+        bool busy = !jobs_.empty() || !removals_.empty();
         for (const auto& entry : instances_) busy |= entry.second->stopping();
         if (!busy) break;
         std::vector<pollfd> fds;
         const int timeout = prepare_wait(fds);
-        ::poll(fds.data(), fds.size(), timeout);
+        port_.wait(fds, timeout);
         tick();
     }
 }
@@ -271,6 +338,7 @@ void RootlessServer::cmd_start(const std::string& id, const std::vector<std::str
     const std::string& path = args[1];
     if (!valid_name(name, 64)) return reply(id, false, "invalid instance id");
     if (!path_allowed(path)) return reply(id, false, "instance path is outside the instances directory");
+    if (removing(path)) return reply(id, false, "instance is being deleted");
     if (Instance* old = find(name)) {
         if (old->active() || old->stopping()) return reply(id, false, "instance is already running");
         instances_.erase(name);
@@ -285,7 +353,8 @@ void RootlessServer::cmd_start(const std::string& id, const std::vector<std::str
         const size_t eq = args[i].find('=');
         if (eq == std::string::npos) continue;
         const std::string k = args[i].substr(0, eq), v = args[i].substr(eq + 1);
-        if (k == "width") cfg.width = to_int(v, cfg.width);
+        if (k == "run") cfg.run = v;
+        else if (k == "width") cfg.width = to_int(v, cfg.width);
         else if (k == "height") cfg.height = to_int(v, cfg.height);
         else if (k == "dpi") cfg.dpi = to_int(v, cfg.dpi);
         else if (k == "refresh") cfg.refresh_hz = to_int(v, cfg.refresh_hz);
@@ -301,13 +370,13 @@ void RootlessServer::cmd_start(const std::string& id, const std::vector<std::str
     auto in = std::make_unique<Instance>(cfg);
     std::string error;
     if (!in->start(&error)) {
-        emit("state", {name, "error", error});
+        emit("state", {name, "error", error, cfg.run});
         last_state_[name] = "error";
         return reply(id, false, error);
     }
     instances_[name] = std::move(in);
     last_state_[name] = "booting";
-    emit("state", {name, "booting", ""});
+    emit("state", {name, "booting", "", cfg.run});
     reply(id, true, "init_pid=-1");
 }
 
@@ -377,9 +446,11 @@ void RootlessServer::cmd_launch(const std::string& id, const std::vector<std::st
 
 void RootlessServer::cmd_rmtree(const std::string& id, const std::vector<std::string>& args) {
     if (args.empty() || !path_allowed(args[0])) return reply(id, false, "path is outside the instances directory");
+    if (removals_.size() >= 2 || removing(args[0])) return reply(id, false, "deletion is busy");
     for (auto it = instances_.begin(); it != instances_.end();) {
         const bool inside = path_is_within(it->second->config().path, args[0]);
-        if (inside && it->second->active()) return reply(id, false, "instance is still running");
+        if ((inside || path_is_within(args[0], it->second->config().path)) &&
+            (it->second->active() || it->second->stopping())) return reply(id, false, "instance is still running");
         if (inside) {
             last_state_.erase(it->first);
             it = instances_.erase(it);
@@ -389,8 +460,9 @@ void RootlessServer::cmd_rmtree(const std::string& id, const std::vector<std::st
     }
     struct stat st{};
     if (lstat(args[0].c_str(), &st) == 0 && S_ISLNK(st.st_mode)) return reply(id, false, "refusing to delete a symlink");
-    const bool ok = remove_recursive(args[0]);
-    reply(id, ok, ok ? "" : "could not delete everything");
+    const auto pid = rootless::submit_removal(args[0]);
+    if (pid < 0) return reply(id, false, "could not start deletion");
+    removals_.emplace(pid, Removal{id, args[0]});
 }
 
 } // namespace vine

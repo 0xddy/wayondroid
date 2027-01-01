@@ -8,6 +8,8 @@
 #include <vector>
 
 #include "input_lines.h"
+#include "../../utils/completion_port.h"
+#include <list>
 
 // A small Wayland server for one kind of client: Waydroid's hwcomposer
 // (hwcomposer.waydroid) in single-window mode. SurfaceFlinger composes
@@ -52,6 +54,7 @@ struct InputConn {
     int fd = -1;
     std::string buf;
     bool watch = false;
+    CompletionPort::Key key = 0;
 };
 
 class Server {
@@ -101,7 +104,9 @@ private:
     std::vector<std::unique_ptr<Client>> clients_;
     int input_fd_ = -1;
     std::string input_path_;
-    std::vector<InputConn> inputs_;
+    std::list<InputConn> inputs_;
+    CompletionPort port_;
+    void service(Client* client, uint32_t events);
     uint32_t serial_ = 0;
     uint64_t frames_ = 0;
     uint32_t refresh_mhz_ = 60000;

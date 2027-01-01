@@ -44,13 +44,11 @@ void LineServer::reply(const std::string& id, bool ok, const std::string& payloa
     if (id == "-") return;
     const auto body = std::string(ok ? "\tok\t" : "\terr\t") + escape_line(payload);
     if (!id.empty() && id[0] == '#') {
-        for (auto& p : peers_) {
-            if (p.token != id) continue;
-            p.output = p.original + body + "\n";
-            p.deadline = monotonic_ms() + 5000;
-            serve_debug(p, POLLOUT);
-            break;
-        }
+        auto it = peers_.find(id);
+        if (it == peers_.end()) return;
+        auto& p = it->second;
+        p.output = p.original + body + "\n";
+        serve_debug(id, EPOLLOUT);
         return; // Never let a late debug completion escape onto stdout.
     }
     write_out(id + body);
@@ -90,9 +88,34 @@ bool LineServer::listen_debug(const std::string& path, std::string* error) {
 }
 
 // One request per connection. The wire id ("d" for --send) is not unique.
-void LineServer::serve_debug(Peer& p, short events) {
-    if (p.fd < 0) return;
-    if ((events & POLLIN) && p.original.empty()) {
+void LineServer::accept_debug() {
+    const int fd = accept4(debug_fd_, nullptr, nullptr, SOCK_CLOEXEC | SOCK_NONBLOCK);
+    if (fd < 0) return;
+    if (peers_.size() >= 32) { close(fd); return; }
+    const auto token = "#" + std::to_string(++serial_);
+    auto& p = peers_[token];
+    p.fd = fd;
+    p.socket = port_.watch(fd, EPOLLIN, [this, token](uint32_t events) { serve_debug(token, events); });
+    if (!p.socket) return close_debug(token);
+    p.deadline = port_.at(port_.now() + 2000, [this, token] { close_debug(token); });
+}
+
+void LineServer::close_debug(const std::string& token) {
+    auto it = peers_.find(token);
+    if (it == peers_.end()) return;
+    auto& p = it->second;
+    port_.cancel(p.socket);
+    port_.cancel(p.deadline);
+    close(p.fd);
+    if (p.output.empty() && !p.original.empty()) disconnected(token);
+    peers_.erase(it);
+}
+
+void LineServer::serve_debug(const std::string& token, uint32_t events) {
+    auto it = peers_.find(token);
+    if (it == peers_.end()) return;
+    auto& p = it->second;
+    if ((events & EPOLLIN) && p.original.empty()) {
         char buf[4096];
         const auto n = read(p.fd, buf, sizeof buf);
         if (n < 0 && (errno == EAGAIN || errno == EINTR)) return;
@@ -103,22 +126,27 @@ void LineServer::serve_debug(Peer& p, short events) {
             const size_t tab = p.input.find('\t');
             if (tab > 0 && tab < end) {
                 p.original = p.input.substr(0, tab);
-                p.deadline = -1;
-                handle_line(p.token + p.input.substr(tab, end - tab));
+                port_.cancel(p.deadline);
+                p.deadline = 0;
+                if (!port_.update(p.socket, 0)) return close_debug(token);
+                const auto request = token + p.input.substr(tab, end - tab);
                 p.input.clear();
+                handle_line(request); // A synchronous reply may already have erased this peer.
                 return;
             }
         }
-    } else if ((events & POLLOUT) && !p.output.empty()) {
+    } else if ((events & EPOLLOUT) && !p.output.empty()) {
         const auto n = send(p.fd, p.output.data() + p.sent, p.output.size() - p.sent, MSG_NOSIGNAL);
-        if (n < 0 && (errno == EAGAIN || errno == EINTR)) return;
-        if (n > 0 && (p.sent += n) != p.output.size()) return;
-    } else if (!events && (p.deadline < 0 || monotonic_ms() < p.deadline)) {
-        return;
+        if (n > 0) p.sent += n;
+        if ((n < 0 && (errno == EAGAIN || errno == EINTR)) || (n > 0 && p.sent < p.output.size())) {
+            if (!p.deadline) {
+                if (!port_.update(p.socket, EPOLLOUT)) return close_debug(token);
+                p.deadline = port_.at(port_.now() + 5000, [this, token] { close_debug(token); });
+            }
+            return;
+        }
     }
-    close(p.fd);
-    p.fd = -1;
-    if (p.output.empty()) disconnected(p.token);
+    close_debug(token);
 }
 
 int line_server_send(const std::string& path, const std::vector<std::string>& request) {
@@ -159,32 +187,12 @@ int LineServer::run() {
     std::vector<pollfd> fds;
     while (!quit_) {
         fds = {{in_fd_, POLLIN, 0}, {debug_fd_, POLLIN, 0}, {output_.empty() ? -1 : out_fd_, POLLOUT, 0}};
-        const auto now = monotonic_ms();
-        int wait = -1;
-        for (auto& p : peers_) {
-            const short events = p.original.empty() ? POLLIN : p.output.empty() ? 0 : POLLOUT;
-            fds.push_back({p.fd, events, 0});
-            if (p.deadline < 0) continue;
-            int left = (int)std::max<int64_t>(0, p.deadline - now);
-            if (wait < 0 || left < wait) wait = left;
-        }
-        const int next = prepare_wait(fds);
-        if (wait < 0 || (next >= 0 && next < wait)) wait = next;
-        const int pr = poll(fds.data(), fds.size(), wait);
+        const int timeout = prepare_wait(fds);
+        const int pr = port_.wait(fds, timeout);
         if (pr < 0 && errno != EINTR) break;
         if (pr < 0) { tick(); continue; }
         if (fds[2].revents) drain_out();
-        for (size_t i = peers_.size(); i-- > 0;) {
-            serve_debug(peers_[i], fds[3 + i].revents);
-            if (peers_[i].fd < 0) peers_.erase(peers_.begin() + i);
-        }
-        if (fds[1].revents & POLLIN) {
-            int c = accept4(debug_fd_, nullptr, nullptr, SOCK_CLOEXEC | SOCK_NONBLOCK);
-            if (c >= 0) {
-                if (peers_.size() >= 32) close(c);
-                else peers_.push_back({c, monotonic_ms() + 2000, "#" + std::to_string(++serial_), {}, {}, {}});
-            }
-        }
+        if (fds[1].revents & POLLIN) accept_debug();
         if (fds[0].revents) {
             const ssize_t n = read(in_fd_, buf, sizeof(buf));
             if (n == 0 || (n < 0 && errno != EINTR && errno != EAGAIN)) {
@@ -206,7 +214,7 @@ int LineServer::run() {
     }
     shutdown();
     drain_out();
-    for (auto& p : peers_) if (p.fd >= 0) close(p.fd);
+    for (auto& entry : peers_) close(entry.second.fd);
     if (debug_fd_ >= 0) close(debug_fd_);
     return 0;
 }

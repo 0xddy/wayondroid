@@ -6,12 +6,14 @@
 #include <poll.h>
 #include <string>
 #include <vector>
+#include <unordered_map>
 #include <sys/types.h>
 
 namespace vine::rootless {
 
 struct InstanceConfig {
     std::string id;
+    std::string run;           // opaque generation echoed on every lifecycle completion
     std::string path;            // the instance dir
     std::string lib_dir;         // libtawcroot.so, libbinderd.so, libvine_wl.so, ...
     int width = 720;
@@ -29,7 +31,7 @@ struct ExecJob {
     int fd = -1;
     int64_t deadline = 0;
     void cancel();
-    bool advance();
+    bool drain();
 
     int exit_code = -1;          // -1 when killed on timeout or not started
     bool timed_out = false;
@@ -53,6 +55,7 @@ public:
     bool start(std::string* error);
     // Advances the boot and notices exits; never blocks
     void poll();
+    bool record_exit(pid_t pid, int status);
     void stop();
     bool stopping() const { return phase_ == Phase::Stopping; }
     int prepare_wait(std::vector<pollfd>& fds) const;
@@ -78,6 +81,8 @@ public:
 private:
     enum class Phase { Idle, Preparing, WaitBinderd, Booting, Up, Stopping };
 
+    bool exited(pid_t pid, int* code);
+    std::unordered_map<pid_t, int> reaped_;
     void fail(const std::string& why);
     void begin_stop();
     void finish_stop();
@@ -106,6 +111,7 @@ private:
     std::string pending_input_;
 };
 
+pid_t submit_removal(const std::string& path);
 const char* state_name(Instance::State s);
 
 } // namespace vine::rootless

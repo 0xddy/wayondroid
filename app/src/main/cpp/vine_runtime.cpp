@@ -135,6 +135,14 @@ Java_com_hexadecinull_vineos_native_VineRuntime_onDisplayFrames(JNIEnv* env, job
     }, 0);
 }
 
+JNIEXPORT jboolean JNICALL
+Java_com_hexadecinull_vineos_native_VineRuntime_onNextFrame(JNIEnv* env, jobject, jlong handle, jobject task) {
+    return with_display(handle, [&](vine::display::DisplayBridge& d) {
+        d.on_next_frame([signal = std::make_shared<Callback>(env, task)] { signal->finish(true); });
+        return true;
+    }, false);
+}
+
 JNIEXPORT void JNICALL
 Java_com_hexadecinull_vineos_native_VineRuntime_attachSurface(JNIEnv* env, jobject, jlong handle, jobject surface) {
     ANativeWindow* window = surface ? ANativeWindow_fromSurface(env, surface) : nullptr;

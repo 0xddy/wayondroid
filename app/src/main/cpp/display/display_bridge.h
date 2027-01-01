@@ -41,6 +41,7 @@ public:
 
     // Register before starting. The callbacks run once, on the display thread.
     void on_frames(std::function<void()> available, std::function<void()> submitted);
+    void on_next_frame(std::function<void()> callback);
     bool start();
     void stop();
 
@@ -49,7 +50,7 @@ public:
 private:
     void loop();
     bool draw_if_changed();
-    void apply_frame_rate(); // under window_mutex_
+    void consume_control(); // render thread only
 
     std::mutex lifecycle_;
     mutable std::mutex mapping_;
@@ -57,14 +58,21 @@ private:
     int wake_ = -1;
     void wake();
     VineFbReader reader_;
-    GpuPresenter gpu_; // under window_mutex_
-    mutable std::mutex window_mutex_;
+    // Producers only swap retained references. The render thread owns all
+    // window geometry, presentation and GPU state, including during detach.
+    std::mutex control_mutex_;
+    ANativeWindow* next_window_ = nullptr;
+    std::function<void()> next_frame_;
+    bool window_changed_ = false;
+    int next_hz_ = 60;
+    bool rate_changed_ = true;
+    GpuPresenter gpu_;
     ANativeWindow* window_ = nullptr;
     int window_w_ = 0;
     int window_h_ = 0;
     std::atomic<bool> force_redraw_{true};
     uint32_t last_seq_ = 0;
-    int refresh_hz_ = 60; // under window_mutex_
+    int refresh_hz_ = 60;
 
     std::atomic<bool> running_{false};
     std::atomic<uint64_t> frames_drawn_{0};

@@ -34,9 +34,17 @@ private:
         std::string instance;
         rootless::ExecJob job;
         Completion complete;
+        CompletionPort::Key pipe = 0, deadline = 0;
     };
     void submit(const std::string& id, rootless::Instance* in, const std::vector<std::string>& args,
                 int timeout, Completion complete);
+    void advance(const std::string& id);
+    void retire(Pending& p);
+    void reap_children();
+    struct Removal { std::string id, path; };
+    std::unordered_map<pid_t, Removal> removals_;
+    std::unordered_map<pid_t, std::string> children_;
+    bool removing(const std::string& path) const;
     void cancel_for(const std::string& name);
     std::unordered_map<std::string, Pending> jobs_;
     std::unordered_map<std::string, std::vector<std::string>> stops_;

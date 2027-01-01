@@ -303,9 +303,17 @@ def main():
     check(not ok and "outside" in text, "start outside base refused: " + text)
 
     print("[boot]")
-    ok, text = h.call("start", name, inst, "width=640", "height=480", "dpi=240", "refresh=90", "ram_mb=1536")
+    ok, text = h.call("start", name, inst, "width=640", "height=480", "dpi=240", "refresh=90", "ram_mb=1536", "run=test-generation")
     check(ok, "start: " + text)
-    check(h.wait_state(name, "running") is not None, "reaches running")
+    ev = h.wait_state(name, "running")
+    check(ev is not None, "reaches running")
+    check(ev[4:] == ["test-generation"], "state identifies the current generation")
+    check(not h.call("rmtree", inst)[0], "reject deletion of a running instance")
+    check(not h.call("rmtree", base + "/.")[0], "reject deletion of the instance base")
+    scratch = tempfile.mkdtemp(dir=base)
+    with open(os.path.join(scratch, "tmp"), "w") as f:
+        f.write("test")
+    check(h.call("rmtree", scratch)[0] and not os.path.exists(scratch), "delete another tree asynchronously")
     ok, text = h.call("status", name)
     check(ok and "state=running" in text and "boot=1" in text, "status: " + text)
     ok, text = h.call("start", name, inst)
@@ -374,6 +382,14 @@ def main():
     ok, text = h.call("exec", name, "5000", "sh", "-c", "exit 7")
     check(ok and text.startswith("exit=7"), "exec exit code: " + repr(text))
     print("[asynchronous completion, EOF and cancellation]")
+    for i in range(12):
+        h.p.stdin.write(f"batch-{i}\texec\t{name}\t4000\techo\tmsg-{i}\n")
+    h.p.stdin.flush()
+    with h.cv:
+        h.cv.wait_for(lambda: all(f"batch-{i}" in h.replies for i in range(12)), timeout=6)
+        check(all(h.replies.pop(f"batch-{i}", None) == (True, f"exit=0\nmsg-{i}\n") for i in range(12)),
+              "batched child exits and pipe output stay paired")
+
     # Keep a partial debug request open, submit an exec on the real stdin,
     # then require an unrelated request to finish before the slow child.
     with socket.socket(socket.AF_UNIX) as partial:

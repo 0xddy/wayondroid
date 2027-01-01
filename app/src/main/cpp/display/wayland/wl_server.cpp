@@ -118,6 +118,7 @@ struct PoolMem {
 class Client {
 public:
     Client(Server* server, int fd);
+    CompletionPort::Key socket_key = 0, release_key = 0;
     ~Client() {
         objects_.clear();
         for (int f : in_fds_) close(f);
@@ -919,7 +920,11 @@ bool Server::listen(const std::string& path, std::string* error) {
 void Server::accept_client() {
     const int fd = accept4(listen_fd_, nullptr, nullptr, SOCK_CLOEXEC | SOCK_NONBLOCK);
     if (fd < 0) return;
-    clients_.push_back(std::make_unique<Client>(this, fd));
+    auto owned = std::make_unique<Client>(this, fd);
+    auto* client = owned.get();
+    client->socket_key = port_.watch(fd, EPOLLIN, [this, client](uint32_t events) { service(client, events); });
+    if (!client->socket_key) return;
+    clients_.push_back(std::move(owned));
     log("wayland client connected");
 }
 
@@ -949,7 +954,24 @@ bool Server::listen_input(const std::string& path, std::string* error) {
 
 void Server::accept_input() {
     const int fd = accept4(input_fd_, nullptr, nullptr, SOCK_CLOEXEC | SOCK_NONBLOCK);
-    if (fd >= 0) inputs_.push_back({fd, {}});
+    if (fd < 0) return;
+    auto it = inputs_.insert(inputs_.end(), InputConn{fd, {}});
+    it->key = port_.watch(fd, EPOLLIN, [this, it](uint32_t events) {
+        if (!(events & EPOLLIN) || !read_input(*it)) {
+            port_.cancel(it->key);
+            close(it->fd);
+            inputs_.erase(it);
+            return;
+        }
+        if (it->watch) {
+            // An ACK can release old buffers, never the current surface.
+            for (size_t i = clients_.size(); i-- > 0;) {
+                auto* c = clients_[i].get();
+                if (c->release_key) service(c, 0);
+            }
+        }
+    });
+    if (!it->key) { close(fd); inputs_.erase(it); }
 }
 
 // The payload is just a doorbell. The release-published vinefb sequence
@@ -1002,54 +1024,33 @@ bool Server::inject(const InputEvent& e) {
     Client* c = focus();
     if (!c) return false;
     c->deliver(e);
+    if (c->wants_write()) port_.update(c->socket_key, EPOLLIN | EPOLLOUT);
     return true;
 }
 
-bool Server::run() {
-    std::vector<pollfd> pfds;
-    for (;;) {
-        int timeout = -1;
-        const uint32_t now = now_ms();
-        for (auto& c : clients_) {
-            const int left = c->release_held(now);
-            if (left >= 0 && (timeout < 0 || left < timeout)) timeout = left;
-        }
-        pfds.clear();
-        pfds.push_back({wake_[0], POLLIN, 0});
-        pfds.push_back({listen_fd_, POLLIN, 0});
-        pfds.push_back({input_fd_, POLLIN, 0});
-        for (auto& in : inputs_) pfds.push_back({in.fd, POLLIN, 0});
-        const size_t first_client = pfds.size();
-        for (auto& c : clients_) pfds.push_back({c->fd(), (short)(POLLIN | (c->wants_write() ? POLLOUT : 0)), 0});
-        if (poll(pfds.data(), pfds.size(), timeout) < 0) {
-            if (errno == EINTR) continue;
-            return false;
-        }
-        if (pfds[0].revents) return true;
-        if (pfds[1].revents & POLLIN) accept_client();
-        if (pfds[2].revents & POLLIN) accept_input();
-        for (size_t i = 3, k = 0; i < first_client; ++i) {
-            if ((pfds[i].revents & (POLLIN | POLLHUP | POLLERR)) && !read_input(inputs_[k])) {
-                close(inputs_[k].fd);
-                inputs_.erase(inputs_.begin() + (ptrdiff_t)k);
-            } else {
-                ++k;
-            }
-        }
-        for (size_t i = first_client, k = 0; i < pfds.size(); ++i) {
-            Client* c = clients_[k].get();
-            bool keep = true;
-            if (pfds[i].revents & POLLIN) keep = c->on_readable();
-            else if (pfds[i].revents & (POLLERR | POLLHUP)) keep = false;
-            if (keep && (pfds[i].revents & POLLOUT)) keep = c->flush();
-            if (keep) {
-                ++k;
-            } else {
-                clients_.erase(clients_.begin() + (ptrdiff_t)k);
-                log("wayland client gone");
-            }
-        }
+void Server::service(Client* c, uint32_t events) {
+    port_.cancel(c->release_key);
+    c->release_key = 0;
+    bool keep = (events & EPOLLIN) ? c->on_readable() : !(events & (EPOLLHUP | EPOLLERR));
+    if (keep) {
+        const int left = c->release_held(now_ms());
+        if (left >= 0) c->release_key = port_.at(CompletionPort::now() + left, [this, c] { service(c, 0); });
+        keep = (!c->wants_write() || c->flush()) &&
+               port_.update(c->socket_key, c->wants_write() ? EPOLLIN | EPOLLOUT : EPOLLIN);
     }
+    if (!keep) {
+        port_.cancel(c->socket_key);
+        port_.cancel(c->release_key);
+        clients_.erase(std::find_if(clients_.begin(), clients_.end(), [c](auto& p) { return p.get() == c; }));
+        log("wayland client gone");
+    }
+}
+
+bool Server::run() {
+    if (!port_.watch(wake_[0], EPOLLIN, [this](uint32_t) { port_.stop(); })) return false;
+    if (!port_.watch(listen_fd_, EPOLLIN, [this](uint32_t) { accept_client(); })) return false;
+    if (input_fd_ >= 0 && !port_.watch(input_fd_, EPOLLIN, [this](uint32_t) { accept_input(); })) return false;
+    return port_.run();
 }
 
 void Server::stop() {

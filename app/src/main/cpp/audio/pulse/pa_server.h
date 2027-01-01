@@ -68,8 +68,6 @@ public:
     bool run();
     // From any thread
     void stop();
-    // From any thread: device threads call it after moving audio
-    void wake();
 
     Backend* backend() const { return backend_; }
     void log(const std::string& msg) const { if (log_) log_(msg); }
@@ -78,7 +76,6 @@ private:
     Backend* backend_;
     Log log_;
     int listen_fd_ = -1;
-    int wake_[2] = {-1, -1};
     int stop_[2] = {-1, -1};
     std::string path_;
     std::vector<std::unique_ptr<Connection>> conns_;

@@ -6,6 +6,9 @@ here="$(cd "$(dirname "$0")" && pwd)"
 cpp="$here/../.."
 out="${VINE_TEST_OUT:-$(mktemp -d)}"
 mkdir -p "$out"
+g++ -std=c++17 -O1 -g -Wall -Wextra -fsanitize=address,undefined -I"$cpp/utils" \
+    "$here/test_completion_port.cpp" -o "$out/test_completion_port"
+"$out/test_completion_port"
 gcc -std=c11 -O1 -g -Wall -Wextra -fsanitize=address,undefined -I"$cpp/../../../../tawcroot/include" \
     -c "$cpp/rootless/ext4_extract.c" -o "$out/ext4_extract.o"
 g++ -std=c++17 -O1 -g -Wall -Wextra -fsanitize=address,undefined -I"$cpp/tests/stubs" -I"$cpp/utils" \

@@ -67,7 +67,7 @@ fn ahb_export(ahb: i64) -> Result<i32, ()> {
 // Service one request per ready peer. The two records form one reply:
 // if the client cannot take both, drop the connection rather than leaving
 // an ambiguous status in front of the next reply.
-fn serve_ahb(fd: c_int, send: SendHandle, release: Release) -> bool {
+extern "C" fn serve_ahb(fd: c_int, send: SendHandle, release: Release) -> bool {
     let mut id = [0u8; 4];
     let n = unsafe { libc::recv(fd, id.as_mut_ptr().cast(), 4, 0) };
     if n < 0 {
@@ -84,34 +84,13 @@ fn serve_ahb(fd: c_int, send: SendHandle, release: Release) -> bool {
     sent
 }
 
-fn run_ahb(listener: c_int, send: SendHandle, release: Release) {
-    const FLAGS: c_int = libc::SOCK_CLOEXEC | libc::SOCK_NONBLOCK;
-    let watch = |fd| libc::pollfd { fd, events: libc::POLLIN, revents: 0 };
-    let mut peers = vec![watch(listener)];
-    loop {
-        if unsafe { libc::poll(peers.as_mut_ptr(), peers.len() as _, -1) } < 0 {
-            if std::io::Error::last_os_error().kind() == std::io::ErrorKind::Interrupted { continue; }
-            break;
-        }
-        for i in (1..peers.len()).rev() {
-            let p = &peers[i];
-            if p.revents == 0 { continue; }
-            if p.revents & libc::POLLIN == 0 || !serve_ahb(p.fd, send, release) {
-                unsafe { libc::close(peers.swap_remove(i).fd) };
-            }
-        }
-        if peers[0].revents & libc::POLLIN != 0 {
-            let fd = unsafe { libc::accept4(listener, std::ptr::null_mut(), std::ptr::null_mut(), FLAGS) };
-            if fd >= 0 {
-                if peers.len() <= 16 { peers.push(watch(fd)); }
-                else { unsafe { libc::close(fd) }; }
-            }
-        } else if peers[0].revents != 0 {
-            break;
-        }
-    }
-    for p in peers { unsafe { libc::close(p.fd) }; }
-    eprintln!("vine_kumquat: AHB listener stopped");
+extern "C" {
+    fn vine_run_ahb(
+        listener: c_int,
+        service: extern "C" fn(c_int, SendHandle, Release) -> bool,
+        send: SendHandle,
+        release: Release,
+    );
 }
 
 fn listen_ahb(name: &str) {
@@ -143,7 +122,11 @@ fn listen_ahb(name: &str) {
         unsafe { libc::close(fd) };
         return;
     }
-    std::thread::spawn(move || run_ahb(fd, send, release));
+    std::thread::spawn(move || {
+        // The port owns fd from here until shutdown.
+        unsafe { vine_run_ahb(fd, serve_ahb, send, release) };
+        eprintln!("vine_kumquat: AHB listener stopped");
+    });
 }
 
 /// kumquat and rutabaga log through `log`; send it to our log file

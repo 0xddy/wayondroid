@@ -289,15 +289,6 @@ bool init_storm(pid_t init) {
 }
 
 // True once pid has exited (reaped), with its exit code
-bool exited(pid_t pid, int* code) {
-    if (pid <= 0) return false;
-    int st = 0;
-    const pid_t w = waitpid(pid, &st, WNOHANG);
-    if (w != pid) return false;
-    if (code) *code = WIFEXITED(st) ? WEXITSTATUS(st) : 128 + WTERMSIG(st);
-    return true;
-}
-
 // The last `lines` lines of a file, NULs (kmsg records) as line breaks
 std::string tail_file(const std::string& path, size_t lines, size_t max_bytes = 65536) {
     const int fd = open(path.c_str(), O_RDONLY | O_CLOEXEC);
@@ -319,6 +310,40 @@ std::string tail_file(const std::string& path, size_t lines, size_t max_bytes = 
 }
 
 } // namespace
+
+pid_t submit_removal(const std::string& path) {
+    const pid_t child = fork();
+    if (child == 0) {
+        redirect_stdio(-1);
+        close_other_fds();
+        _exit(remove_recursive(path) ? 0 : 1);
+    }
+    return child;
+}
+
+// Only the helper consumes SIGCHLD. Save a service exit until its current
+// lifecycle phase can consume it, even if multiple signals were coalesced.
+bool Instance::record_exit(pid_t pid, int status) {
+    for (pid_t owned : {prep_pid_, binderd_pid_, keeper_pid_, pulse_pid_, wl_pid_, kumquat_pid_}) {
+        if (owned == pid) {
+            reaped_[pid] = status;
+            return true;
+        }
+    }
+    auto it = std::find(detached_.begin(), detached_.end(), pid);
+    if (it == detached_.end()) return false;
+    detached_.erase(it);
+    return true;
+}
+
+bool Instance::exited(pid_t pid, int* code) {
+    auto it = reaped_.find(pid);
+    if (it == reaped_.end()) return false;
+    const int st = it->second;
+    if (code) *code = WIFEXITED(st) ? WEXITSTATUS(st) : 128 + WTERMSIG(st);
+    reaped_.erase(it);
+    return true;
+}
 
 const char* state_name(Instance::State s) { return kStateNames[(int)s]; }
 
@@ -541,10 +566,6 @@ void Instance::poll() {
         while (read(watch_fd_, buf, sizeof buf) > 0) {}
     }
     flush_input();
-    for (auto it = detached_.begin(); it != detached_.end();) {
-        if (exited(*it, nullptr)) it = detached_.erase(it);
-        else ++it;
-    }
     if (!active()) return;
     int code = 0;
     std::string why;
@@ -648,8 +669,8 @@ void Instance::begin_stop() {
     pending_input_.clear();
     if (state_ == State::Paused) resume();
     phase_ = Phase::Stopping;
-    if (prep_pid_ > 0) kill(prep_pid_, SIGKILL);
-    if (keeper_pid_ > 0) kill(keeper_pid_, SIGTERM);
+    if (prep_pid_ > 0 && !reaped_.count(prep_pid_)) kill(prep_pid_, SIGKILL);
+    if (keeper_pid_ > 0 && !reaped_.count(keeper_pid_)) kill(keeper_pid_, SIGTERM);
     for (auto p : detached_) kill(p, SIGKILL);
     services_stopping_ = false;
     stop_deadline_ = monotonic_ms() + 8000;
@@ -660,7 +681,7 @@ void Instance::finish_stop() {
     const auto now = monotonic_ms();
     auto done = [&](pid_t& pid) {
         if (pid <= 0) return true;
-        const auto w = waitpid(pid, nullptr, WNOHANG);
+        const auto w = reaped_.erase(pid) ? pid : waitpid(pid, nullptr, WNOHANG);
         if (w == pid || (w < 0 && errno == ECHILD)) {
             pid = -1;
             return true;
@@ -675,7 +696,7 @@ void Instance::finish_stop() {
         // Services must outlive init, but can exit concurrently after it.
         if (!services_stopping_) {
             for (pid_t p : {binderd_pid_, kumquat_pid_, wl_pid_, pulse_pid_})
-                if (p > 0) kill(p, SIGTERM);
+                if (p > 0 && !reaped_.count(p)) kill(p, SIGTERM);
             services_stopping_ = true;
             stop_deadline_ = now + 2000;
         }
@@ -768,33 +789,16 @@ void ExecJob::cancel() {
     deadline = -1;
 }
 
-bool ExecJob::advance() {
-    // Bounded drain: a chatty process cannot starve input or other jobs.
+bool ExecJob::drain() {
+    // Leave the level-triggered watch armed when we hit the fairness limit.
     char buf[16384];
-    for (int i = 0; fd >= 0 && i < 8; ++i) {
+    for (int i = 0; i < 8; ++i) {
         const auto n = read(fd, buf, sizeof buf);
-        if (n < 0 && (errno == EAGAIN || errno == EINTR)) break;
-        if (n <= 0) {
-            close(fd);
-            fd = -1;
-            break;
-        }
+        if (n < 0 && (errno == EAGAIN || errno == EINTR)) return false;
+        if (n <= 0) return true;
         output.append(buf, std::min<size_t>(n, (1u << 20) - output.size()));
     }
-    if (pid > 0) {
-        int st;
-        const auto w = waitpid(pid, &st, WNOHANG);
-        if (w == pid || (w < 0 && errno == ECHILD)) {
-            if (w == pid && WIFEXITED(st)) exit_code = WEXITSTATUS(st);
-            pid = -1;
-        }
-    }
-    // EOF and child exit can arrive in either order.
-    if ((pid > 0 || fd >= 0) && deadline >= 0 && monotonic_ms() >= deadline) {
-        timed_out = true;
-        cancel();
-    }
-    return pid < 0 && fd < 0;
+    return false;
 }
 
 void Instance::exec_detached(const std::vector<std::string>& argv) {
