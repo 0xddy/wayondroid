@@ -43,8 +43,10 @@ void configure_pool(size_t count, bool join) {
 }
 
 typedef int (*get_fn)(const char*, char*, const char*);
+typedef int (*set_fn)(const char*, const char*);
 static pthread_once_t lookup_once = PTHREAD_ONCE_INIT;
 static get_fn get_property;
+static set_fn set_property;
 
 static int read_original(const char* key, char* value, const char* fallback) {
     int len = __system_property_get(key, value);
@@ -58,12 +60,33 @@ static int read_original(const char* key, char* value, const char* fallback) {
 static void lookup_get(void) {
     get_property = (get_fn)dlsym(RTLD_NEXT, "property_get");
     if (!get_property) get_property = read_original;
+    set_property = (set_fn)dlsym(RTLD_NEXT, "property_set");
 }
 
 int property_get(const char* key, char* value, const char* fallback) {
     pthread_once(&lookup_once, lookup_get);
     const int len = get_property(key, value, fallback);
     return vine_hwc_gralloc(key, value, len, get_property);
+}
+
+int property_set(const char* key, const char* value) {
+    pthread_once(&lookup_once, lookup_get);
+    // Waydroid's full_ui_mode_base::cleanup_stale_windows() calls
+    // property_set("waydroid.open_windows", ...) on every hwc_set() frame,
+    // which otherwise opens a property_service socket and wakes init 60x/s
+    // to write the exact same value. Skip redundant no-op writes while still
+    // forwarding every real transition or first-time set.
+    if (key && value &&
+        (strcmp(key, "waydroid.open_windows") == 0 ||
+         strcmp(key, "waydroid.active_apps") == 0)) {
+        if (__system_property_find(key) != NULL) {
+            char cur[PROP_VALUE_MAX];
+            if (get_property(key, cur, "") >= 0 && strcmp(cur, value) == 0) {
+                return 0;
+            }
+        }
+    }
+    return set_property ? set_property(key, value) : __system_property_set(key, value);
 }
 
 static bool vine_gpu_active(void) {

@@ -690,3 +690,62 @@ test(filter_dup_and_dup3_fast_allow_low_fds)
 	test_int_eq(build_and_run(traps, 4, STUB_ADDR, 1000, TEST_AUDIT_ARCH, &d),
 		    SECCOMP_RET_ALLOW);
 }
+
+test(filter_sendto_and_getsockopt_fast_paths)
+{
+	int traps[] = {
+		TAWC_SYS_sendto, TAWC_SYS_getsockopt, TAWC_SYS_openat
+	};
+	struct test_seccomp_data d = {
+		.nr = TAWC_SYS_sendto, .arch = TEST_AUDIT_ARCH,
+		.instruction_pointer = OUT_OF_STUB,
+		.args = { 7, 0x1000, 64, 0, 0, 0 },
+	};
+	/* Connected send (fd < floor, dest_addr == NULL) runs natively. */
+	test_int_eq(build_and_run(traps, 3, STUB_ADDR, 1000, TEST_AUDIT_ARCH, &d),
+		    SECCOMP_RET_ALLOW);
+	/* Non-NULL dest_addr (low or high word) traps. */
+	d.args[4] = 0x7ffc00001000ULL;
+	test_int_eq(build_and_run(traps, 3, STUB_ADDR, 1000, TEST_AUDIT_ARCH, &d),
+		    SECCOMP_RET_TRAP);
+	d.args[4] = 0x100000000ULL;
+	test_int_eq(build_and_run(traps, 3, STUB_ADDR, 1000, TEST_AUDIT_ARCH, &d),
+		    SECCOMP_RET_TRAP);
+	/* Reserved fd (>= floor) or negative fd traps even with NULL dest_addr. */
+	d.args[4] = 0;
+	d.args[0] = 1000;
+	test_int_eq(build_and_run(traps, 3, STUB_ADDR, 1000, TEST_AUDIT_ARCH, &d),
+		    SECCOMP_RET_TRAP);
+	d.args[0] = (uint64_t)-1;
+	test_int_eq(build_and_run(traps, 3, STUB_ADDR, 1000, TEST_AUDIT_ARCH, &d),
+		    SECCOMP_RET_TRAP);
+	d.instruction_pointer = STUB_ADDR;
+	test_int_eq(build_and_run(traps, 3, STUB_ADDR, 1000, TEST_AUDIT_ARCH, &d),
+		    SECCOMP_RET_ALLOW);
+
+	/* getsockopt: low fd with non-SOL_SOCKET or other SOL_SOCKET option runs natively. */
+	d.nr = TAWC_SYS_getsockopt;
+	d.instruction_pointer = OUT_OF_STUB;
+	d.args[0] = 7; d.args[1] = 6 /*IPPROTO_TCP*/; d.args[2] = 1;
+	test_int_eq(build_and_run(traps, 3, STUB_ADDR, 1000, TEST_AUDIT_ARCH, &d),
+		    SECCOMP_RET_ALLOW);
+	d.args[1] = 1 /*SOL_SOCKET*/; d.args[2] = 7 /*SO_SNDBUF*/;
+	test_int_eq(build_and_run(traps, 3, STUB_ADDR, 1000, TEST_AUDIT_ARCH, &d),
+		    SECCOMP_RET_ALLOW);
+	/* SOL_SOCKET + SO_PEERCRED (17) or SO_ERROR (4) traps. */
+	d.args[2] = 17;
+	test_int_eq(build_and_run(traps, 3, STUB_ADDR, 1000, TEST_AUDIT_ARCH, &d),
+		    SECCOMP_RET_TRAP);
+	d.args[2] = 4;
+	test_int_eq(build_and_run(traps, 3, STUB_ADDR, 1000, TEST_AUDIT_ARCH, &d),
+		    SECCOMP_RET_TRAP);
+	/* Reserved fd traps regardless of level/optname. */
+	d.args[0] = 1000; d.args[1] = 6; d.args[2] = 1;
+	test_int_eq(build_and_run(traps, 3, STUB_ADDR, 1000, TEST_AUDIT_ARCH, &d),
+		    SECCOMP_RET_TRAP);
+	/* Neighbouring NR still routes. */
+	d.nr = TAWC_SYS_openat;
+	d.args[0] = 7;
+	test_int_eq(build_and_run(traps, 3, STUB_ADDR, 1000, TEST_AUDIT_ARCH, &d),
+		    SECCOMP_RET_TRAP);
+}

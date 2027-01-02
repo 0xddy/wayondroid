@@ -196,3 +196,15 @@ long tawc_readv_from_guest(void *dst, const struct iovec *riov, int n)
 			      (long)&liov, 1, (long)riov, n, 0);
 	return rv;
 }
+
+long tawc_writev_to_guest(const struct iovec *liov, const struct iovec *riov, int n)
+{
+	if (!liov || !riov || n <= 0) return TAWC_EFAULT;
+	if (!tawc_usercopy_works) return TAWC_EFAULT;
+	long rv = TAWC_RAW(TAWC_SYS_process_vm_writev, self_task(),
+			   (long)liov, n, (long)riov, n, 0);
+	if (rv == TAWC_ESRCH)
+		rv = TAWC_RAW(TAWC_SYS_process_vm_writev, current_task_id(),
+			      (long)liov, n, (long)riov, n, 0);
+	return rv;
+}

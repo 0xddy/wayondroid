@@ -141,6 +141,9 @@ struct ctx {
 	struct node *mgr;
 };
 
+#define NODE_HASH_BITS 8
+#define NODE_HASH_SIZE (1u << NODE_HASH_BITS)
+
 struct proc {
 	struct list entry;          /* g_procs */
 	struct ctx *ctx;
@@ -153,11 +156,13 @@ struct proc {
 	struct list threads;
 	struct list todo;
 	struct list nodes;
+	struct node *node_hash[NODE_HASH_SIZE];
 	struct list delivered_death;
 	struct ref **refs;          /* sorted by desc */
 	size_t nrefs, cap_refs;
 	uint32_t max_threads, requested_threads, requested_threads_started;
 	uint32_t poll_drain_pending;
+	int unwaited_todo_threads;
 	bool poll_signaled;
 	bool dead;
 };
@@ -182,6 +187,7 @@ struct thread {
 	bool need_return;           /* first request returns even without work */
 	/* A blocked BINDER_WRITE_READ waiting for work. */
 	bool waiting;
+	bool counted_poll_work;
 	uint32_t wait_flags;
 	uint64_t wait_read_size;
 	uint64_t wait_write_consumed;
@@ -189,6 +195,7 @@ struct thread {
 
 struct node {
 	struct list entry;          /* proc->nodes, or g_dead_nodes */
+	struct node *hash_next;     /* proc->node_hash bucket chain */
 	struct proc *proc;          /* NULL once the owner died */
 	uint64_t ptr, cookie;
 	int internal_strong, local_strong, local_weak, tmp_refs;
@@ -281,10 +288,29 @@ static bool has_work(const struct thread *t)
 	       (wait_for_proc_work(t) && !list_empty(&t->proc->todo));
 }
 
+#define POOL_MAX 64
+static struct work *g_work_pool;
+static int g_work_pool_n;
+static struct buffer *g_buf_pool;
+static int g_buf_pool_n;
+static struct txn *g_txn_pool;
+static int g_txn_pool_n;
+
+static void thread_sync_poll(struct thread *t)
+{
+	bool want = !t->waiting && t->process_todo;
+	if (want == t->counted_poll_work) return;
+	t->counted_poll_work = want;
+	t->proc->unwaited_todo_threads += want ? 1 : -1;
+}
+
 static void enqueue_thread(struct thread *t, struct work *w, bool deferred)
 {
 	list_add_tail(&t->todo, &w->entry);
-	if (!deferred) t->process_todo = true;
+	if (!deferred) {
+		t->process_todo = true;
+		thread_sync_poll(t);
+	}
 }
 
 static void enqueue_proc(struct proc *p, struct work *w)
@@ -294,11 +320,76 @@ static void enqueue_proc(struct proc *p, struct work *w)
 
 static struct work *new_work(int type, uint32_t cmd)
 {
-	struct work *w = xcalloc(1, sizeof *w);
+	struct work *w;
+	if (g_work_pool) {
+		w = g_work_pool;
+		g_work_pool = (struct work *)w->entry.next;
+		g_work_pool_n--;
+		memset(w, 0, sizeof *w);
+	} else {
+		w = xcalloc(1, sizeof *w);
+	}
 	list_init(&w->entry);
 	w->type = type;
 	w->cmd = cmd;
 	return w;
+}
+
+static void recycle_work(struct work *w)
+{
+	if (g_work_pool_n < POOL_MAX) {
+		w->entry.next = (struct list *)g_work_pool;
+		g_work_pool = w;
+		g_work_pool_n++;
+	} else {
+		free(w);
+	}
+}
+
+static struct buffer *alloc_buf_obj(void)
+{
+	if (g_buf_pool) {
+		struct buffer *b = g_buf_pool;
+		g_buf_pool = (struct buffer *)b->entry.next;
+		g_buf_pool_n--;
+		memset(b, 0, sizeof *b);
+		return b;
+	}
+	return xcalloc(1, sizeof(struct buffer));
+}
+
+static void recycle_buf_obj(struct buffer *b)
+{
+	if (g_buf_pool_n < POOL_MAX) {
+		b->entry.next = (struct list *)g_buf_pool;
+		g_buf_pool = b;
+		g_buf_pool_n++;
+	} else {
+		free(b);
+	}
+}
+
+static struct txn *alloc_txn_obj(void)
+{
+	if (g_txn_pool) {
+		struct txn *t = g_txn_pool;
+		g_txn_pool = (struct txn *)t->work.entry.next;
+		g_txn_pool_n--;
+		memset(t, 0, sizeof *t);
+		return t;
+	}
+	return xcalloc(1, sizeof(struct txn));
+}
+
+static void recycle_txn_obj(struct txn *t)
+{
+	if (g_txn_pool_n < POOL_MAX) {
+		t->work.entry.next = (struct list *)g_txn_pool;
+		g_txn_pool = t;
+		g_txn_pool_n++;
+	} else {
+		free(t);
+	}
 }
 
 static void queue_error(struct thread *t, uint32_t cmd)
@@ -311,12 +402,7 @@ static void queue_error(struct thread *t, uint32_t cmd)
 
 static bool proc_has_poll_work(const struct proc *p)
 {
-	if (!list_empty(&p->todo)) return true;
-	for (struct list *e = p->threads.next; e != &p->threads; e = e->next) {
-		const struct thread *t = container_of(e, struct thread, entry);
-		if (!t->waiting && t->process_todo) return true;
-	}
-	return false;
+	return !list_empty(&p->todo) || p->unwaited_todo_threads > 0;
 }
 
 static void poll_check(struct proc *p)
@@ -339,10 +425,14 @@ static uint32_t take_poll_drain(struct proc *p)
 
 /* ---- nodes and refs ----------------------------------------------------- */
 
+static inline size_t node_hash_idx(uint64_t ptr)
+{
+	return (size_t)(((ptr >> 4) ^ (ptr >> 13) ^ (ptr >> 22)) & (NODE_HASH_SIZE - 1));
+}
+
 static struct node *find_node(struct proc *p, uint64_t ptr)
 {
-	for (struct list *e = p->nodes.next; e != &p->nodes; e = e->next) {
-		struct node *n = container_of(e, struct node, entry);
+	for (struct node *n = p->node_hash[node_hash_idx(ptr)]; n; n = n->hash_next) {
 		if (n->ptr == ptr) return n;
 	}
 	return NULL;
@@ -362,11 +452,22 @@ static struct node *new_node(struct proc *p, uint64_t ptr, uint64_t cookie, uint
 	list_init(&n->work.entry);
 	n->work.type = W_NODE;
 	list_add_tail(&p->nodes, &n->entry);
+	size_t b = node_hash_idx(ptr);
+	n->hash_next = p->node_hash[b];
+	p->node_hash[b] = n;
 	return n;
 }
 
 static void free_node(struct node *n)
 {
+	if (n->proc) {
+		struct node **pp = &n->proc->node_hash[node_hash_idx(n->ptr)];
+		while (*pp) {
+			if (*pp == n) { *pp = n->hash_next; break; }
+			pp = &(*pp)->hash_next;
+		}
+		n->hash_next = NULL;
+	}
 	list_del(&n->work.entry);
 	list_del(&n->entry);
 	while (!list_empty(&n->async_todo)) {
@@ -425,6 +526,8 @@ static bool dec_node(struct node *n, bool strong, bool internal)
 
 static struct ref *find_ref_desc(struct proc *p, uint32_t desc)
 {
+	if (desc < p->nrefs && p->refs[desc]->desc == desc) return p->refs[desc];
+	if (desc > 0 && desc - 1 < p->nrefs && p->refs[desc - 1]->desc == desc) return p->refs[desc - 1];
 	size_t lo = 0, hi = p->nrefs;
 	while (lo < hi) {
 		size_t mid = (lo + hi) / 2;
@@ -544,7 +647,7 @@ static struct buffer *alloc_buffer(struct proc *p, uint64_t size)
 	if (p->map_size < at || p->map_size - at < size) return NULL;
 	before = &p->buffers;
 found:;
-	struct buffer *b = xcalloc(1, sizeof *b);
+	struct buffer *b = alloc_buf_obj();
 	b->off = at;
 	b->size = size;
 	/* Insert before `before` (the list head means append). */
@@ -561,7 +664,7 @@ static void free_buffer(struct proc *p, struct buffer *b)
 	if (b->txn) b->txn->buf = NULL;
 	list_del(&b->entry);
 	struct node *n = b->target_node;
-	free(b);
+	recycle_buf_obj(b);
 	if (n) {
 		n->tmp_refs--;
 		dec_node(n, false, true);
@@ -593,7 +696,7 @@ static void free_txn(struct txn *t)
 		}
 	}
 	for (int i = 0; i < t->nfds; i++) close(t->fds[i]);
-	free(t);
+	recycle_txn_obj(t);
 }
 
 /* A sync transaction is referenced by its sender (t->from, the sender's
@@ -714,7 +817,14 @@ static uint32_t translate(struct thread *sender, struct proc *tp, struct txn *t,
 	uint64_t sg_pos = 0, sg_in = 0;
 	int fd_budget = (int)sec->nfds;
 	size_t count = sec->offsets_size / 8;
-	struct ptr_slot *slots = count ? xcalloc(count, sizeof *slots) : NULL;
+	struct ptr_slot stack_slots[16];
+	struct ptr_slot *slots = NULL;
+	if (count > 16) {
+		slots = xcalloc(count, sizeof *slots);
+	} else if (count > 0) {
+		memset(stack_slots, 0, count * sizeof *slots);
+		slots = stack_slots;
+	}
 	uint32_t err = 0;
 	size_t i = 0;
 	for (; i < count; i++) {
@@ -817,7 +927,7 @@ static uint32_t translate(struct thread *sender, struct proc *tp, struct txn *t,
 			break;
 		}
 	}
-	free(slots);
+	if (slots != stack_slots) free(slots);
 	if (err) release_buffer(tp, b, i);
 	/* Fds the objects did not claim. */
 	while (fd_budget > 0) {
@@ -901,7 +1011,7 @@ static void handle_transaction(struct thread *th, const struct binder_transactio
 	if (target_node) target_node->tmp_refs++;
 	b->async = !is_reply && (tr->flags & TF_ONE_WAY);
 
-	struct txn *t = xcalloc(1, sizeof *t);
+	struct txn *t = alloc_txn_obj();
 	list_init(&t->work.entry);
 	t->work.type = W_TXN;
 	t->buf = b;
@@ -1309,11 +1419,11 @@ static bool thread_read(struct thread *th, struct out *o, bool at_start)
 		switch (w->type) {
 		case W_ERROR:
 			ok = put(o, w->cmd, NULL, 0);
-			if (ok) { free(w); done = true; }
+			if (ok) { recycle_work(w); done = true; }
 			break;
 		case W_COMPLETE:
 			ok = put(o, BR_TRANSACTION_COMPLETE, NULL, 0);
-			if (ok) free(w);
+			if (ok) recycle_work(w);
 			break;
 		case W_NODE:
 			ok = put_node_cmds(o, container_of(w, struct node, work));
@@ -1344,7 +1454,10 @@ static bool thread_read(struct thread *th, struct out *o, bool at_start)
 			break;
 		}
 	}
-	if (list_empty(&th->todo)) th->process_todo = false;
+	if (list_empty(&th->todo)) {
+		th->process_todo = false;
+		thread_sync_poll(th);
+	}
 	bool any = o->len > start_len;
 	if (any && at_start && !p->requested_threads &&
 	    p->requested_threads_started < p->max_threads &&
@@ -1367,22 +1480,25 @@ static bool thread_read(struct thread *th, struct out *o, bool at_start)
 
 static void send_done(struct thread *th, struct out *o)
 {
-	struct msghdr mh = {0};
 	struct bw_msg m = { .magic = BW_MAGIC, .type = BW_DONE, .nfds = (uint32_t)o->nfds };
+	if (!o->nfds) {
+		if (send(th->conn.fd, &m, sizeof m, MSG_NOSIGNAL) < 0)
+			DBG("send to %d failed: %s", th->tid, strerror(errno));
+		return;
+	}
+	struct msghdr mh = {0};
 	struct iovec iov = { &m, sizeof m };
 	char ctrl[CMSG_SPACE(sizeof(int) * BW_MAX_FDS)];
 	mh.msg_iov = &iov;
 	mh.msg_iovlen = 1;
-	if (o->nfds) {
-		memset(ctrl, 0, sizeof ctrl);
-		mh.msg_control = ctrl;
-		mh.msg_controllen = CMSG_SPACE(sizeof(int) * (size_t)o->nfds);
-		struct cmsghdr *cm = CMSG_FIRSTHDR(&mh);
-		cm->cmsg_level = SOL_SOCKET;
-		cm->cmsg_type = SCM_RIGHTS;
-		cm->cmsg_len = CMSG_LEN(sizeof(int) * (size_t)o->nfds);
-		memcpy(CMSG_DATA(cm), o->fds, sizeof(int) * (size_t)o->nfds);
-	}
+	memset(ctrl, 0, sizeof ctrl);
+	mh.msg_control = ctrl;
+	mh.msg_controllen = CMSG_SPACE(sizeof(int) * (size_t)o->nfds);
+	struct cmsghdr *cm = CMSG_FIRSTHDR(&mh);
+	cm->cmsg_level = SOL_SOCKET;
+	cm->cmsg_type = SCM_RIGHTS;
+	cm->cmsg_len = CMSG_LEN(sizeof(int) * (size_t)o->nfds);
+	memcpy(CMSG_DATA(cm), o->fds, sizeof(int) * (size_t)o->nfds);
 	if (sendmsg(th->conn.fd, &mh, MSG_NOSIGNAL) < 0) DBG("send to %d failed: %s", th->tid, strerror(errno));
 	for (int i = 0; i < o->nfds; i++) close(o->fds[i]);
 	o->nfds = 0;
@@ -1422,6 +1538,7 @@ static void wake_thread(struct thread *th)
 		if (has_work(th)) {
 			thread_read(th, &o, th->wait_flags & BW_F_READ_START);
 			th->waiting = false;
+			thread_sync_poll(th);
 			respond(th, &o, 0, th->wait_write_consumed);
 		}
 	}
@@ -1599,11 +1716,15 @@ static void thread_release(struct thread *th)
 			if (!tx->is_reply && !(tx->flags & TF_ONE_WAY)) send_failed_reply(tx, BR_DEAD_REPLY);
 			else free_txn(tx);
 		} else if (w->type == W_COMPLETE || w->type == W_ERROR) {
-			free(w);
+			recycle_work(w);
 		} else {
 			/* Node and death work belong to the process: hand it back. */
 			enqueue_proc(p, w);
 		}
+	}
+	if (th->counted_poll_work) {
+		th->counted_poll_work = false;
+		p->unwaited_todo_threads--;
 	}
 	list_del(&th->entry);
 	conn_close(&th->conn);
@@ -1633,7 +1754,7 @@ static void proc_release(struct proc *p)
 			if (d->ref) d->ref->death = NULL;
 			free(d);
 		} else if (w->type != W_NODE) {
-			free(w);
+			recycle_work(w);
 		}
 	}
 	while (!list_empty(&p->buffers)) {
@@ -1646,10 +1767,12 @@ static void proc_release(struct proc *p)
 		free_buffer(p, b);
 	}
 	/* Nodes: notify death listeners, keep the node while refs remain. */
+	memset(p->node_hash, 0, sizeof p->node_hash);
 	while (!list_empty(&p->nodes)) {
 		struct node *n = container_of(p->nodes.next, struct node, entry);
 		list_del(&n->entry);
 		list_del(&n->work.entry);
+		n->hash_next = NULL;
 		n->proc = NULL;
 		while (!list_empty(&n->async_todo)) {
 			struct work *w = container_of(list_pop(&n->async_todo), struct work, entry);
@@ -1830,6 +1953,7 @@ static void on_request(struct thread *th, const int *fds, int nfds)
 		respond(th, &o, -EAGAIN, consumed);
 	} else {
 		th->waiting = true;
+		thread_sync_poll(th);
 		th->wait_flags = rq.flags;
 		th->wait_read_size = rq.read_size;
 		th->wait_write_consumed = consumed;
@@ -1856,6 +1980,7 @@ static void on_thread(struct thread *th)
 		close_fds(fds, nfds);
 		if (th->waiting) {
 			th->waiting = false;
+			thread_sync_poll(th);
 			static struct out o;
 			out_init(&o, th, 0);
 			respond(th, &o, -EINTR, th->wait_write_consumed);

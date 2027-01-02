@@ -39,6 +39,7 @@ long tawc_copy_to_guest(void *guest_dst, const void *src, size_t n);
  * Returns bytes copied or -errno. */
 struct iovec;
 long tawc_readv_from_guest(void *dst, const struct iovec *riov, int n);
+long tawc_writev_to_guest(const struct iovec *liov, const struct iovec *riov, int n);
 
 /* Init: probe process_vm_readv against our own task id; sets a static flag
  * tawc_usercopy_works. Call once at startup before installing the

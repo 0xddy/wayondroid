@@ -134,9 +134,10 @@ void tawcroot_identity_reset(void)
 
 uint32_t tawcroot_identity_euid(void)
 {
-	tawc_identity id;
-	tawcroot_identity_get(&id);
-	return id.euid;
+	/* g_ident.euid is an aligned 32-bit word published via atomic store;
+	 * reading it directly avoids copying the full groups[] array on hot
+	 * handler paths (binder, path translation). */
+	return __atomic_load_n(&g_ident.euid, __ATOMIC_ACQUIRE);
 }
 
 /* ----- set*id rule engine ----------------------------------------- */

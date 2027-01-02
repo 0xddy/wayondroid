@@ -37,7 +37,10 @@ static uint32_t stub_lo_of(uint64_t a) { return (uint32_t)(a & 0xffffffffu); }
 static uint32_t stub_hi_of(uint64_t a) { return (uint32_t)(a >> 32); }
 
 /* Leaf actions of the NR search tree. */
-enum leaf_kind { LEAF_PLAIN, LEAF_CLOSE, LEAF_DUP3, LEAF_FCNTL, LEAF_IOCTL, LEAF_CLONE, LEAF_SIGMASK, LEAF_MMAP };
+enum leaf_kind {
+	LEAF_PLAIN, LEAF_CLOSE, LEAF_DUP3, LEAF_FCNTL, LEAF_IOCTL,
+	LEAF_CLONE, LEAF_SIGMASK, LEAF_MMAP, LEAF_SENDTO, LEAF_GETSOCKOPT
+};
 
 struct build_ctx {
 	struct sock_filter *prog;
@@ -62,6 +65,8 @@ static enum leaf_kind leaf_kind(const struct build_ctx *c, int nr)
 	if (nr == TAWC_SYS_fcntl && c->close_floor > 0) return LEAF_FCNTL;
 	if (nr == TAWC_SYS_ioctl && c->close_floor > 0) return LEAF_IOCTL;
 	if (nr == TAWC_SYS_mmap && c->close_floor > 0) return LEAF_MMAP;
+	if (nr == TAWC_SYS_sendto && c->close_floor > 0) return LEAF_SENDTO;
+	if (nr == TAWC_SYS_getsockopt && c->close_floor > 0) return LEAF_GETSOCKOPT;
 	if (nr == TAWC_SYS_rt_sigprocmask) return LEAF_SIGMASK;
 	return LEAF_PLAIN;
 }
@@ -77,6 +82,8 @@ static size_t action_len(enum leaf_kind k)
 	case LEAF_CLONE: return 4;  /* LD a0, JSET, RET ALLOW, JA ipcheck */
 	case LEAF_SIGMASK: return 8;
 	case LEAF_MMAP:  return 5;  /* LD a4, JGE, JEQ -1, JA ipcheck, RET ALLOW */
+	case LEAF_SENDTO: return 8; /* LD a0, JGE, LD a4.lo, JEQ 0, LD a4.hi, JEQ 0, JA, ALLOW */
+	case LEAF_GETSOCKOPT: return 9; /* LD a0, JGE, LD a1, JEQ 1, LD a2, JEQ 17, JEQ 4, JA, ALLOW */
 	default:         return 1;  /* JA ipcheck */
 	}
 }
@@ -229,6 +236,41 @@ static int emit_tree(struct build_ctx *c, size_t lo, size_t hi)
 				    !emit(c, (struct sock_filter)TAWC_BPF_J(BPF_JMP | BPF_JEQ | BPF_K, 0, 0, 2)) ||
 				    !emit(c, (struct sock_filter)TAWC_BPF_S(BPF_LD | BPF_W | BPF_ABS, 28)) ||
 				    !emit(c, (struct sock_filter)TAWC_BPF_J(BPF_JMP | BPF_JEQ | BPF_K, 0, 1, 0)) ||
+				    !emit_ja_ipcheck(c) ||
+				    !emit(c, (struct sock_filter)TAWC_BPF_S(BPF_RET | BPF_K, SECCOMP_RET_ALLOW)))
+					return 0;
+				break;
+			case LEAF_SENDTO:
+				/* Connected sends (dest_addr == NULL) on non-reserved fds
+				 * (fd < close_floor) bypass netemu, ports, and AF_UNIX
+				 * address rewriting: run natively without SIGSYS. */
+				if (!emit(c, (struct sock_filter)TAWC_BPF_S(BPF_LD | BPF_W | BPF_ABS, 16)) ||
+				    !emit(c, (struct sock_filter)TAWC_BPF_J(BPF_JMP | BPF_JGE | BPF_K,
+						(uint32_t)c->close_floor, 4, 0)) ||
+				    !emit(c, (struct sock_filter)TAWC_BPF_S(BPF_LD | BPF_W | BPF_ABS, 48)) ||
+				    !emit(c, (struct sock_filter)TAWC_BPF_J(BPF_JMP | BPF_JEQ | BPF_K, 0, 0, 2)) ||
+				    !emit(c, (struct sock_filter)TAWC_BPF_S(BPF_LD | BPF_W | BPF_ABS, 52)) ||
+				    !emit(c, (struct sock_filter)TAWC_BPF_J(BPF_JMP | BPF_JEQ | BPF_K, 0, 1, 0)) ||
+				    !emit_ja_ipcheck(c) ||
+				    !emit(c, (struct sock_filter)TAWC_BPF_S(BPF_RET | BPF_K, SECCOMP_RET_ALLOW)))
+					return 0;
+				break;
+			case LEAF_GETSOCKOPT:
+				/* handle_getsockopt only intercepts netemu stubs
+				 * (fd >= close_floor) and SOL_SOCKET (1) with
+				 * SO_PEERCRED (17) or SO_ERROR (4). Everything
+				 * else runs natively. */
+				if (!emit(c, (struct sock_filter)TAWC_BPF_S(BPF_LD | BPF_W | BPF_ABS, 16)) ||
+				    !emit(c, (struct sock_filter)TAWC_BPF_J(BPF_JMP | BPF_JGE | BPF_K,
+						(uint32_t)c->close_floor, 5, 0)) ||
+				    !emit(c, (struct sock_filter)TAWC_BPF_S(BPF_LD | BPF_W | BPF_ABS, 24)) ||
+				    !emit(c, (struct sock_filter)TAWC_BPF_J(BPF_JMP | BPF_JEQ | BPF_K,
+						1 /*SOL_SOCKET*/, 0, 4)) ||
+				    !emit(c, (struct sock_filter)TAWC_BPF_S(BPF_LD | BPF_W | BPF_ABS, 32)) ||
+				    !emit(c, (struct sock_filter)TAWC_BPF_J(BPF_JMP | BPF_JEQ | BPF_K,
+						17 /*SO_PEERCRED*/, 1, 0)) ||
+				    !emit(c, (struct sock_filter)TAWC_BPF_J(BPF_JMP | BPF_JEQ | BPF_K,
+						4 /*SO_ERROR*/, 0, 1)) ||
 				    !emit_ja_ipcheck(c) ||
 				    !emit(c, (struct sock_filter)TAWC_BPF_S(BPF_RET | BPF_K, SECCOMP_RET_ALLOW)))
 					return 0;

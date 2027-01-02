@@ -1,0 +1,83 @@
+diff --git a/guest/OpenglCodecCommon/GLClientState.cpp b/guest/OpenglCodecCommon/GLClientState.cpp
+index 82e01cf..f64ad71 100644
+--- a/guest/OpenglCodecCommon/GLClientState.cpp
++++ b/guest/OpenglCodecCommon/GLClientState.cpp
+@@ -1499,6 +1499,7 @@ TextureRec* GLClientState::addTextureRec(GLuint id, GLenum target)
+ 
+     AutoWriteLock guard(m_tex.textureRecs->lock);
+     m_tex.textureRecs->map[id] = std::shared_ptr<TextureRec>(tex);
++    m_tex.textureRecs->setFast(id, tex);
+     return tex;
+ }
+ 
+@@ -1513,12 +1514,7 @@ std::shared_ptr<TextureRec> GLClientState::getTextureRec(GLuint id) const {
+ }
+ 
+ TextureRec* GLClientState::getTextureRecPtrLocked(GLuint id) const {
+-    SharedTextureDataMap::const_iterator it =
+-        m_tex.textureRecs->map.find(id);
+-    if (it == m_tex.textureRecs->map.end()) {
+-        return NULL;
+-    }
+-    return it->second.get();
++    return m_tex.textureRecs->getFastLocked(id);
+ }
+ 
+ TextureRec* GLClientState::getTextureRecPtr(GLuint id) const {
+@@ -2062,6 +2058,7 @@ void GLClientState::deleteTextures(GLsizei n, const GLuint* textures)
+             delete [] texrec->dims;
+         }
+         if (texrec) {
++            m_tex.textureRecs->clearFast(*texture);
+             m_tex.textureRecs->map.erase(*texture);
+             for (TextureUnit* unit = m_tex.unit;
+                  unit != m_tex.unit + MAX_TEXTURE_UNITS;
+diff --git a/guest/OpenglCodecCommon/TextureSharedData.h b/guest/OpenglCodecCommon/TextureSharedData.h
+index 5f830e3..e4deebc 100644
+--- a/guest/OpenglCodecCommon/TextureSharedData.h
++++ b/guest/OpenglCodecCommon/TextureSharedData.h
+@@ -19,6 +19,7 @@
+ #include <GLES/gl.h>
+ #include <map>
+ #include <memory>
++#include <vector>
+ 
+ #include "aemu/base/synchronization/AndroidLock.h"
+ 
+@@ -51,12 +52,36 @@ struct TextureRec {
+ 
+ struct SharedTextureDataMap {
+   using MapType = std::map<GLuint, std::shared_ptr<TextureRec>>;
++  static constexpr GLuint kFastLimit = 16384;
+ 
+   using iterator = MapType::iterator;
+   using const_iterator = MapType::const_iterator;
+ 
+   MapType map;
++  std::vector<TextureRec*> fastPtrs;
+   ReadWriteLock lock;
++
++  inline void setFast(GLuint id, TextureRec* rec) {
++    if (id >= kFastLimit) return;
++    if (id >= fastPtrs.size()) {
++      size_t n = fastPtrs.empty() ? 64 : fastPtrs.size();
++      while (n <= id) n *= 2;
++      if (n > kFastLimit) n = kFastLimit;
++      fastPtrs.resize(n, nullptr);
++    }
++    fastPtrs[id] = rec;
++  }
++
++  inline void clearFast(GLuint id) {
++    if (id < fastPtrs.size()) fastPtrs[id] = nullptr;
++  }
++
++  inline TextureRec* getFastLocked(GLuint id) const {
++    if (id < fastPtrs.size()) return fastPtrs[id];
++    if (id < kFastLimit) return nullptr;
++    auto it = map.find(id);
++    return (it == map.end()) ? nullptr : it->second.get();
++  }
+ };
+ 
+ #endif

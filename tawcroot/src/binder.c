@@ -211,18 +211,21 @@ static long new_memfd(const char *name, size_t size)
 __attribute__((noinline))
 static long send_msg(int sock, const struct bw_msg *m, const int *fds, int nfds)
 {
+	if (nfds <= 0) {
+		long rv = TAWC_RAW(TAWC_SYS_sendto, sock, (long)m, (long)sizeof *m,
+				   MSG_NOSIGNAL_, 0, 0);
+		return rv == (long)sizeof *m ? 0 : (rv < 0 ? rv : TAWC_EIO);
+	}
 	char ctrl[CMSG_SPACE_(sizeof(int) * BW_MAX_FDS)];
 	struct k_iovec iov = { (void *)m, sizeof *m };
 	struct k_msghdr mh = { .iov = &iov, .iovlen = 1 };
-	if (nfds > 0) {
-		struct k_cmsghdr *cm = (struct k_cmsghdr *)ctrl;
-		cm->len = CMSG_LEN_(sizeof(int) * (size_t)nfds);
-		cm->level = SOL_SOCKET_;
-		cm->type = SCM_RIGHTS_;
-		memcpy(CMSG_DATA_(cm), fds, sizeof(int) * (size_t)nfds);
-		mh.control = ctrl;
-		mh.controllen = CMSG_SPACE_(sizeof(int) * (size_t)nfds);
-	}
+	struct k_cmsghdr *cm = (struct k_cmsghdr *)ctrl;
+	cm->len = CMSG_LEN_(sizeof(int) * (size_t)nfds);
+	cm->level = SOL_SOCKET_;
+	cm->type = SCM_RIGHTS_;
+	memcpy(CMSG_DATA_(cm), fds, sizeof(int) * (size_t)nfds);
+	mh.control = ctrl;
+	mh.controllen = CMSG_SPACE_(sizeof(int) * (size_t)nfds);
 	long rv = TAWC_RAW(TAWC_SYS_sendmsg, sock, (long)&mh, MSG_NOSIGNAL_, 0, 0, 0);
 	return rv == (long)sizeof *m ? 0 : (rv < 0 ? rv : TAWC_EIO);
 }
@@ -251,10 +254,22 @@ static long recv_msg(int sock, struct bw_msg *m, int *fds, int *nfds, int max, i
 	return n;
 }
 
+static long cached_host_pid(void)
+{
+	/* g_owner sits on a MADV_WIPEONFORK page; after fork() the kernel
+	 * zeroes it and we fall back to a live getpid(). */
+	long p = g_owner ? *g_owner : 0;
+	return p ? p : tawc_getpid();
+}
+
+static int32_t guest_pid_from_host(long pid)
+{
+	return pid == tawcroot_namespace.init_pid ? 1 : (int32_t)pid;
+}
+
 static int32_t guest_pid(void)
 {
-	long pid = tawc_getpid();
-	return pid == tawcroot_namespace.init_pid ? 1 : (int32_t)pid;
+	return guest_pid_from_host(cached_host_pid());
 }
 
 static struct binder_slot *find_binder(int fd)
@@ -494,11 +509,11 @@ static void drain_poll_n(struct binder_slot *s, uint32_t count)
 	}
 }
 
-static void fill_header(struct bw_request *rq, struct binder_slot *s, uint32_t kind)
+static void fill_header(struct bw_request *rq, struct binder_slot *s, uint32_t kind, long host_pid)
 {
 	memset(rq, 0, sizeof *rq);
 	rq->kind = kind;
-	rq->guest_pid = guest_pid();
+	rq->guest_pid = guest_pid_from_host(host_pid);
 	rq->euid = tawcroot_identity_euid();
 	rq->map_base = s->map_base;
 	rq->map_size = s->map_size;
@@ -663,7 +678,7 @@ bad:
 	memcpy(stage + at, &sec, sizeof sec);
 }
 
-static long write_read(struct binder_slot *s, struct thread_slot *t, long arg, ucontext_t *uc)
+static long write_read(struct binder_slot *s, struct thread_slot *t, long arg, long host_pid, ucontext_t *uc)
 {
 	struct binder_write_read bwr;
 	if (tawc_copy_from_guest(&bwr, sizeof bwr, (const void *)arg)) return TAWC_EFAULT;
@@ -671,7 +686,7 @@ static long write_read(struct binder_slot *s, struct thread_slot *t, long arg, u
 
 	uint8_t *stage = t->stage;
 	struct bw_request *rq = (struct bw_request *)stage;
-	fill_header(rq, s, BW_REQ_WRITE_READ);
+	fill_header(rq, s, BW_REQ_WRITE_READ, host_pid);
 	if (s->nonblock) rq->flags |= BW_F_NONBLOCK;
 	if (!bwr.read_consumed) rq->flags |= BW_F_READ_START;
 	rq->write_size = bwr.write_size - bwr.write_consumed;
@@ -701,8 +716,11 @@ static long write_read(struct binder_slot *s, struct thread_slot *t, long arg, u
 	}
 	rq->total = pos;
 
+	/* binderd responds immediately without blocking when read_size == 0
+	 * or O_NONBLOCK; skip the signalfd ppoll() syscall on those calls. */
+	ucontext_t *wait_uc = (rq->read_size && !(rq->flags & BW_F_NONBLOCK)) ? uc : 0;
 	int nfds = 0;
-	long rv = round_trip(t, nsend, &nfds, uc);
+	long rv = round_trip(t, nsend, &nfds, wait_uc);
 	if (rv) return rv;
 	const int *fds = (const int *)(stage + SCRATCH_FDS);
 
@@ -735,11 +753,23 @@ static long write_read(struct binder_slot *s, struct thread_slot *t, long arg, u
 		uint32_t fd = (uint32_t)fds[fx[i].fd_index];
 		memcpy(s->alias + fx[i].offset, &fd, 4);
 	}
-	if (r->read_len && tawc_copy_to_guest((void *)(uintptr_t)(bwr.read_buffer + bwr.read_consumed), br, r->read_len))
-		goto copy_error;
+	uint64_t read_off = bwr.read_consumed;
 	bwr.write_consumed += consumed;
 	bwr.read_consumed += r->read_len;
-	if (tawc_copy_to_guest((void *)arg, &bwr, sizeof bwr)) goto copy_error;
+	if (r->read_len) {
+		const struct iovec liov[2] = {
+			{ (void *)br, (size_t)r->read_len },
+			{ &bwr, sizeof bwr },
+		};
+		const struct iovec riov[2] = {
+			{ (void *)(uintptr_t)(bwr.read_buffer + read_off), (size_t)r->read_len },
+			{ (void *)arg, sizeof bwr },
+		};
+		if (tawc_writev_to_guest(liov, riov, 2) != (long)(r->read_len + sizeof bwr))
+			goto copy_error;
+	} else {
+		if (tawc_copy_to_guest((void *)arg, &bwr, sizeof bwr)) goto copy_error;
+	}
 	if (owner) {
 		lock();
 		rv = fda_save(&s->borrowed, s->map_base + owner - 1, fx, fds, nfds);
@@ -758,10 +788,10 @@ discard:
 	return rv;
 }
 
-static long plain_ioctl(struct binder_slot *s, struct thread_slot *t, unsigned int cmd, long arg)
+static long plain_ioctl(struct binder_slot *s, struct thread_slot *t, unsigned int cmd, long arg, long host_pid)
 {
 	struct bw_request *rq = (struct bw_request *)t->stage;
-	fill_header(rq, s, BW_REQ_IOCTL);
+	fill_header(rq, s, BW_REQ_IOCTL, host_pid);
 	rq->ioctl_cmd = cmd;
 	uint32_t size = _IOC_SIZE(cmd);
 	if (size > BW_IOCTL_ARG) return TAWC_EINVAL;
@@ -788,7 +818,8 @@ long tawcroot_binder_ioctl(int fd, unsigned int cmd, long arg, ucontext_t *uc)
 	struct binder_slot *s = find_binder(fd);
 	if (!s) return TAWC_ENOSYS;
 	/* A forked child shares the fd but not the binder process. */
-	if (s->owner != tawc_getpid()) return TAWC_EINVAL;
+	long pid = cached_host_pid();
+	if (s->owner != pid) return TAWC_EINVAL;
 	if (cmd == BINDER_VERSION) {
 		struct binder_version v = { BINDER_CURRENT_PROTOCOL_VERSION };
 		return tawc_copy_to_guest((void *)arg, &v, sizeof v) ? TAWC_EFAULT : 0;
@@ -799,8 +830,8 @@ long tawcroot_binder_ioctl(int fd, unsigned int cmd, long arg, ucontext_t *uc)
 	}
 	struct thread_slot *t = get_thread(s);
 	if (!t) return TAWC_ENOMEM;
-	if (cmd == BINDER_WRITE_READ) return write_read(s, t, arg, uc);
-	return plain_ioctl(s, t, cmd, arg);
+	if (cmd == BINDER_WRITE_READ) return write_read(s, t, arg, pid, uc);
+	return plain_ioctl(s, t, cmd, arg, pid);
 }
 
 /* ---- mmap --------------------------------------------------------------- */

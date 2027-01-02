@@ -1,0 +1,1290 @@
+diff --git a/host/gl/OpenGLESDispatch/include/OpenGLESDispatch/RenderEGL_extensions_functions.h b/host/gl/OpenGLESDispatch/include/OpenGLESDispatch/RenderEGL_extensions_functions.h
+index 64c09d4..e953c0f 100644
+--- a/host/gl/OpenGLESDispatch/include/OpenGLESDispatch/RenderEGL_extensions_functions.h
++++ b/host/gl/OpenGLESDispatch/include/OpenGLESDispatch/RenderEGL_extensions_functions.h
+@@ -43,6 +43,7 @@
+   X(EGLBoolean, eglSetNativeTextureDecompressionEnabledANDROID, (EGLDisplay display, EGLBoolean enabled)) \
+   X(EGLBoolean, eglSetProgramBinaryLinkStatusEnabledANDROID, (EGLDisplay display, EGLBoolean enabled)) \
+   X(EGLint, eglExportNativeFenceFDANDROID, (EGLDisplay display)) \
++  X(void*, eglSetImageFenceNoFlushANDROID, (EGLDisplay display, EGLImageKHR image)) \
+ 
+ EGLAPI EGLint EGLAPIENTRY eglGetMaxGLESVersion(EGLDisplay display);
+ EGLAPI void EGLAPIENTRY eglBlitFromCurrentReadBufferANDROID(EGLDisplay display, EGLImageKHR image);
+diff --git a/host/gl/OpenGLESDispatch/include/OpenGLESDispatch/RenderEGL_extensions_static_translator_namespaced_header.h b/host/gl/OpenGLESDispatch/include/OpenGLESDispatch/RenderEGL_extensions_static_translator_namespaced_header.h
+index 9738ec4..90d1f15 100644
+--- a/host/gl/OpenGLESDispatch/include/OpenGLESDispatch/RenderEGL_extensions_static_translator_namespaced_header.h
++++ b/host/gl/OpenGLESDispatch/include/OpenGLESDispatch/RenderEGL_extensions_static_translator_namespaced_header.h
+@@ -43,5 +43,6 @@ EGLAPI EGLint EGLAPIENTRY eglDebugMessageControlKHR(EGLDEBUGPROCKHR callback, co
+ EGLAPI EGLBoolean EGLAPIENTRY eglSetNativeTextureDecompressionEnabledANDROID(EGLDisplay display, EGLBoolean enabled);
+ EGLAPI EGLBoolean EGLAPIENTRY eglSetProgramBinaryLinkStatusEnabledANDROID(EGLDisplay display, EGLBoolean enabled);
+ EGLAPI EGLint EGLAPIENTRY eglExportNativeFenceFDANDROID(EGLDisplay display);
++EGLAPI void* EGLAPIENTRY eglSetImageFenceNoFlushANDROID(EGLDisplay display, EGLImageKHR image);
+ } // namespace translator
+ } // namespace egl
+diff --git a/host/gl/color_buffer_gl.cpp b/host/gl/color_buffer_gl.cpp
+index 37ee461..4e196fb 100644
+--- a/host/gl/color_buffer_gl.cpp
++++ b/host/gl/color_buffer_gl.cpp
+@@ -856,7 +856,6 @@ bool ColorBufferGl::subUpdate(int x, int y, int width, int height,
+     }
+ 
+     if (m_fastBlitSupported) {
+-        s_gles2.glFlush();
+         m_sync = (GLsync)s_egl.eglSetImageFenceANDROID(m_display, m_eglImage);
+     }
+ 
+@@ -897,7 +896,18 @@ bool ColorBufferGl::blitFromCurrentReadBuffer() {
+ 
+     if (m_fastBlitSupported) {
+         s_egl.eglBlitFromCurrentReadBufferANDROID(m_display, m_eglImage);
++#ifdef __ANDROID__
++        // On Android, swapBuffers immediately follows blitFromCurrentReadBuffer()
++        // with rcCreateSyncKHR -> eglExportNativeFenceFDANDROID(), which issues
++        // the single glFlush() that submits both the blit/GL fence and native fence.
++        if (s_egl.eglSetImageFenceNoFlushANDROID) {
++            m_sync = (GLsync)s_egl.eglSetImageFenceNoFlushANDROID(m_display, m_eglImage);
++        } else {
++            m_sync = (GLsync)s_egl.eglSetImageFenceANDROID(m_display, m_eglImage);
++        }
++#else
+         m_sync = (GLsync)s_egl.eglSetImageFenceANDROID(m_display, m_eglImage);
++#endif
+     } else {
+         // Copy the content of the current read surface into m_blitEGLImage.
+         // This is done by creating a temporary texture, bind it to the EGLImage
+diff --git a/host/gl/emulated_egl_window_surface.cpp b/host/gl/emulated_egl_window_surface.cpp
+index 3759e25..7ddd675 100644
+--- a/host/gl/emulated_egl_window_surface.cpp
++++ b/host/gl/emulated_egl_window_surface.cpp
+@@ -109,10 +109,12 @@ bool EmulatedEglWindowSurface::flushColorBuffer() {
+         return false;
+     }
+ 
++#ifndef __ANDROID__
+     GLenum resetStatus = s_gles2.glGetGraphicsResetStatusEXT();
+     if (resetStatus != GL_NO_ERROR) {
+         GFXSTREAM_FATAL("Stream server aborting due to graphics reset: %x", resetStatus);
+     }
++#endif
+ 
+     // Make the surface current
+     EGLContext prevContext = s_egl.eglGetCurrentContext();
+diff --git a/host/gl/glestranslator/common/gles_context.cpp b/host/gl/glestranslator/common/gles_context.cpp
+index 35efaee..a7f5b8f 100644
+--- a/host/gl/glestranslator/common/gles_context.cpp
++++ b/host/gl/glestranslator/common/gles_context.cpp
+@@ -90,6 +90,7 @@ VAOState::VAOState(gfxstream::Stream* stream) {
+ 
+     loadContainer(stream, bindingState);
+     bufferBacked = stream->getByte();
++    bufferBackedDirty = true;
+     everBound = stream->getByte();
+ }
+ 
+@@ -312,6 +313,23 @@ void GLEScontext::removeVertexArrayObjects(GLsizei n, const GLuint* arrays) {
+     }
+ }
+ 
++void GLEScontext::registerFastVao(GLuint array, VAOState* state) {
++    if (array >= kFastVaoLimit) return;
++    if (array >= m_fastVaoPtrs.size()) {
++        size_t newSize = m_fastVaoPtrs.empty() ? 64 : m_fastVaoPtrs.size();
++        while (newSize <= array) newSize *= 2;
++        if (newSize > kFastVaoLimit) newSize = kFastVaoLimit;
++        m_fastVaoPtrs.resize(newSize, nullptr);
++    }
++    m_fastVaoPtrs[array] = state;
++}
++
++void GLEScontext::unregisterFastVao(GLuint array) {
++    if (array < m_fastVaoPtrs.size()) {
++        m_fastVaoPtrs[array] = nullptr;
++    }
++}
++
+ void GLEScontext::addVertexArrayObject(GLuint array) {
+     ArraysMap* map = new ArraysMap();
+     for (int i = 0; i < s_glSupport.maxVertexAttribs; i++) {
+@@ -321,14 +339,16 @@ void GLEScontext::addVertexArrayObject(GLuint array) {
+                     new GLESpointer()));
+     }
+     assert(m_vaoStateMap.count(array) == 0);  // Overwriting existing entry, leaking memory
+-    m_vaoStateMap[array] = VAOState(0, map, std::max(s_glSupport.maxVertexAttribs, s_glSupport.maxVertexAttribBindings));
++    auto& slot = m_vaoStateMap[array];
++    slot = VAOState(0, map, std::max(s_glSupport.maxVertexAttribs, s_glSupport.maxVertexAttribBindings));
++    registerFastVao(array, &slot);
+ }
+ 
+ void GLEScontext::removeVertexArrayObject(GLuint array) {
+     if (array == 0) return;
+     if (m_vaoStateMap.find(array) == m_vaoStateMap.end())
+         return;
+-    if (array == m_currVaoState.vaoId()) {
++    if (m_currVaoState.valid() && array == m_currVaoState.vaoId()) {
+         setVertexArrayObject(0);
+     }
+ 
+@@ -340,10 +360,25 @@ void GLEScontext::removeVertexArrayObject(GLuint array) {
+         }
+     }
+ 
++    unregisterFastVao(array);
+     m_vaoStateMap.erase(array);
+ }
+ 
+ bool GLEScontext::setVertexArrayObject(GLuint array) {
++    if (m_currVaoState.valid() && m_currVaoState.vaoId() == array) {
++        return true;
++    }
++    if (array < m_fastVaoPtrs.size()) {
++        VAOState* p = m_fastVaoPtrs[array];
++        if (p) {
++            m_currVaoState = VAOStateRef(array, p);
++            return true;
++        }
++        return false;
++    }
++    if (array < kFastVaoLimit) {
++        return false;
++    }
+     VAOStateMap::iterator it = m_vaoStateMap.find(array);
+     if (it != m_vaoStateMap.end()) {
+         m_currVaoState = VAOStateRef(it);
+@@ -360,17 +395,22 @@ GLuint GLEScontext::getVertexArrayObject() const {
+     return m_currVaoState.vaoId();
+ }
+ 
+-bool GLEScontext::vertexAttributesBufferBacked() {
+-    const auto& info = m_currVaoState.attribInfo_const();
+-    for (uint32_t i = 0; i  < kMaxVertexAttributes; ++i) {
++bool GLEScontext::recomputeVertexAttributesBufferBacked() {
++    VAOState& state = m_currVaoState.state();
++    const auto& info = state.vertexAttribInfo;
++    const auto& bindings = state.bindingState;
++    bool res = true;
++    for (uint32_t i = 0; i < kMaxVertexAttributes; ++i) {
+         const auto& pointerInfo = info[i];
+         if (pointerInfo.isEnable() &&
+-            !m_currVaoState.bufferBindings()[pointerInfo.getBindingIndex()].buffer) {
+-            return false;
++            !bindings[pointerInfo.getBindingIndex()].buffer) {
++            res = false;
++            break;
+         }
+     }
+-
+-    return true;
++    state.bufferBacked = res;
++    state.bufferBackedDirty = false;
++    return res;
+ }
+ 
+ static EGLiface*      s_eglIface = nullptr;
+@@ -466,6 +506,9 @@ GLEScontext::GLEScontext(GlobalNameSpace* globalNameSpace,
+             m_activeTexture = (GLuint)stream->getBe32();
+ 
+             loadNameMap<VAOStateMap>(stream, m_vaoStateMap);
++            for (auto& kv : m_vaoStateMap) {
++                registerFastVao(kv.first, &kv.second);
++            }
+             uint32_t vaoId = stream->getBe32();
+             setVertexArrayObject(vaoId);
+ 
+@@ -956,7 +999,7 @@ const GLvoid* GLEScontext::setPointer(GLenum arrType,GLint size,GLenum type,GLsi
+     GLuint bufferName = m_arrayBuffer;
+     GLESpointer* glesPointer = nullptr;
+ 
+-    if (m_currVaoState.it->second.legacy) {
++    if (m_currVaoState.state().legacy) {
+         auto vertexAttrib = m_currVaoState.find(arrType);
+         if (vertexAttrib == m_currVaoState.end()) {
+             return nullptr;
+@@ -967,6 +1010,7 @@ const GLvoid* GLEScontext::setPointer(GLenum arrType,GLint size,GLenum type,GLsi
+         if (attribIndex > kMaxVertexAttributes) return nullptr;
+         glesPointer = m_currVaoState.attribInfo().data() + (uint32_t)arrType;
+     }
++    m_currVaoState.markBufferBackedDirty();
+ 
+     if(bufferName) {
+         unsigned int offset = SafeUIntFromPointer(data);
+@@ -994,11 +1038,12 @@ void GLEScontext::enableArr(GLenum arr,bool enable) {
+     auto vertexAttrib = m_currVaoState.find(arr);
+     if (vertexAttrib != m_currVaoState.end()) {
+         vertexAttrib->second->enable(enable);
++        m_currVaoState.markBufferBackedDirty();
+     }
+ }
+ 
+ bool GLEScontext::isArrEnabled(GLenum arr) {
+-    if (m_currVaoState.it->second.legacy) {
++    if (m_currVaoState.state().legacy) {
+         return m_currVaoState[arr]->isEnable();
+     } else {
+         if ((uint32_t)arr > kMaxVertexAttributes) return false;
+@@ -1278,6 +1323,7 @@ void GLEScontext::bindIndexedBuffer(GLenum target, GLuint index, GLuint buffer,
+         break;
+     default:
+         bindings = &m_currVaoState.bufferBindings();
++        m_currVaoState.markBufferBackedDirty();
+         break;
+     }
+     if (index >= bindings->size()) {
+@@ -1348,6 +1394,7 @@ void GLEScontext::unbindBuffer(GLuint buffer) {
+     sClearIndexedBufferBinding(buffer, m_indexedAtomicCounterBuffers);
+     sClearIndexedBufferBinding(buffer, m_indexedShaderStorageBuffers);
+     sClearIndexedBufferBinding(buffer, m_currVaoState.bufferBindings());
++    m_currVaoState.markBufferBackedDirty();
+ }
+ 
+ //checks if any buffer is binded to target
+@@ -1513,6 +1560,22 @@ void GLEScontext::setPolygonOffset(GLfloat factor, GLfloat units) {
+     m_polygonOffsetUnits = units;
+ }
+ 
++int GLEScontext::fastEnableBit(GLenum item) {
++    switch (item) {
++        case GL_DEPTH_TEST: return 0;
++        case GL_CULL_FACE: return 1;
++        case GL_SCISSOR_TEST: return 2;
++        case GL_STENCIL_TEST: return 3;
++        case GL_POLYGON_OFFSET_FILL: return 4;
++        case GL_DITHER: return 5;
++        case GL_SAMPLE_ALPHA_TO_COVERAGE: return 6;
++        case GL_SAMPLE_COVERAGE: return 7;
++        case GL_RASTERIZER_DISCARD: return 8;
++        case GL_PRIMITIVE_RESTART_FIXED_INDEX: return 9;
++        default: return -1;
++    }
++}
++
+ void GLEScontext::setEnable(GLenum item, bool isEnable) {
+     switch (item) {
+         case GL_TEXTURE_2D:
+@@ -1528,9 +1591,18 @@ void GLEScontext::setEnable(GLenum item, bool isEnable) {
+                 blend.bEnable = isEnable ? GL_TRUE : GL_FALSE;
+             }
+             break;
+-        default:
+-            m_glEnableList[item] = isEnable;
++        default: {
++            int bit = fastEnableBit(item);
++            if (bit >= 0) {
++                uint32_t mask = 1u << bit;
++                m_fastEnablesSet |= mask;
++                if (isEnable) m_fastEnables |= mask;
++                else m_fastEnables &= ~mask;
++            } else {
++                m_glEnableList[item] = isEnable;
++            }
+             break;
++        }
+     }
+ }
+ 
+@@ -1556,8 +1628,13 @@ bool GLEScontext::isEnabled(GLenum item) const {
+             return m_texState[m_activeTexture][GLTextureTargetToLocal(item)].enabled;
+         case GL_BLEND:
+             return m_blendStates[0].bEnable!=GL_FALSE;
+-        default:
++        default: {
++            int bit = fastEnableBit(item);
++            if (bit >= 0) {
++                return (m_fastEnables & (1u << bit)) != 0;
++            }
+             return gfxstream::base::findOrDefault(m_glEnableList, item, false);
++        }
+     }
+ }
+ 
+diff --git a/host/gl/glestranslator/common/include/common/gles_context.h b/host/gl/glestranslator/common/include/common/gles_context.h
+index 7f8f71d..bc0e799 100644
+--- a/host/gl/glestranslator/common/include/common/gles_context.h
++++ b/host/gl/glestranslator/common/include/common/gles_context.h
+@@ -168,7 +168,8 @@ struct VAOState {
+         element_array_buffer_binding(ibo),
+         vertexAttribInfo(numVertexAttribBindings),
+         bindingState(numVertexAttribBindings),
+-        bufferBacked(false),
++        bufferBacked(true),
++        bufferBackedDirty(true),
+         everBound(false),
+         legacy(arr != nullptr),
+         arraysMap(arr) { }
+@@ -177,6 +178,7 @@ struct VAOState {
+     VertexAttribInfoVector vertexAttribInfo;
+     VertexAttribBindingVector bindingState;
+     bool bufferBacked;
++    bool bufferBackedDirty = true;
+     bool everBound;
+     bool legacy = false;
+     std::unique_ptr<ArraysMap> arraysMap;
+@@ -187,41 +189,48 @@ typedef std::unordered_map<GLuint, VAOState> VAOStateMap;
+ 
+ struct VAOStateRef {
+     VAOStateRef() { }
+-    VAOStateRef(VAOStateMap::iterator iter) : it(iter) { }
+-    GLuint vaoId() const { return it->first; }
+-    GLuint& iboId() { return it->second.element_array_buffer_binding; }
++    VAOStateRef(VAOStateMap::iterator iter) : id(iter->first), ptr(&iter->second) { }
++    VAOStateRef(GLuint vaoId, VAOState* statePtr) : id(vaoId), ptr(statePtr) { }
++    bool valid() const { return ptr != nullptr; }
++    VAOState& state() const { return *ptr; }
++    GLuint vaoId() const { return id; }
++    GLuint& iboId() { return ptr->element_array_buffer_binding; }
+ 
+     const VertexAttribInfoVector& attribInfo_const() const {
+-        return it->second.vertexAttribInfo;
++        return ptr->vertexAttribInfo;
+     }
+ 
+     VertexAttribInfoVector& attribInfo() {
+-        return it->second.vertexAttribInfo;
++        return ptr->vertexAttribInfo;
+     }
+ 
+     ArraysMap::iterator begin() {
+-        return it->second.arraysMap->begin();
++        return ptr->arraysMap->begin();
+     }
+     ArraysMap::iterator end() {
+-        return it->second.arraysMap->end();
++        return ptr->arraysMap->end();
+     }
+     ArraysMap::iterator find(GLenum arrType) {
+-        return it->second.arraysMap->find(arrType);
++        return ptr->arraysMap->find(arrType);
+     }
+     GLESpointer*& operator[](size_t k) {
+-        ArraysMap* map = it->second.arraysMap.get();
++        ArraysMap* map = ptr->arraysMap.get();
+         return (*map)[k];
+     }
+     VertexAttribBindingVector& bufferBindings() {
+-        return it->second.bindingState;
++        return ptr->bindingState;
+     }
+     void setEverBound() {
+-        it->second.everBound = true;
++        ptr->everBound = true;
+     }
+     bool isEverBound() {
+-        return it->second.everBound;
++        return ptr->everBound;
+     }
+-    VAOStateMap::iterator it;
++    void markBufferBackedDirty() {
++        ptr->bufferBackedDirty = true;
++    }
++    GLuint id = 0;
++    VAOState* ptr = nullptr;
+ };
+ 
+ class FramebufferData;
+@@ -275,7 +284,14 @@ public:
+     bool setVertexArrayObject(GLuint array);
+     void setVAOEverBound();
+     GLuint getVertexArrayObject() const;
+-    bool vertexAttributesBufferBacked();
++    inline bool vertexAttributesBufferBacked() {
++        VAOState& state = m_currVaoState.state();
++        if (__builtin_expect(!state.bufferBackedDirty, 1)) {
++            return state.bufferBacked;
++        }
++        return recomputeVertexAttributesBufferBacked();
++    }
++    bool recomputeVertexAttributesBufferBacked();
+     const GLvoid* setPointer(GLenum arrType,GLint size,GLenum type,GLsizei stride,const GLvoid* data, GLsizei dataSize, bool normalize = false, bool isInt = false);
+     virtual const GLESpointer* getPointer(GLenum arrType);
+     virtual void setupArraysPointers(GLESConversionArrays& fArrs,GLint first,GLsizei count,GLenum type,const GLvoid* indices,bool direct, bool* needEnablingPostDraw) = 0;
+@@ -543,7 +559,12 @@ protected:
+     bool                  m_initialized = false;
+     unsigned int          m_activeTexture = 0;
+ 
++    static constexpr GLuint kFastVaoLimit = 8192;
++    void registerFastVao(GLuint array, VAOState* state);
++    void unregisterFastVao(GLuint array);
++
+     VAOStateMap           m_vaoStateMap;
++    std::vector<VAOState*> m_fastVaoPtrs;
+     VAOStateRef           m_currVaoState;
+     // Buffer binding state
+     GLuint m_copyReadBuffer = 0;
+@@ -577,6 +598,9 @@ protected:
+     GLsizei m_scissorWidth = 0;
+     GLsizei m_scissorHeight = 0;
+ 
++    static int fastEnableBit(GLenum item);
++    uint32_t m_fastEnables = 0;
++    uint32_t m_fastEnablesSet = 0;
+     std::unordered_map<GLenum, bool> m_glEnableList = std::unordered_map<GLenum, bool>();
+ 
+     std::vector<BlendState> m_blendStates;
+diff --git a/host/gl/glestranslator/common/include/common/object_name_space.h b/host/gl/glestranslator/common/include/common/object_name_space.h
+index 0e4806a..d9543ee 100644
+--- a/host/gl/glestranslator/common/include/common/object_name_space.h
++++ b/host/gl/glestranslator/common/include/common/object_name_space.h
+@@ -16,8 +16,10 @@
+ 
+ #pragma once
+ 
++#include <cstdint>
+ #include <unordered_map>
+ #include <unordered_set>
++#include <vector>
+ 
+ #include <GLES/gl.h>
+ 
+@@ -69,7 +71,18 @@ public:
+     // getGlobalName - returns the global name of an object or 0 if the object
+     //                 does not exist.
+     //
+-    unsigned int getGlobalName(ObjectLocalName p_localName, bool* found = nullptr);
++    inline unsigned int getGlobalName(ObjectLocalName p_localName, bool* found = nullptr) {
++        if (p_localName > 0 && p_localName < m_fastFlags.size()) {
++            const bool exists = (m_fastFlags[p_localName] & kFlagExists) != 0;
++            if (found) *found = exists;
++            return exists ? m_fastGlobalNames[p_localName] : 0;
++        }
++        if (p_localName < kFastLimit) {
++            if (found) *found = false;
++            return 0;
++        }
++        return getGlobalNameSlow(p_localName, found);
++    }
+ 
+     //
+     // getLocaalName - returns the local name of an object or 0 if the object
+@@ -105,9 +118,49 @@ public:
+ 
+     // sets that the local name has been bound at least once, to save time later
+     void setBoundAtLeastOnce(ObjectLocalName p_localName);
+-    bool everBound(ObjectLocalName p_localName) const;
++    inline bool everBound(ObjectLocalName p_localName) const {
++        if (p_localName < m_fastFlags.size()) {
++            return (m_fastFlags[p_localName] & kFlagEverBound) != 0;
++        }
++        if (p_localName < kFastLimit) {
++            return false;
++        }
++        return everBoundSlow(p_localName);
++    }
+ 
+-    const ObjectDataPtr& getObjectDataPtr(ObjectLocalName p_localName);
++    inline const ObjectDataPtr& getObjectDataPtr(ObjectLocalName p_localName) {
++        if (p_localName < m_fastObjectData.size()) {
++            return m_fastObjectData[p_localName];
++        }
++        if (p_localName < kFastLimit) {
++            return emptyObjectDataPtr();
++        }
++        return getObjectDataPtrSlow(p_localName);
++    }
++    inline ObjectData* getObjectDataRaw(ObjectLocalName p_localName) const {
++        if (p_localName < m_fastObjectData.size()) {
++            return m_fastObjectData[p_localName].get();
++        }
++        if (p_localName < kFastLimit) {
++            return nullptr;
++        }
++        return getObjectDataRawSlow(p_localName);
++    }
++    inline unsigned int getGlobalNameAndObjectData(ObjectLocalName p_localName,
++                                                   ObjectData** dataOut) const {
++        if (p_localName < kFastLimit) {
++            *dataOut = (p_localName < m_fastObjectData.size())
++                           ? m_fastObjectData[p_localName].get()
++                           : nullptr;
++            if (p_localName > 0 && p_localName < m_fastFlags.size() &&
++                (m_fastFlags[p_localName] & kFlagExists)) {
++                return m_fastGlobalNames[p_localName];
++            }
++            return 0;
++        }
++        *dataOut = getObjectDataRawSlow(p_localName);
++        return getGlobalNameSlow(p_localName, nullptr);
++    }
+     void setObjectData(ObjectLocalName p_localName, ObjectDataPtr data);
+     // snapshot functions
+     void postLoad(const ObjectData::getObjDataPtr_t& getObjDataPtr);
+@@ -117,11 +170,26 @@ public:
+     ObjectDataMap::const_iterator objDataMapBegin() const;
+     ObjectDataMap::const_iterator objDataMapEnd() const;
+ private:
++    static constexpr ObjectLocalName kFastLimit = 16384;
++    static constexpr uint8_t kFlagExists = 1u << 0;
++    static constexpr uint8_t kFlagEverBound = 1u << 1;
++
++    static const ObjectDataPtr& emptyObjectDataPtr();
++    unsigned int getGlobalNameSlow(ObjectLocalName p_localName, bool* found) const;
++    bool everBoundSlow(ObjectLocalName p_localName) const;
++    const ObjectDataPtr& getObjectDataPtrSlow(ObjectLocalName p_localName) const;
++    ObjectData* getObjectDataRawSlow(ObjectLocalName p_localName) const;
++    void ensureFastNameSlot(ObjectLocalName p_localName);
++    void ensureFastDataSlot(ObjectLocalName p_localName);
++
+     ObjectLocalName m_nextName = 0;
+     NamesMap m_localToGlobalMap;
+     ObjectDataMap m_objectDataMap;
+     BoundAtLeastOnceMap m_boundMap;
+     GlobalToLocalNamesMap m_globalToLocalMap;
++    std::vector<uint32_t> m_fastGlobalNames;
++    std::vector<uint8_t> m_fastFlags;
++    std::vector<ObjectDataPtr> m_fastObjectData;
+     const NamedObjectType m_type;
+     GlobalNameSpace *m_globalNameSpace = nullptr;
+     // touchTextures loads all textures onto GPU
+diff --git a/host/gl/glestranslator/common/include/common/share_group.h b/host/gl/glestranslator/common/include/common/share_group.h
+index 487a752..484183e 100644
+--- a/host/gl/glestranslator/common/include/common/share_group.h
++++ b/host/gl/glestranslator/common/include/common/share_group.h
+@@ -110,6 +110,10 @@ public:
+     //
+     ObjectData* getObjectData(NamedObjectType p_type, ObjectLocalName p_localName);
+     ObjectDataPtr getObjectDataPtr(NamedObjectType p_type, ObjectLocalName p_localName);
++    unsigned int getGlobalNameAndObjectData(NamedObjectType p_type,
++                                            ObjectLocalName p_localName,
++                                            ObjectData** dataOut);
++    void markShared() { m_isShared.store(true, std::memory_order_release); }
+     uint64_t getId() const {return m_sharedGroupID;}
+     void preSave(GlobalNameSpace *globalNameSpace);
+     void onSave(gfxstream::Stream* stream);
+@@ -133,8 +137,9 @@ private:
+     void setGlobalObject(NamedObjectType p_type, ObjectLocalName p_localName,
+             NamedObjectPtr p_namedObject);
+ 
+-    // A RAII autolock class for the objectData spinlock.
++    // A RAII autolock class for the objectData lock.
+     struct ObjectDataAutoLock;
++    struct NamespaceAutoLock;
+ 
+ private:
+     const ObjectDataPtr& getObjectDataPtrNoLock(NamedObjectType p_type,
+@@ -144,11 +149,8 @@ private:
+     gfxstream::base::Lock m_restoreLock;
+     NameSpace* m_nameSpace[static_cast<int>(NamedObjectType::NUM_OBJECT_TYPES)];
+ 
+-    // |m_objectsData| has no measured data races, so replace heavyweight mutex
+-    // with a simple spinlock - just in case if there's some missed
+-    // multi-threaded access path.
+-    // TODO(zyy@): Create a common spinlock class.
+-    std::atomic_flag m_objectsDataLock = ATOMIC_FLAG_INIT;
++    gfxstream::base::Lock m_objectsDataLock;
++    std::atomic<bool> m_isShared{false};
+     // The ID of this shared group
+     // It is unique within its ObjectNameManager
+     uint64_t m_sharedGroupID;
+diff --git a/host/gl/glestranslator/common/object_name_space.cpp b/host/gl/glestranslator/common/object_name_space.cpp
+index 0d8391b..1830b02 100644
+--- a/host/gl/glestranslator/common/object_name_space.cpp
++++ b/host/gl/glestranslator/common/object_name_space.cpp
+@@ -152,6 +152,31 @@ void NameSpace::onSave(gfxstream::Stream* stream) {
+ static ObjectDataPtr* nullObjectData = new ObjectDataPtr;
+ static NamedObjectPtr* nullNamedObject = new NamedObjectPtr;
+ 
++const ObjectDataPtr& NameSpace::emptyObjectDataPtr() {
++    return *nullObjectData;
++}
++
++void NameSpace::ensureFastNameSlot(ObjectLocalName p_localName) {
++    if (p_localName >= kFastLimit || p_localName < m_fastFlags.size()) return;
++    size_t newSize = m_fastFlags.empty() ? 64 : m_fastFlags.size();
++    while (newSize <= p_localName) {
++        newSize *= 2;
++    }
++    if (newSize > kFastLimit) newSize = kFastLimit;
++    m_fastFlags.resize(newSize, 0);
++    m_fastGlobalNames.resize(newSize, 0);
++}
++
++void NameSpace::ensureFastDataSlot(ObjectLocalName p_localName) {
++    if (p_localName >= kFastLimit || p_localName < m_fastObjectData.size()) return;
++    size_t newSize = m_fastObjectData.empty() ? 64 : m_fastObjectData.size();
++    while (newSize <= p_localName) {
++        newSize *= 2;
++    }
++    if (newSize > kFastLimit) newSize = kFastLimit;
++    m_fastObjectData.resize(newSize);
++}
++
+ ObjectLocalName
+ NameSpace::genName(GenNameInfo genNameInfo, ObjectLocalName p_localName, bool genLocal)
+ {
+@@ -169,12 +194,17 @@ NameSpace::genName(GenNameInfo genNameInfo, ObjectLocalName p_localName, bool ge
+ 
+     unsigned int globalName = newObjPtr->getGlobalName();
+     m_globalToLocalMap.add(globalName, localName);
++    if (localName > 0 && localName < kFastLimit) {
++        ensureFastNameSlot(localName);
++        m_fastGlobalNames[localName] = globalName;
++        m_fastFlags[localName] |= kFlagExists;
++    }
+     return localName;
+ }
+ 
+ 
+ unsigned int
+-NameSpace::getGlobalName(ObjectLocalName p_localName, bool* found)
++NameSpace::getGlobalNameSlow(ObjectLocalName p_localName, bool* found) const
+ {
+     auto objPtrPtr = m_localToGlobalMap.getExceptZero_const(p_localName);
+ 
+@@ -214,11 +244,24 @@ NameSpace::deleteName(ObjectLocalName p_localName)
+ 
+     m_objectDataMap.erase(p_localName);
+     m_boundMap.remove(p_localName);
++    if (p_localName < m_fastFlags.size()) {
++        m_fastFlags[p_localName] = 0;
++        m_fastGlobalNames[p_localName] = 0;
++    }
++    if (p_localName < m_fastObjectData.size()) {
++        m_fastObjectData[p_localName].reset();
++    }
+ }
+ 
+ bool
+ NameSpace::isObject(ObjectLocalName p_localName)
+ {
++    if (p_localName > 0 && p_localName < m_fastFlags.size()) {
++        return (m_fastFlags[p_localName] & kFlagExists) != 0;
++    }
++    if (p_localName < kFastLimit) {
++        return false;
++    }
+     auto objPtrPtr = m_localToGlobalMap.getExceptZero_const(p_localName);
+     return nullptr != objPtrPtr;
+ }
+@@ -235,7 +278,13 @@ NameSpace::setGlobalObject(ObjectLocalName p_localName,
+         m_localToGlobalMap.add(p_localName, p_namedObject);
+     }
+ 
+-    m_globalToLocalMap.add(p_namedObject->getGlobalName(), p_localName);
++    unsigned int globalName = p_namedObject->getGlobalName();
++    m_globalToLocalMap.add(globalName, p_localName);
++    if (p_localName > 0 && p_localName < kFastLimit) {
++        ensureFastNameSlot(p_localName);
++        m_fastGlobalNames[p_localName] = globalName;
++        m_fastFlags[p_localName] |= kFlagExists;
++    }
+ }
+ 
+ void
+@@ -246,17 +295,27 @@ NameSpace::replaceGlobalObject(ObjectLocalName p_localName,
+     if (objPtrPtr) {
+         m_globalToLocalMap.remove((*objPtrPtr)->getGlobalName());
+         *objPtrPtr = p_namedObject;
+-        m_globalToLocalMap.add(p_namedObject->getGlobalName(), p_localName);
++        unsigned int globalName = p_namedObject->getGlobalName();
++        m_globalToLocalMap.add(globalName, p_localName);
++        if (p_localName > 0 && p_localName < kFastLimit) {
++            ensureFastNameSlot(p_localName);
++            m_fastGlobalNames[p_localName] = globalName;
++            m_fastFlags[p_localName] |= kFlagExists;
++        }
+     }
+ }
+ 
+ // sets that the local name has been bound at least once, to save time later
+ void NameSpace::setBoundAtLeastOnce(ObjectLocalName p_localName) {
+     m_boundMap.add(p_localName, true);
++    if (p_localName < kFastLimit) {
++        ensureFastNameSlot(p_localName);
++        m_fastFlags[p_localName] |= kFlagEverBound;
++    }
+ }
+ 
+ // sets that the local name has been bound at least once, to save time later
+-bool NameSpace::everBound(ObjectLocalName p_localName) const {
++bool NameSpace::everBoundSlow(ObjectLocalName p_localName) const {
+     const bool* boundPtr = m_boundMap.get_const(p_localName);
+     if (!boundPtr) return false;
+     return *boundPtr;
+@@ -270,8 +329,8 @@ ObjectDataMap::const_iterator NameSpace::objDataMapEnd() const {
+     return m_objectDataMap.end();
+ }
+ 
+-const ObjectDataPtr& NameSpace::getObjectDataPtr(
+-        ObjectLocalName p_localName) {
++const ObjectDataPtr& NameSpace::getObjectDataPtrSlow(
++        ObjectLocalName p_localName) const {
+     const auto it = m_objectDataMap.find(p_localName);
+     if (it != m_objectDataMap.end()) {
+         return it->second;
+@@ -279,8 +338,21 @@ const ObjectDataPtr& NameSpace::getObjectDataPtr(
+     return *nullObjectData;
+ }
+ 
++ObjectData* NameSpace::getObjectDataRawSlow(
++        ObjectLocalName p_localName) const {
++    const auto it = m_objectDataMap.find(p_localName);
++    if (it != m_objectDataMap.end()) {
++        return it->second.get();
++    }
++    return nullptr;
++}
++
+ void NameSpace::setObjectData(ObjectLocalName p_localName,
+         ObjectDataPtr data) {
++    if (p_localName < kFastLimit) {
++        ensureFastDataSlot(p_localName);
++        m_fastObjectData[p_localName] = data;
++    }
+     m_objectDataMap[p_localName] = std::move(data);
+ }
+ 
+diff --git a/host/gl/glestranslator/common/share_group.cpp b/host/gl/glestranslator/common/share_group.cpp
+index a7ce5c9..d58a55f 100644
+--- a/host/gl/glestranslator/common/share_group.cpp
++++ b/host/gl/glestranslator/common/share_group.cpp
+@@ -30,14 +30,29 @@ static constexpr int toIndex(NamedObjectType type) {
+ }
+ 
+ struct ShareGroup::ObjectDataAutoLock {
+-    ObjectDataAutoLock(ShareGroup* self) : self(self) {
+-        self->lockObjectData();
++    ObjectDataAutoLock(ShareGroup* self)
++        : self(self), locked(self->m_isShared.load(std::memory_order_acquire)) {
++        if (locked) self->lockObjectData();
+     }
+     ~ObjectDataAutoLock() {
+-        self->unlockObjectData();
++        if (locked) self->unlockObjectData();
+     }
+ 
+     ShareGroup* self;
++    bool locked;
++};
++
++struct ShareGroup::NamespaceAutoLock {
++    NamespaceAutoLock(ShareGroup* self)
++        : self(self), locked(self->m_isShared.load(std::memory_order_acquire)) {
++        if (locked) self->m_namespaceLock.lock();
++    }
++    ~NamespaceAutoLock() {
++        if (locked) self->m_namespaceLock.unlock();
++    }
++
++    ShareGroup* self;
++    bool locked;
+ };
+ 
+ ShareGroup::ShareGroup(GlobalNameSpace *globalNameSpace,
+@@ -132,20 +147,18 @@ bool ShareGroup::needRestore() {
+ }
+ 
+ void ShareGroup::lockObjectData() {
+-    while (m_objectsDataLock.test_and_set(std::memory_order_acquire)) {
+-        ;
+-    }
++    m_objectsDataLock.lock();
+ }
+ 
+ void ShareGroup::unlockObjectData() {
+-    m_objectsDataLock.clear(std::memory_order_release);
++    m_objectsDataLock.unlock();
+ }
+ 
+ ShareGroup::~ShareGroup()
+ {
+     {
+         gfxstream::base::AutoLock lock(m_namespaceLock);
+-        ObjectDataAutoLock objDataLock(this);
++        gfxstream::base::AutoLock objDataLock(m_objectsDataLock);
+         for (auto n : m_nameSpace) {
+             delete n;
+         }
+@@ -163,7 +176,7 @@ ShareGroup::genName(GenNameInfo genNameInfo,
+         return 0;
+     }
+ 
+-    gfxstream::base::AutoLock lock(m_namespaceLock);
++    NamespaceAutoLock lock(this);
+     ObjectLocalName localName =
+             m_nameSpace[toIndex(genNameInfo.m_type)]->genName(
+                                                     genNameInfo,
+@@ -192,7 +205,7 @@ ShareGroup::getGlobalName(NamedObjectType p_type,
+     if (toIndex(p_type) >= toIndex(NamedObjectType::NUM_OBJECT_TYPES)) {
+         return 0;
+     }
+-    gfxstream::base::AutoLock lock(m_namespaceLock);
++    NamespaceAutoLock lock(this);
+     return m_nameSpace[toIndex(p_type)]->getGlobalName(p_localName);
+ }
+ 
+@@ -205,7 +218,7 @@ ShareGroup::getLocalName(NamedObjectType p_type,
+         return 0;
+     }
+ 
+-    gfxstream::base::AutoLock lock(m_namespaceLock);
++    NamespaceAutoLock lock(this);
+     return m_nameSpace[toIndex(p_type)]->getLocalName(p_globalName);
+ }
+ 
+@@ -216,7 +229,7 @@ NamedObjectPtr ShareGroup::getNamedObject(NamedObjectType p_type,
+         return 0;
+     }
+ 
+-    gfxstream::base::AutoLock lock(m_namespaceLock);
++    NamespaceAutoLock lock(this);
+     return m_nameSpace[toIndex(p_type)]->getNamedObject(p_localName);
+ }
+ 
+@@ -228,7 +241,7 @@ ShareGroup::deleteName(NamedObjectType p_type, ObjectLocalName p_localName)
+         return;
+     }
+ 
+-    gfxstream::base::AutoLock lock(m_namespaceLock);
++    NamespaceAutoLock lock(this);
+     ObjectDataAutoLock objDataLock(this);
+     m_nameSpace[toIndex(p_type)]->deleteName(p_localName);
+ }
+@@ -241,7 +254,7 @@ ShareGroup::isObject(NamedObjectType p_type, ObjectLocalName p_localName)
+         return 0;
+     }
+ 
+-    gfxstream::base::AutoLock lock(m_namespaceLock);
++    NamespaceAutoLock lock(this);
+     return m_nameSpace[toIndex(p_type)]->isObject(p_localName);
+ }
+ 
+@@ -255,7 +268,7 @@ ShareGroup::replaceGlobalObject(NamedObjectType p_type,
+         return;
+     }
+ 
+-    gfxstream::base::AutoLock lock(m_namespaceLock);
++    NamespaceAutoLock lock(this);
+     m_nameSpace[toIndex(p_type)]->replaceGlobalObject(p_localName,
+                                                                p_globalObject);
+ }
+@@ -270,7 +283,7 @@ ShareGroup::setGlobalObject(NamedObjectType p_type,
+         return;
+     }
+ 
+-    gfxstream::base::AutoLock lock(m_namespaceLock);
++    NamespaceAutoLock lock(this);
+     m_nameSpace[toIndex(p_type)]->setGlobalObject(p_localName,
+                                                   p_globalObject);
+ }
+@@ -308,7 +321,19 @@ ObjectData* ShareGroup::getObjectData(NamedObjectType p_type,
+         return nullptr;
+ 
+     ObjectDataAutoLock lock(this);
+-    return getObjectDataPtrNoLock(p_type, p_localName).get();
++    return m_nameSpace[toIndex(p_type)]->getObjectDataRaw(p_localName);
++}
++
++unsigned int ShareGroup::getGlobalNameAndObjectData(NamedObjectType p_type,
++                                                    ObjectLocalName p_localName,
++                                                    ObjectData** dataOut) {
++    if (toIndex(p_type) >= toIndex(NamedObjectType::NUM_OBJECT_TYPES)) {
++        *dataOut = nullptr;
++        return 0;
++    }
++    NamespaceAutoLock lock(this);
++    ObjectDataAutoLock objDataLock(this);
++    return m_nameSpace[toIndex(p_type)]->getGlobalNameAndObjectData(p_localName, dataOut);
+ }
+ 
+ ObjectDataPtr ShareGroup::getObjectDataPtr(NamedObjectType p_type,
+@@ -326,7 +351,7 @@ ObjectDataPtr ShareGroup::getObjectDataPtr(NamedObjectType p_type,
+ #define CC_UNLIKELY( exp )  (__builtin_expect( !!(exp), false ))
+ 
+ unsigned int ShareGroup::ensureObjectOnBind(NamedObjectType p_type, ObjectLocalName p_localName) {
+-    gfxstream::base::AutoLock lock(m_namespaceLock);
++    NamespaceAutoLock lock(this);
+     ObjectDataAutoLock objDataLock(this);
+ 
+     auto ns = m_nameSpace[toIndex(p_type)];
+@@ -445,6 +470,7 @@ ObjectNameManager::attachShareGroup(void *p_groupName,
+ 
+     ShareGroupPtr shareGroupReturn((*s).second);
+     if (m_groups.find(p_groupName) == m_groups.end()) {
++        shareGroupReturn->markShared();
+         m_groups.emplace(p_groupName, shareGroupReturn);
+         m_usedSharedGroupIDs.insert(shareGroupReturn->getId());
+     }
+diff --git a/host/gl/glestranslator/egl/egl_imp.cpp b/host/gl/glestranslator/egl/egl_imp.cpp
+index 55e4a04..1dbc047 100644
+--- a/host/gl/glestranslator/egl/egl_imp.cpp
++++ b/host/gl/glestranslator/egl/egl_imp.cpp
+@@ -128,6 +128,7 @@ EGLAPI EGLBoolean EGLAPIENTRY eglGetSyncAttribKHR(EGLDisplay display, EGLSyncKHR
+ EGLAPI EGLBoolean EGLAPIENTRY eglSetNativeTextureDecompressionEnabledANDROID(EGLDisplay display, EGLBoolean enabled);
+ EGLAPI EGLBoolean EGLAPIENTRY eglSetProgramBinaryLinkStatusEnabledANDROID(EGLDisplay display, EGLBoolean enabled);
+ EGLAPI EGLint EGLAPIENTRY eglExportNativeFenceFDANDROID(EGLDisplay display);
++EGLAPI void* EGLAPIENTRY eglSetImageFenceNoFlushANDROID(EGLDisplay display, EGLImageKHR image);
+ 
+ EGLAPI EGLBoolean EGLAPIENTRY eglSaveConfig(EGLDisplay display, EGLConfig config, EGLStreamKHR stream);
+ EGLAPI EGLConfig EGLAPIENTRY eglLoadConfig(EGLDisplay display, EGLStreamKHR stream);
+@@ -193,6 +194,8 @@ static const ExtensionDescriptor s_eglExtensions[] = {
+                 (__eglMustCastToProperFunctionPointerType)eglSetProgramBinaryLinkStatusEnabledANDROID },
+         {"eglExportNativeFenceFDANDROID",
+                 (__eglMustCastToProperFunctionPointerType)eglExportNativeFenceFDANDROID },
++        {"eglSetImageFenceNoFlushANDROID",
++                (__eglMustCastToProperFunctionPointerType)eglSetImageFenceNoFlushANDROID },
+ };
+ 
+ static const int s_eglExtensionsSize =
+@@ -1651,6 +1654,23 @@ EGLAPI EGLBoolean EGLAPIENTRY eglSetProgramBinaryLinkStatusEnabledANDROID(EGLDis
+     return EGL_TRUE;
+ }
+ 
++EGLAPI void* EGLAPIENTRY eglSetImageFenceNoFlushANDROID(EGLDisplay dpy, EGLImageKHR image) {
++    (void)dpy;
++    unsigned int imagehndl = SafeUIntFromPointer(image);
++    ImagePtr img = getEGLImage(imagehndl);
++    const GLESiface* iface = g_eglInfo->getIface(GLES_2_0);
++    if (!img) return iface->fenceSync(GL_SYNC_GPU_COMMANDS_COMPLETE, 0);
++
++    if (img->sync) {
++        iface->deleteSync((GLsync)img->sync);
++        img->sync = nullptr;
++    }
++
++    GLsync res = iface->fenceSync(GL_SYNC_GPU_COMMANDS_COMPLETE, 0);
++    img->sync = res;
++    return (void*)res;
++}
++
+ EGLAPI EGLint EGLAPIENTRY eglExportNativeFenceFDANDROID(EGLDisplay display) {
+     VALIDATE_DISPLAY_RETURN(display, -2);
+     const GLESiface* iface = g_eglInfo->getIface(GLES_2_0);
+diff --git a/host/gl/glestranslator/egl/egl_os_api_egl.cpp b/host/gl/glestranslator/egl/egl_os_api_egl.cpp
+index c45c98b..8f5e121 100644
+--- a/host/gl/glestranslator/egl/egl_os_api_egl.cpp
++++ b/host/gl/glestranslator/egl/egl_os_api_egl.cpp
+@@ -682,10 +682,23 @@ EglOsEglDisplay::createContext(EGLint profileMask,
+     // TODO (b/207426737): remove Imagination-specific workaround
+     bool disable_robustness = vendor && (strcmp(vendor, "Imagination Technologies") == 0);
+ 
+-    bool disableValidation = gfxstream::base::getEnvironmentVariable("ANDROID_EMUGL_EGL_VALIDATION") == "0";
+-    if (exts != nullptr && HasExtension(exts, "EGL_KHR_create_context_no_error") && disableValidation) {
++    bool wantNoError = false;
++#ifdef __ANDROID__
++    // On Android EglOnEgl, the GLES translator performs guest API error
++    // validation itself; enabling EGL_KHR_create_context_no_error eliminates
++    // redundant driver-side error checking on Adreno/Mali hot paths.
++    // Per EGL_KHR_create_context_no_error, no-error contexts cannot combine
++    // with EGL_EXT_create_context_robustness.
++    wantNoError = (exts != nullptr && HasExtension(exts, "EGL_KHR_create_context_no_error")) &&
++                  (gfxstream::base::getEnvironmentVariable("ANDROID_EMUGL_EGL_VALIDATION") != "1");
++#else
++    wantNoError = (exts != nullptr && HasExtension(exts, "EGL_KHR_create_context_no_error")) &&
++                  (gfxstream::base::getEnvironmentVariable("ANDROID_EMUGL_EGL_VALIDATION") == "0");
++#endif
++    if (wantNoError) {
+         attributes.push_back(EGL_CONTEXT_OPENGL_NO_ERROR_KHR);
+         attributes.push_back(EGL_TRUE);
++        disable_robustness = true;
+     }
+ 
+     if (exts != nullptr && HasExtension(exts, "EGL_EXT_create_context_robustness") && !disable_robustness) {
+@@ -700,6 +713,20 @@ EglOsEglDisplay::createContext(EGLint profileMask,
+             mDisplay, format->mConfigId,
+             nativeSharedCtx ? nativeSharedCtx->context() : nullptr,
+             attributes.data());
++    if (newNativeCtx == EGL_NO_CONTEXT && wantNoError) {
++        // Fallback without NO_ERROR if the host driver rejects the combination.
++        std::vector<EGLint> fallbackAttrs = { EGL_CONTEXT_CLIENT_VERSION, 3 };
++        if (exts != nullptr && HasExtension(exts, "EGL_EXT_create_context_robustness") &&
++            !(vendor && strcmp(vendor, "Imagination Technologies") == 0)) {
++            fallbackAttrs.push_back(EGL_CONTEXT_OPENGL_RESET_NOTIFICATION_STRATEGY_EXT);
++            fallbackAttrs.push_back(EGL_LOSE_CONTEXT_ON_RESET_EXT);
++        }
++        fallbackAttrs.push_back(EGL_NONE);
++        newNativeCtx = mDispatcher.eglCreateContext(
++                mDisplay, format->mConfigId,
++                nativeSharedCtx ? nativeSharedCtx->context() : nullptr,
++                fallbackAttrs.data());
++    }
+     CHECK_EGL_ERR
+     std::shared_ptr<Context> res =
+         std::make_shared<EglOsEglContext>(
+diff --git a/host/gl/glestranslator/gles_cm/gles_cm_context.cpp b/host/gl/glestranslator/gles_cm/gles_cm_context.cpp
+index 4737a48..fb0f12b 100644
+--- a/host/gl/glestranslator/gles_cm/gles_cm_context.cpp
++++ b/host/gl/glestranslator/gles_cm/gles_cm_context.cpp
+@@ -329,7 +329,7 @@ void GLEScmContext::postLoadRestoreCtx() {
+             }
+             dispatcher.glMatrixMode(mCurrMatrixMode);
+             dispatcher.glActiveTexture(GL_TEXTURE0 + m_activeTexture);
+-            for (const auto& it : *m_currVaoState.it->second.arraysMap) {
++            for (const auto& it : *m_currVaoState.state().arraysMap) {
+                 if (GLEScmValidate::supportedArrays(it.first) &&
+                         it.first != GL_TEXTURE_COORD_ARRAY) {
+                     if (it.second->isEnable()) {
+diff --git a/host/gl/glestranslator/gles_v2/gles_v2_context.cpp b/host/gl/glestranslator/gles_v2/gles_v2_context.cpp
+index c8e911a..d49cd07 100644
+--- a/host/gl/glestranslator/gles_v2/gles_v2_context.cpp
++++ b/host/gl/glestranslator/gles_v2/gles_v2_context.cpp
+@@ -219,13 +219,19 @@ void GLESv2Context::onSave(gfxstream::Stream* stream) const {
+ }
+ 
+ void GLESv2Context::addVertexArrayObject(GLuint array) {
+-    m_vaoStateMap[array] = VAOState(0, nullptr, kMaxVertexAttributes);
++    auto& slot = m_vaoStateMap[array];
++    slot = VAOState(0, nullptr, kMaxVertexAttributes);
++    registerFastVao(array, &slot);
+ }
+ 
+ void GLESv2Context::enableArr(GLenum arrType, bool enable) {
+     uint32_t index = (uint32_t)arrType;
+     if (index > kMaxVertexAttributes) return;
+-    m_currVaoState.attribInfo()[index].enable(enable);
++    auto& ptr = m_currVaoState.attribInfo()[index];
++    if (ptr.isEnable() != enable) {
++        ptr.enable(enable);
++        m_currVaoState.markBufferBackedDirty();
++    }
+ }
+ 
+ const GLESpointer* GLESv2Context::getPointer(GLenum arrType) {
+@@ -705,6 +711,7 @@ void GLESv2Context::setVertexAttribBindingIndex(GLuint attribindex, GLuint bindi
+     if (attribindex > kMaxVertexAttributes) return;
+ 
+     m_currVaoState.attribInfo()[attribindex].setBindingIndex(bindingindex);
++    m_currVaoState.markBufferBackedDirty();
+ }
+ 
+ void GLESv2Context::setVertexAttribFormat(GLuint attribindex, GLint size, GLenum type, GLboolean normalized, GLuint reloffset, bool isInt) {
+diff --git a/host/gl/glestranslator/gles_v2/gles_v2_imp.cpp b/host/gl/glestranslator/gles_v2/gles_v2_imp.cpp
+index c07411c..d08c588 100644
+--- a/host/gl/glestranslator/gles_v2/gles_v2_imp.cpp
++++ b/host/gl/glestranslator/gles_v2/gles_v2_imp.cpp
+@@ -737,31 +737,41 @@ GL_APICALL void  GL_APIENTRY glBindTexture(GLenum target, GLuint texture){
+     //for handling default texture (0)
+     ObjectLocalName localTexName = ctx->getTextureLocalName(target,texture);
+     GLuint globalTextureName = localTexName;
+-    if (ctx->shareGroup().get()) {
+-        globalTextureName = ctx->shareGroup()->getGlobalName(
+-                NamedObjectType::TEXTURE, localTexName);
++    if (ShareGroup* sg = ctx->shareGroup().get()) {
++        ObjectData* objData = nullptr;
++        globalTextureName = sg->getGlobalNameAndObjectData(
++                NamedObjectType::TEXTURE, localTexName, &objData);
+         //if texture wasn't generated before,generate one
+-        if(!globalTextureName){
+-            ctx->shareGroup()->genName(NamedObjectType::TEXTURE, localTexName);
+-            globalTextureName = ctx->shareGroup()->getGlobalName(
++        if(__builtin_expect(!globalTextureName, 0)){
++            sg->genName(NamedObjectType::TEXTURE, localTexName);
++            globalTextureName = sg->getGlobalName(
+                     NamedObjectType::TEXTURE, localTexName);
+         }
+ 
+-        TextureData* texData = getTextureData(localTexName);
+-        if (texData->target==0) {
++        TextureData* texData = static_cast<TextureData*>(objData);
++        if (__builtin_expect(!texData, 0)) {
++            texData = new TextureData();
++            sg->setObjectData(NamedObjectType::TEXTURE, localTexName,
++                              ObjectDataPtr(texData));
++        }
++        if (__builtin_expect(texData->target == 0, 0)) {
+             texData->setTarget(target);
+         }
+         //if texture was already bound to another target
+ 
+-        if (ctx->GLTextureTargetToLocal(texData->target) != ctx->GLTextureTargetToLocal(target)) {
++        if (__builtin_expect(texData->target != target &&
++                ctx->GLTextureTargetToLocal(texData->target) != ctx->GLTextureTargetToLocal(target), 0)) {
+             fprintf(stderr, "%s: Set invalid operation!\n", __func__);
++            ctx->setGLerror(GL_INVALID_OPERATION);
++            return;
+         }
+-        SET_ERROR_IF(ctx->GLTextureTargetToLocal(texData->target) != ctx->GLTextureTargetToLocal(target), GL_INVALID_OPERATION);
+-        texData->setGlobalName(globalTextureName);
+-        if (!texData->wasBound) {
++        if (__builtin_expect(!texData->wasBound, 0)) {
++            texData->setGlobalName(globalTextureName);
+             texData->resetSaveableTexture();
++            texData->wasBound = true;
++        } else if (__builtin_expect(texData->getGlobalName() != globalTextureName, 0)) {
++            texData->setGlobalName(globalTextureName);
+         }
+-        texData->wasBound = true;
+     }
+ 
+     ctx->setBindedTexture(target,texture);
+@@ -4035,18 +4045,20 @@ GL_APICALL void  GL_APIENTRY glUniformMatrix4fv(GLint location, GLsizei count, G
+     ctx->dispatcher().glUniformMatrix4fv(hostLoc,count,transpose,value);
+ }
+ 
+-static void s_unUseCurrentProgram() {
+-    GET_CTX();
+-    GLint localCurrentProgram = 0;
+-    glGetIntegerv(GL_CURRENT_PROGRAM, &localCurrentProgram);
++static void s_unUseCurrentProgram(GLESv2Context* ctx) {
++    GLuint localCurrentProgram = ctx->getCurrentProgram();
+     if (!localCurrentProgram) return;
+ 
+-    auto objData = ctx->shareGroup()->getObjectData(
+-            NamedObjectType::SHADER_OR_PROGRAM, localCurrentProgram);
+-    SET_ERROR_IF(objData->getDataType()!=PROGRAM_DATA,GL_INVALID_OPERATION);
+-    ProgramData* programData = (ProgramData*)objData;
++    ProgramData* programData = ctx->getUseProgram();
++    if (!programData) {
++        auto objData = ctx->shareGroup()->getObjectData(
++                NamedObjectType::SHADER_OR_PROGRAM, localCurrentProgram);
++        if (!objData) return;
++        SET_ERROR_IF(objData->getDataType()!=PROGRAM_DATA,GL_INVALID_OPERATION);
++        programData = (ProgramData*)objData;
++    }
+     programData->setInUse(false);
+-    if (programData->getDeleteStatus()) {
++    if (__builtin_expect(programData->getDeleteStatus(), 0)) {
+         s_detachShader(ctx, localCurrentProgram,
+                 programData->getAttachedVertexShader());
+         s_detachShader(ctx, localCurrentProgram,
+@@ -4060,15 +4072,23 @@ static void s_unUseCurrentProgram() {
+ 
+ GL_APICALL void  GL_APIENTRY glUseProgram(GLuint program){
+     GET_CTX_V2();
+-    if(ctx->shareGroup().get()) {
+-        const GLuint globalProgramName = ctx->shareGroup()->getGlobalName(
++    if(ShareGroup* sg = ctx->shareGroup().get()) {
++        if (program != 0 && program == ctx->getCurrentProgram()) {
++            const GLuint globalProgramName = sg->getGlobalName(
++                    NamedObjectType::SHADER_OR_PROGRAM, program);
++            if (__builtin_expect(globalProgramName != 0, 1)) {
++                ctx->dispatcher().glUseProgram(globalProgramName);
++                return;
++            }
++        }
++        const GLuint globalProgramName = sg->getGlobalName(
+                 NamedObjectType::SHADER_OR_PROGRAM, program);
+         SET_ERROR_IF(program!=0 && globalProgramName==0,GL_INVALID_VALUE);
+-        auto objData = ctx->shareGroup()->getObjectDataPtr(
++        auto objData = sg->getObjectDataPtr(
+                 NamedObjectType::SHADER_OR_PROGRAM, program);
+         SET_ERROR_IF(objData && (objData->getDataType()!=PROGRAM_DATA),GL_INVALID_OPERATION);
+ 
+-        s_unUseCurrentProgram();
++        s_unUseCurrentProgram(ctx);
+ 
+         ProgramData* programData = (ProgramData*)objData.get();
+         if (programData) programData->setInUse(true);
+diff --git a/host/gl/glestranslator/gles_v2/program_data.cpp b/host/gl/glestranslator/gles_v2/program_data.cpp
+index 95023ae..bb18204 100644
+--- a/host/gl/glestranslator/gles_v2/program_data.cpp
++++ b/host/gl/glestranslator/gles_v2/program_data.cpp
+@@ -467,7 +467,7 @@ void ProgramData::restore(ObjectLocalName localName,
+             GLint hostLoc = dispatcher.glGetUniformLocation(
+                     globalName, getTranslatedName(uniform.first).c_str());
+             if (hostLoc != -1) {
+-                mGuestLocToHostLoc.add(uniform.second, hostLoc);
++                recordGuestToHostLoc(uniform.second, hostLoc);
+             }
+         }
+         for (const auto& uniformEntry : uniforms) {
+@@ -780,6 +780,7 @@ void ProgramData::setLinkStatus(GLint status) {
+     LinkStatus = (status == GL_FALSE) ? false : true;
+     mUniNameToGuestLoc.clear();
+     mGuestLocToHostLoc.clear();
++    mFastGuestToHostLoc.clear();
+     mGuestLocToHostLoc.add(-1, -1);
+ #if defined(TOLERATE_PROGRAM_LINK_ERROR) && TOLERATE_PROGRAM_LINK_ERROR == 1
+     status = 1;
+@@ -1143,7 +1144,7 @@ void ProgramData::initGuestUniformLocForKey(const std::string& key) {
+         int hostLoc = dispatcher.glGetUniformLocation(ProgramName,
+                 translatedName.c_str());
+         if (hostLoc != -1) {
+-            mGuestLocToHostLoc.add(mCurrUniformBaseLoc, hostLoc);
++            recordGuestToHostLoc(mCurrUniformBaseLoc, hostLoc);
+         }
+ 
+         mCurrUniformBaseLoc++;
+@@ -1169,7 +1170,7 @@ void ProgramData::initGuestUniformLocForKey(const std::string& key, const std::s
+         int hostLoc = dispatcher.glGetUniformLocation(ProgramName,
+                 translatedName.c_str());
+         if (hostLoc != -1) {
+-            mGuestLocToHostLoc.add(mCurrUniformBaseLoc, hostLoc);
++            recordGuestToHostLoc(mCurrUniformBaseLoc, hostLoc);
+         }
+ 
+         mCurrUniformBaseLoc++;
+@@ -1193,7 +1194,7 @@ int ProgramData::getGuestUniformLocation(const char* uniName) {
+                     return -1;
+                 } else {
+                     mUniNameToGuestLoc[uniName] = guestLoc;
+-                    mGuestLocToHostLoc.add(guestLoc, guestLoc);
++                    recordGuestToHostLoc(guestLoc, guestLoc);
+                 }
+             }
+             return guestLoc;
+@@ -1215,7 +1216,7 @@ int ProgramData::getGuestUniformLocation(const char* uniName) {
+                 return -1;
+             }
+ 
+-            mGuestLocToHostLoc.add(guestLoc, hostLoc);
++            recordGuestToHostLoc(guestLoc, hostLoc);
+             return guestLoc;
+         }
+     } else {
+@@ -1224,14 +1225,19 @@ int ProgramData::getGuestUniformLocation(const char* uniName) {
+     }
+ }
+ 
+-int ProgramData::getHostUniformLocation(int guestLocation) {
+-    if (mUseUniformLocationVirtualization) {
+-        if (guestLocation == -1) return -1;
+-
+-        auto locPtr = mGuestLocToHostLoc.get_const(guestLocation);
+-        if (!locPtr) return -2;
+-        return *locPtr;
+-    } else {
+-        return guestLocation;
++void ProgramData::recordGuestToHostLoc(int guestLoc, int hostLoc) {
++    mGuestLocToHostLoc.add(guestLoc, hostLoc);
++    if (guestLoc >= 0 && guestLoc < kFastUniformLocLimit) {
++        if (static_cast<size_t>(guestLoc) >= mFastGuestToHostLoc.size()) {
++            size_t newSize = mFastGuestToHostLoc.empty() ? 32 : mFastGuestToHostLoc.size();
++            while (newSize <= static_cast<size_t>(guestLoc)) {
++                newSize *= 2;
++            }
++            if (newSize > static_cast<size_t>(kFastUniformLocLimit)) {
++                newSize = static_cast<size_t>(kFastUniformLocLimit);
++            }
++            mFastGuestToHostLoc.resize(newSize, -2);
++        }
++        mFastGuestToHostLoc[guestLoc] = hostLoc;
+     }
+ }
+diff --git a/host/gl/glestranslator/gles_v2/program_data.h b/host/gl/glestranslator/gles_v2/program_data.h
+index f5e337a..ba01e19 100644
+--- a/host/gl/glestranslator/gles_v2/program_data.h
++++ b/host/gl/glestranslator/gles_v2/program_data.h
+@@ -122,7 +122,21 @@ public:
+     void initGuestUniformLocForKey(const std::string& key,
+                                    const std::string& key2);
+     int getGuestUniformLocation(const char* uniName);
+-    int getHostUniformLocation(int guestLocation);
++    inline int getHostUniformLocation(int guestLocation) const {
++        if (!mUseUniformLocationVirtualization) {
++            return guestLocation;
++        }
++        if (guestLocation == -1) return -1;
++        if (guestLocation >= 0 &&
++            static_cast<size_t>(guestLocation) < mFastGuestToHostLoc.size()) {
++            return mFastGuestToHostLoc[guestLocation];
++        }
++        if (guestLocation >= 0 && guestLocation < kFastUniformLocLimit) {
++            return -2;
++        }
++        auto locPtr = mGuestLocToHostLoc.get_const(guestLocation);
++        return locPtr ? *locPtr : -2;
++    }
+ 
+ private:
+     // linkedAttribLocs stores the attribute locations the guest might
+@@ -149,8 +163,12 @@ private:
+     void getUniformValue(const GLchar *name, GLenum type,
+             std::unordered_map<GLuint, GLUniformDesc> &uniformsOnSave) const;
+ 
++    static constexpr int kFastUniformLocLimit = 4096;
++    void recordGuestToHostLoc(int guestLoc, int hostLoc);
++
+     std::unordered_map<std::string, int> mUniNameToGuestLoc;
+     gfxstream::base::HybridComponentManager<10000, int, int> mGuestLocToHostLoc;
++    std::vector<int> mFastGuestToHostLoc;
+ 
+     int mCurrUniformBaseLoc = 0;
+     bool mUseUniformLocationVirtualization = true;
