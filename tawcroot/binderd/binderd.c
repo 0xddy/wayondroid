@@ -27,15 +27,23 @@
 #include <stdlib.h>
 #include <string.h>
 #include <sys/epoll.h>
+#include <sys/eventfd.h>
 #include <sys/mman.h>
 #include <sys/socket.h>
 #include <sys/stat.h>
+#include <sys/syscall.h>
 #include <sys/un.h>
+#include <time.h>
 #include <unistd.h>
 
 #include <linux/android/binder.h>
+#include <linux/futex.h>
 
 #include "binder_wire.h"
+
+#ifndef MFD_CLOEXEC
+# define MFD_CLOEXEC 0x0001u
+#endif
 
 static int g_verbose;
 /* Listen on abstract sockets named like the socket paths, for hosts
@@ -127,7 +135,7 @@ struct node;
 struct ref;
 struct buffer;
 
-enum conn_kind { C_LISTEN = 1, C_HELLO, C_PROC, C_THREAD };
+enum conn_kind { C_LISTEN = 1, C_HELLO, C_PROC, C_THREAD, C_WAKE };
 
 struct conn {
 	int kind;
@@ -180,6 +188,9 @@ struct thread {
 	struct conn conn;
 	int tid;
 	uint8_t *stage;
+	uint32_t slot_id;           /* 1..BW_MAX_SLOTS-1 in g_thread_table, 0 = socket-only */
+	uint32_t slot_gen;
+	bool shm_req;               /* current in-flight request came via shared ring */
 	uint32_t looper;
 	struct txn *stack;
 	struct list todo;
@@ -268,6 +279,27 @@ static int g_epoll = -1;
 static struct list g_procs;
 static struct list g_dead_nodes;
 static uint32_t g_node_ids;
+
+/* Global shared-memory MPSC request ring + eventfd wakeup doorbell. */
+static int g_ring_fd = -1;
+static struct bw_ring *g_ring;
+static int g_wake_efd = -1;
+static struct conn g_wake_conn;
+static struct thread *g_thread_table[BW_MAX_SLOTS];
+static uint32_t g_slot_gen[BW_MAX_SLOTS];
+static uint32_t g_slot_cursor = 1;
+static uint64_t g_stuck_tail = UINT64_MAX;
+static uint64_t g_stuck_since_ns;
+
+static inline uint64_t mono_ns(void)
+{
+	struct timespec ts;
+	clock_gettime(CLOCK_MONOTONIC, &ts);
+	return (uint64_t)ts.tv_sec * 1000000000ull + (uint64_t)ts.tv_nsec;
+}
+
+static void on_request(struct thread *th, const int *fds, int nfds);
+static int drain_ring(int *has_unfilled);
 
 static void wake_thread(struct thread *t);
 static void wake_proc(struct proc *p);
@@ -1478,7 +1510,7 @@ static bool thread_read(struct thread *th, struct out *o, bool at_start)
 
 /* ---- responses ---------------------------------------------------------- */
 
-static void send_done(struct thread *th, struct out *o)
+static void send_done_socket(struct thread *th, struct out *o)
 {
 	struct bw_msg m = { .magic = BW_MAGIC, .type = BW_DONE, .nfds = (uint32_t)o->nfds };
 	if (!o->nfds) {
@@ -1504,11 +1536,41 @@ static void send_done(struct thread *th, struct out *o)
 	o->nfds = 0;
 }
 
+static void send_done(struct thread *th, struct out *o)
+{
+	if (!th->shm_req) {
+		send_done_socket(th, o);
+		return;
+	}
+	th->shm_req = false;
+	struct bw_doorbell *db = (struct bw_doorbell *)(th->stage + BW_DOORBELL_OFF);
+	if (!o->nfds) {
+		uint32_t expected = BW_DB_PENDING;
+		if (__atomic_compare_exchange_n(&db->state, &expected, BW_DB_DONE_SHM,
+						0, __ATOMIC_SEQ_CST, __ATOMIC_ACQUIRE)) {
+			if (__atomic_load_n(&db->waiter, __ATOMIC_SEQ_CST))
+				(void)syscall(__NR_futex, &db->state, FUTEX_WAKE, 1, NULL, NULL, 0);
+			return;
+		}
+		/* Guest already transitioned to BW_DB_SLEEP_SOCK; wake its ppoll via socket. */
+		send_done_socket(th, o);
+		return;
+	}
+	/* Response carries SCM_RIGHTS fds: publish DONE_SOCK first so a guest
+	 * racing on SLEEP_SOCK never sees a late CAS against its next request. */
+	uint32_t expected = BW_DB_PENDING;
+	bool won = __atomic_compare_exchange_n(&db->state, &expected, BW_DB_DONE_SOCK,
+					       0, __ATOMIC_SEQ_CST, __ATOMIC_ACQUIRE);
+	send_done_socket(th, o);
+	if (won && __atomic_load_n(&db->waiter, __ATOMIC_SEQ_CST))
+		(void)syscall(__NR_futex, &db->state, FUTEX_WAKE, 1, NULL, NULL, 0);
+}
+
 static void out_init(struct out *o, struct thread *th, uint64_t read_size)
 {
 	uint8_t *resp = th->stage + BW_STAGE_REQ;
 	o->buf = resp + sizeof(struct bw_response);
-	uint64_t room = BW_STAGE_RESP - sizeof(struct bw_response) - sizeof o->fixups - 8;
+	uint64_t room = BW_STAGE_RESP - BW_DOORBELL_SIZE - sizeof(struct bw_response) - sizeof o->fixups - 8;
 	o->cap = read_size < room ? read_size : room;
 	o->len = 0;
 	o->nfds = 0;
@@ -1726,6 +1788,10 @@ static void thread_release(struct thread *th)
 		th->counted_poll_work = false;
 		p->unwaited_todo_threads--;
 	}
+	if (th->slot_id) {
+		g_thread_table[th->slot_id] = NULL;
+		th->slot_id = 0;
+	}
 	list_del(&th->entry);
 	conn_close(&th->conn);
 	munmap(th->stage, BW_STAGE_SIZE);
@@ -1830,7 +1896,26 @@ static void on_hello(struct conn *c)
 	void *buf = mmap(NULL, BW_BUFFER_SIZE, PROT_READ | PROT_WRITE, MAP_SHARED, fds[0], 0);
 	close(fds[0]);
 	struct bw_msg ack = { .magic = BW_MAGIC, .type = BW_HELLO, .status = buf == MAP_FAILED ? -ENOMEM : 0 };
-	(void)send(c->fd, &ack, sizeof ack, MSG_NOSIGNAL);
+	if (buf != MAP_FAILED && g_ring && g_ring_fd >= 0 && g_wake_efd >= 0) {
+		ack.nfds = 2;
+		int ack_fds[2] = { g_ring_fd, g_wake_efd };
+		struct msghdr mh = {0};
+		struct iovec iov = { &ack, sizeof ack };
+		char ctrl[CMSG_SPACE(sizeof(int) * 2)];
+		mh.msg_iov = &iov;
+		mh.msg_iovlen = 1;
+		memset(ctrl, 0, sizeof ctrl);
+		mh.msg_control = ctrl;
+		mh.msg_controllen = sizeof ctrl;
+		struct cmsghdr *cm = CMSG_FIRSTHDR(&mh);
+		cm->cmsg_level = SOL_SOCKET;
+		cm->cmsg_type = SCM_RIGHTS;
+		cm->cmsg_len = CMSG_LEN(sizeof ack_fds);
+		memcpy(CMSG_DATA(cm), ack_fds, sizeof ack_fds);
+		(void)sendmsg(c->fd, &mh, MSG_NOSIGNAL);
+	} else {
+		(void)send(c->fd, &ack, sizeof ack, MSG_NOSIGNAL);
+	}
 	if (buf == MAP_FAILED) {
 		conn_close(c);
 		free(c);
@@ -1891,6 +1976,26 @@ static void on_proc(struct proc *p)
 	fcntl(fds[0], F_SETFL, O_NONBLOCK);
 	list_add_tail(&p->threads, &th->entry);
 	epoll_add(&th->conn);
+	if (g_ring) {
+		uint32_t slot_id = 0;
+		for (uint32_t k = 0; k < BW_MAX_SLOTS - 1; k++) {
+			uint32_t cand = g_slot_cursor;
+			if (++g_slot_cursor >= BW_MAX_SLOTS) g_slot_cursor = 1;
+			if (!g_thread_table[cand]) { slot_id = cand; break; }
+		}
+		if (slot_id) {
+			uint32_t gen = (g_slot_gen[slot_id] + 1u) & BW_SLOT_GEN_MASK;
+			if (!gen) gen = 1u;
+			g_slot_gen[slot_id] = gen;
+			g_thread_table[slot_id] = th;
+			th->slot_id = slot_id;
+			th->slot_gen = gen;
+			struct bw_doorbell *db = (struct bw_doorbell *)(th->stage + BW_DOORBELL_OFF);
+			memset(db, 0, sizeof *db);
+			db->gen = gen;
+			__atomic_store_n(&db->thread_id, slot_id, __ATOMIC_RELEASE);
+		}
+	}
 	DBG("%s process %d: thread %d", p->ctx->name, p->guest_pid, th->tid);
 }
 
@@ -1957,8 +2062,71 @@ static void on_request(struct thread *th, const int *fds, int nfds)
 		th->wait_flags = rq.flags;
 		th->wait_read_size = rq.read_size;
 		th->wait_write_consumed = consumed;
+		if (th->shm_req) {
+			struct bw_doorbell *db = (struct bw_doorbell *)(th->stage + BW_DOORBELL_OFF);
+			__atomic_store_n(&db->wait_hint, 1u, __ATOMIC_RELEASE);
+		}
 	}
 	poll_check(p);
+}
+
+static int drain_ring(int *has_unfilled)
+{
+	if (!g_ring) return 0;
+	int processed = 0;
+	while (processed < 64) {
+		uint64_t tail = g_ring->tail;
+		uint64_t cell = __atomic_load_n(&g_ring->cells[tail & BW_RING_MASK], __ATOMIC_ACQUIRE);
+		uint32_t seq = (uint32_t)cell;
+		uint32_t tok = (uint32_t)(cell >> 32);
+		if (seq == (uint32_t)tail && tok != 0) {
+			g_stuck_tail = UINT64_MAX;
+			__atomic_store_n(&g_ring->cells[tail & BW_RING_MASK],
+					 (uint64_t)(uint32_t)(tail + BW_RING_CAP),
+					 __ATOMIC_RELEASE);
+			g_ring->tail = tail + 1;
+			uint32_t slot_id = bw_token_slot(tok);
+			uint32_t gen = bw_token_gen(tok);
+			if (slot_id > 0 && slot_id < BW_MAX_SLOTS) {
+				struct thread *th = g_thread_table[slot_id];
+				if (th && th->slot_gen == gen && !th->waiting) {
+					th->shm_req = true;
+					on_request(th, NULL, 0);
+				}
+			}
+			processed++;
+			continue;
+		}
+		if (seq == (uint32_t)tail && tok == 0) {
+			uint64_t head = __atomic_load_n(&g_ring->head, __ATOMIC_ACQUIRE);
+			if (head == tail) {
+				g_stuck_tail = UINT64_MAX;
+				break;
+			}
+			uint64_t now = mono_ns();
+			if (g_stuck_tail != tail) {
+				g_stuck_tail = tail;
+				g_stuck_since_ns = now;
+				if (has_unfilled) *has_unfilled = 1;
+				break;
+			}
+			if (now - g_stuck_since_ns >= 5000000ull) {
+				uint64_t exp = (uint64_t)(uint32_t)tail;
+				if (__atomic_compare_exchange_n(&g_ring->cells[tail & BW_RING_MASK],
+								&exp,
+								(uint64_t)(uint32_t)(tail + BW_RING_CAP),
+								0, __ATOMIC_RELEASE, __ATOMIC_RELAXED)) {
+					g_ring->tail = tail + 1;
+					g_stuck_tail = UINT64_MAX;
+				}
+				continue;
+			}
+			if (has_unfilled) *has_unfilled = 1;
+			break;
+		}
+		break;
+	}
+	return processed;
 }
 
 static void on_thread(struct thread *th)
@@ -1978,6 +2146,9 @@ static void on_thread(struct thread *th)
 	}
 	if (m.type == BW_CANCEL) {
 		close_fds(fds, nfds);
+		/* Ensure any in-flight SHM request from this thread is processed
+		 * before applying BW_CANCEL. */
+		if (g_ring && !th->waiting) (void)drain_ring(NULL);
 		if (th->waiting) {
 			th->waiting = false;
 			thread_sync_poll(th);
@@ -1991,6 +2162,7 @@ static void on_thread(struct thread *th)
 		close_fds(fds, nfds);
 		return;
 	}
+	th->shm_req = false;
 	on_request(th, fds, nfds);
 }
 
@@ -2068,6 +2240,48 @@ static volatile sig_atomic_t g_stop, g_dump;
 static void on_signal(int sig) { (void)sig; g_stop = 1; }
 static void on_dump(int sig) { (void)sig; g_dump = 1; }
 
+static void ring_setup(void)
+{
+	int fd = (int)syscall(__NR_memfd_create, "binderd-ring", MFD_CLOEXEC);
+	if (fd < 0) return;
+	if (ftruncate(fd, BW_RING_BYTES) < 0) { close(fd); return; }
+	void *p = mmap(NULL, BW_RING_BYTES, PROT_READ | PROT_WRITE, MAP_SHARED, fd, 0);
+	if (p == MAP_FAILED) { close(fd); return; }
+	int efd = eventfd(0, EFD_NONBLOCK | EFD_CLOEXEC);
+	if (efd < 0) { munmap(p, BW_RING_BYTES); close(fd); return; }
+
+	struct bw_ring *r = (struct bw_ring *)p;
+	memset(r, 0, sizeof *r);
+	for (uint32_t i = 0; i < BW_RING_CAP; i++) r->cells[i] = (uint64_t)i;
+	g_ring_fd = fd;
+	g_ring = r;
+	g_wake_efd = efd;
+	g_wake_conn.kind = C_WAKE;
+	g_wake_conn.fd = efd;
+	g_wake_conn.obj = NULL;
+	epoll_add(&g_wake_conn);
+}
+
+static void handle_epoll_events(int n)
+{
+	event_count = n;
+	for (next_event = 0; next_event < event_count;) {
+		struct conn *c = ready_events[next_event++].data.ptr;
+		if (!c) continue;
+		switch (c->kind) {
+		case C_LISTEN: on_listen(c->obj); break;
+		case C_HELLO:  on_hello(c); break;
+		case C_PROC:   on_proc(c->obj); break;
+		case C_THREAD: on_thread(c->obj); break;
+		case C_WAKE: {
+			uint64_t v;
+			while (read(c->fd, &v, sizeof v) == (ssize_t)sizeof v) {}
+			break;
+		}
+		}
+	}
+}
+
 int main(int argc, char **argv)
 {
 	const char *dir = NULL;
@@ -2099,6 +2313,7 @@ int main(int argc, char **argv)
 		LOG("epoll_create1: %s", strerror(errno));
 		return 1;
 	}
+	ring_setup();
 	mkdir(dir, 0755);
 	for (size_t i = 0; i < N_CTX; i++) {
 		g_ctx[i].listen.kind = C_LISTEN;
@@ -2114,24 +2329,70 @@ int main(int argc, char **argv)
 	FILE *rf = fopen(ready, "w");
 	if (rf) fclose(rf);
 
+	bool burst = false;
 	while (!g_stop) {
-		int n = epoll_wait(g_epoll, ready_events, sizeof(ready_events) / sizeof(ready_events[0]), -1);
+		int has_unfilled = 0;
+		if (g_ring) {
+			int drained = drain_ring(&has_unfilled);
+			if (drained > 0) {
+				burst = true;
+				int n = epoll_wait(g_epoll, ready_events,
+						   sizeof(ready_events) / sizeof(ready_events[0]), 0);
+				if (n > 0) handle_epoll_events(n);
+				continue;
+			}
+			if (burst && !has_unfilled) {
+				/* Short adaptive spin (~35 us) to absorb back-to-back RPC
+				 * replies without eventfd + epoll_wait kernel round-trips. */
+				uint64_t deadline = mono_ns() + 35000ull;
+				int got = 0;
+				for (int iter = 0;; iter++) {
+					uint64_t t = g_ring->tail;
+					uint64_t cell = __atomic_load_n(&g_ring->cells[t & BW_RING_MASK],
+									__ATOMIC_ACQUIRE);
+					if ((uint32_t)cell == (uint32_t)t && (cell >> 32) != 0) {
+						got = 1;
+						break;
+					}
+					if ((iter & 63) == 63 && mono_ns() >= deadline) break;
+#if defined(__aarch64__)
+					__asm__ volatile("yield" ::: "memory");
+#elif defined(__x86_64__)
+					__asm__ volatile("pause" ::: "memory");
+#endif
+				}
+				if (got) continue;
+				burst = false;
+			}
+			/* Dekker publish: announce sleeping, then recheck ring before epoll_wait. */
+			__atomic_store_n(&g_ring->binderd_sleeping, 1u, __ATOMIC_SEQ_CST);
+			uint64_t t = g_ring->tail;
+			uint64_t cell = __atomic_load_n(&g_ring->cells[t & BW_RING_MASK], __ATOMIC_ACQUIRE);
+			if ((uint32_t)cell == (uint32_t)t && (cell >> 32) != 0) {
+				__atomic_store_n(&g_ring->binderd_sleeping, 0u, __ATOMIC_RELEASE);
+				continue;
+			}
+			if (__atomic_load_n(&g_ring->head, __ATOMIC_ACQUIRE) != t) {
+				/* Producer is mid-fill or SIGKILLed: keep binderd_sleeping=1 so a
+				 * live producer wakes us immediately, and bound sleep to 2 ms so
+				 * a SIGKILLed slot is evicted within 5 ms. */
+				has_unfilled = 1;
+			}
+		}
+		int timeout = has_unfilled ? 2 : -1;
+		int n = epoll_wait(g_epoll, ready_events, sizeof(ready_events) / sizeof(ready_events[0]), timeout);
+		if (g_ring)
+			__atomic_store_n(&g_ring->binderd_sleeping, 0u, __ATOMIC_RELEASE);
 		if (g_dump) { g_dump = 0; dump_state(); }
 		if (n < 0) {
 			if (errno == EINTR) continue;
 			LOG("epoll_wait: %s", strerror(errno));
 			return 1;
 		}
-		event_count = n;
-		for (next_event = 0; next_event < event_count;) {
-			struct conn *c = ready_events[next_event++].data.ptr;
-			if (!c) continue;
-			switch (c->kind) {
-			case C_LISTEN: on_listen(c->obj); break;
-			case C_HELLO:  on_hello(c); break;
-			case C_PROC:   on_proc(c->obj); break;
-			case C_THREAD: on_thread(c->obj); break;
-			}
+		if (n > 0) {
+			burst = true;
+			if (g_ring) (void)drain_ring(&has_unfilled);
+			handle_epoll_events(n);
 		}
 	}
 	for (size_t i = 0; i < N_CTX; i++) {

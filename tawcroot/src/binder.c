@@ -58,6 +58,9 @@
 #define SIGSYS_           31
 #define SIGKILL_          9
 #define SIGSTOP_          19
+#define POLLERR_          0x08
+#define POLLHUP_          0x10
+#define FUTEX_WAIT_       0
 
 #define MAX_BINDERS 16
 #define MAX_THREADS 512
@@ -97,10 +100,12 @@ struct k_sockaddr_un { unsigned short family; char path[108]; };
 struct binder_slot {
 	int fd;               /* guest binder fd = process connection; 0 = free */
 	int buf_fd;           /* reserved: the receive buffer memfd */
+	int wake_efd;         /* reserved: binderd wake eventfd, -1 if socket-only */
 	int nonblock;
 	long owner;           /* host pid that opened it */
 	uint64_t map_base, map_size;
 	uint8_t *alias;       /* our RW view of the buffer */
+	struct bw_ring *ring; /* shared MPSC request ring with binderd, or NULL */
 	struct fda_table borrowed;
 };
 
@@ -352,18 +357,35 @@ long tawcroot_binder_open(int dirfd, const char *path, int flags)
 	};
 	int memfd = (int)mem;
 	rv = alias ? send_msg((int)sock, &m, &memfd, 1) : TAWC_ENOMEM;
+	struct bw_ring *ring = 0;
+	long wake_efd = -1;
 	if (!rv) {
 		/* Bound the handshake so a wedged binderd cannot hang open(). */
 		struct { long sec, usec; } tv = { 5, 0 };
 		TAWC_RAW(TAWC_SYS_setsockopt, sock, SOL_SOCKET_, SO_RCVTIMEO_, (long)&tv, sizeof tv, 0);
-		int fds[1], nfds;
+		int fds[2], nfds;
 		struct bw_msg ack;
-		long got = recv_msg((int)sock, &ack, fds, &nfds, 1, 0);
-		for (int i = 0; i < nfds; i++) tawc_close(fds[i]);
+		long got = recv_msg((int)sock, &ack, fds, &nfds, 2, 0);
 		struct { long sec, usec; } zero = { 0, 0 };
 		TAWC_RAW(TAWC_SYS_setsockopt, sock, SOL_SOCKET_, SO_RCVTIMEO_, (long)&zero, sizeof zero, 0);
 		if (got != (long)sizeof ack || ack.magic != BW_MAGIC) rv = TAWC_EIO;
 		else rv = ack.status;
+		if (!rv && nfds == 2) {
+			ring = (struct bw_ring *)map_shared(fds[0], BW_RING_BYTES,
+							    PROT_READ_ | PROT_WRITE_);
+			tawc_close(fds[0]);
+			if (ring) {
+				wake_efd = reserve(fds[1]);
+				if (wake_efd < 0) {
+					tawc_munmap(ring, BW_RING_BYTES);
+					ring = 0;
+				}
+			} else {
+				tawc_close(fds[1]);
+			}
+		} else {
+			for (int i = 0; i < nfds; i++) tawc_close(fds[i]);
+		}
 	}
 	long guest_fd = rv ? rv : TAWC_RAW(TAWC_SYS_fcntl, sock,
 					   (flags & O_CLOEXEC) ? F_DUPFD_CLOEXEC_ : F_DUPFD_,
@@ -371,6 +393,8 @@ long tawcroot_binder_open(int dirfd, const char *path, int flags)
 	tawc_close((int)sock);
 	long buf_fd = guest_fd < 0 ? guest_fd : reserve(mem);
 	if (guest_fd < 0 || buf_fd < 0) {
+		if (ring) tawc_munmap(ring, BW_RING_BYTES);
+		if (wake_efd >= 0) unreserve((int)wake_efd);
 		if (alias) tawc_munmap(alias, BW_BUFFER_SIZE);
 		if (guest_fd >= 0) tawc_close((int)guest_fd);
 		else tawc_close((int)mem);
@@ -384,14 +408,18 @@ long tawcroot_binder_open(int dirfd, const char *path, int flags)
 		if (!g_binders[i].fd) s = &g_binders[i];
 	if (s) {
 		s->buf_fd = (int)buf_fd;
+		s->wake_efd = (int)wake_efd;
 		s->nonblock = (flags & O_NONBLOCK) != 0;
 		s->owner = tawc_getpid();
 		s->map_base = s->map_size = 0;
 		s->alias = alias;
+		s->ring = ring;
 		__atomic_store_n(&s->fd, (int)guest_fd, __ATOMIC_RELEASE);
 	}
 	unlock();
 	if (!s) {
+		if (ring) tawc_munmap(ring, BW_RING_BYTES);
+		if (wake_efd >= 0) unreserve((int)wake_efd);
 		tawc_munmap(alias, BW_BUFFER_SIZE);
 		unreserve((int)buf_fd);
 		tawc_close((int)guest_fd);
@@ -489,6 +517,10 @@ void tawcroot_binder_close(int fd)
 	for (int i = 0; i < MAX_THREADS; i++)
 		if (g_threads[i].binder == index) free_thread_locked(&g_threads[i]);
 	fda_destroy(&s->borrowed);
+	if (s->ring) tawc_munmap(s->ring, BW_RING_BYTES);
+	unreserve(s->wake_efd);
+	s->ring = 0;
+	s->wake_efd = -1;
 	if (s->alias) tawc_munmap(s->alias, BW_BUFFER_SIZE);
 	unreserve(s->buf_fd);
 	s->alias = 0;
@@ -519,17 +551,188 @@ static void fill_header(struct bw_request *rq, struct binder_slot *s, uint32_t k
 	rq->map_size = s->map_size;
 }
 
-/* Send the request in t->stage and wait for BW_DONE; the fds that come
+static inline uint64_t arch_ticks(void)
+{
+#if defined(__aarch64__)
+	uint64_t v;
+	__asm__ volatile("mrs %0, cntvct_el0" : "=r"(v));
+	return v;
+#else
+	return 0;
+#endif
+}
+
+static inline uint64_t arch_us_to_ticks(uint32_t us)
+{
+#if defined(__aarch64__)
+	uint64_t freq;
+	__asm__ volatile("mrs %0, cntfrq_el0" : "=r"(freq));
+	return (freq * (uint64_t)us) / 1000000ull;
+#else
+	(void)us;
+	return 0;
+#endif
+}
+
+static inline void arch_spin_hint(void)
+{
+#if defined(__aarch64__)
+	__asm__ volatile("yield" ::: "memory");
+#elif defined(__x86_64__)
+	__asm__ volatile("pause" ::: "memory");
+#endif
+}
+
+/* Lock-free single-64-bit-CAS push into binderd's shared MPSC ring.
+ * Returns 1 if published, 0 to fall back to t->sock BW_GO. */
+static int ring_push(struct binder_slot *s, uint32_t token)
+{
+	struct bw_ring *r = s->ring;
+	if (!r || s->wake_efd < 0) return 0;
+	uint64_t pos = __atomic_load_n(&r->head, __ATOMIC_RELAXED);
+	for (int tries = 0; tries < 8; tries++) {
+		uint64_t cell = __atomic_load_n(&r->cells[pos & BW_RING_MASK], __ATOMIC_ACQUIRE);
+		int32_t diff = (int32_t)((uint32_t)cell - (uint32_t)pos);
+		if (diff == 0 && (cell >> 32) == 0) {
+			if (__atomic_compare_exchange_n(&r->head, &pos, pos + 1, 0,
+							__ATOMIC_RELAXED, __ATOMIC_RELAXED)) {
+				uint64_t expected = (uint64_t)(uint32_t)pos;
+				uint64_t desired = ((uint64_t)token << 32) | (uint32_t)pos;
+				if (!__atomic_compare_exchange_n(&r->cells[pos & BW_RING_MASK],
+								 &expected, desired, 0,
+								 __ATOMIC_RELEASE, __ATOMIC_RELAXED))
+					return 0; /* binderd evicted stuck slot; fall back to sock */
+				/* Dekker fence paired with binderd's SEQ_CST store to binderd_sleeping. */
+				__atomic_thread_fence(__ATOMIC_SEQ_CST);
+				if (__atomic_load_n(&r->binderd_sleeping, __ATOMIC_RELAXED)) {
+					uint64_t one = 1;
+					(void)TAWC_RAW(TAWC_SYS_write, s->wake_efd, (long)&one, 8, 0, 0, 0);
+				}
+				return 1;
+			}
+		} else if (diff < 0) {
+			return 0; /* ring full */
+		} else {
+			pos = __atomic_load_n(&r->head, __ATOMIC_RELAXED);
+		}
+	}
+	return 0;
+}
+
+/* Send the request in t->stage and wait for completion; the fds that come
  * back replace the sent ones at SCRATCH_FDS. Returns 0 or -errno for
  * transport failures. A pending guest signal turns a blocked wait into
- * BW_CANCEL. */
-static long round_trip(struct thread_slot *t, int nsend, int *nfds,
-		       const uint64_t *guest_sigmask)
+ * BW_CANCEL.
+ *
+ * When nsend == 0 and binderd has published a doorbell slot for this
+ * thread, bypass Unix domain socket send/recv completely via the shared
+ * MPSC ring + per-thread futex doorbell, falling back atomically to
+ * ppoll(t->sock, t->sigfd) for blocking/signal-interruptible waits. */
+static long round_trip(struct binder_slot *s, struct thread_slot *t, int nsend, int *nfds,
+		       const uint64_t *guest_sigmask, int expect_reply)
 {
 	int *fds = (int *)(t->stage + SCRATCH_FDS);
-	struct bw_msg m = { .magic = BW_MAGIC, .type = BW_GO, .nfds = (uint32_t)nsend };
-	long rv = send_msg(t->sock, &m, (const int *)(t->stage + SCRATCH_FDS), nsend);
-	if (rv) return rv;
+	struct bw_doorbell *db = (struct bw_doorbell *)(t->stage + BW_DOORBELL_OFF);
+	int used_shm = 0;
+
+	if (nsend == 0 && s->ring && s->wake_efd >= 0) {
+		uint32_t slot_id = __atomic_load_n(&db->thread_id, __ATOMIC_ACQUIRE);
+		if (slot_id != 0) {
+			uint32_t gen = __atomic_load_n(&db->gen, __ATOMIC_RELAXED);
+			__atomic_store_n(&db->waiter, 0u, __ATOMIC_RELAXED);
+			__atomic_store_n(&db->wait_hint, 0u, __ATOMIC_RELAXED);
+			__atomic_store_n(&db->state, BW_DB_PENDING, __ATOMIC_RELEASE);
+			if (ring_push(s, bw_make_token(slot_id, gen))) {
+				used_shm = 1;
+			} else {
+				__atomic_store_n(&db->state, BW_DB_IDLE, __ATOMIC_RELEASE);
+			}
+		}
+	}
+
+	if (used_shm) {
+		/* Adaptive user-space spin:
+		 *  - Nonblocking / read_size==0 / plain_ioctl: ~30 us (finishes in ~1-5 us)
+		 *  - Sync BC_TRANSACTION expecting reply: ~45 us (catches warm RPC replies)
+		 *  - Idle looper read (no sync tx): ~4 us, aborting early on wait_hint */
+		uint32_t spin_us = (!guest_sigmask) ? 30u : (expect_reply ? 45u : 4u);
+		uint64_t budget = arch_us_to_ticks(spin_us);
+		uint64_t start = budget ? arch_ticks() : 0;
+		int max_iters = budget ? 4096 : (expect_reply ? 600 : 64);
+		uint32_t st = BW_DB_PENDING;
+		for (int iter = 0; iter < max_iters; iter++) {
+			st = __atomic_load_n(&db->state, __ATOMIC_ACQUIRE);
+			if (st != BW_DB_PENDING) break;
+			if (guest_sigmask && !expect_reply &&
+			    __atomic_load_n(&db->wait_hint, __ATOMIC_ACQUIRE))
+				break;
+			if (budget && (iter & 15) == 15 &&
+			    (arch_ticks() - start) >= budget)
+				break;
+			arch_spin_hint();
+		}
+		if (st == BW_DB_DONE_SHM) {
+			__atomic_store_n(&db->state, BW_DB_IDLE, __ATOMIC_RELAXED);
+			*nfds = 0;
+			return 0;
+		}
+		if (st == BW_DB_DONE_SOCK) {
+			__atomic_store_n(&db->state, BW_DB_IDLE, __ATOMIC_RELAXED);
+			goto recv_done_sock;
+		}
+		if (!guest_sigmask) {
+			/* Guaranteed fast response (no guest signal wait needed): sleep on
+			 * shared futex, periodically checking socket health in case binderd died. */
+			struct { long tv_sec; long tv_nsec; } ts = { 0, 50000000L };
+			for (;;) {
+				__atomic_store_n(&db->waiter, 1u, __ATOMIC_SEQ_CST);
+				st = __atomic_load_n(&db->state, __ATOMIC_ACQUIRE);
+				if (st != BW_DB_PENDING) break;
+				long fr = TAWC_RAW(TAWC_SYS_futex, (long)&db->state,
+						   FUTEX_WAIT_, BW_DB_PENDING,
+						   (long)&ts, 0, 0);
+				st = __atomic_load_n(&db->state, __ATOMIC_ACQUIRE);
+				if (st != BW_DB_PENDING) break;
+				if (fr == TAWC_ETIMEDOUT) {
+					struct k_pollfd p = { t->sock, POLLIN_, 0 };
+					struct { long tv_sec; long tv_nsec; } z = { 0, 0 };
+					long pr = TAWC_RAW(__NR_ppoll, (long)&p, 1, (long)&z, 0, 8, 0);
+					if (pr > 0 && (p.revents & (POLLERR_ | POLLHUP_))) {
+						__atomic_store_n(&db->waiter, 0u, __ATOMIC_RELAXED);
+						__atomic_store_n(&db->state, BW_DB_IDLE, __ATOMIC_RELEASE);
+						return TAWC_EIO;
+					}
+				}
+			}
+			__atomic_store_n(&db->waiter, 0u, __ATOMIC_RELAXED);
+			if (st == BW_DB_DONE_SHM) {
+				__atomic_store_n(&db->state, BW_DB_IDLE, __ATOMIC_RELAXED);
+				*nfds = 0;
+				return 0;
+			}
+			__atomic_store_n(&db->state, BW_DB_IDLE, __ATOMIC_RELAXED);
+			goto recv_done_sock;
+		}
+		/* Potentially blocking call with guest signals: atomically hand off to
+		 * t->sock so binderd sends BW_DONE on t->sock and ppoll watches sigfd. */
+		uint32_t expected = BW_DB_PENDING;
+		if (!__atomic_compare_exchange_n(&db->state, &expected, BW_DB_SLEEP_SOCK,
+						 0, __ATOMIC_ACQ_REL, __ATOMIC_ACQUIRE)) {
+			if (expected == BW_DB_DONE_SHM) {
+				__atomic_store_n(&db->state, BW_DB_IDLE, __ATOMIC_RELAXED);
+				*nfds = 0;
+				return 0;
+			}
+			__atomic_store_n(&db->state, BW_DB_IDLE, __ATOMIC_RELAXED);
+			goto recv_done_sock;
+		}
+		/* Fall through into ppoll(t->sock, t->sigfd) + recv_msg(t->sock). */
+	} else {
+		struct bw_msg m = { .magic = BW_MAGIC, .type = BW_GO, .nfds = (uint32_t)nsend };
+		long rv = send_msg(t->sock, &m, (const int *)(t->stage + SCRATCH_FDS), nsend);
+		if (rv) return rv;
+	}
+
 	int cancelled = 0;
 	for (;;) {
 		struct k_pollfd pf[2] = { { t->sock, POLLIN_, 0 }, { -1, POLLIN_, 0 } };
@@ -551,18 +754,27 @@ static long round_trip(struct thread_slot *t, int nsend, int *nfds,
 		 * or for an ioctl without a guest signal context. */
 		if (pf[1].fd < 0) break;
 		long n = TAWC_RAW(__NR_ppoll, (long)pf, 2, 0, 0, 8, 0);
-		if (n < 0 && n != TAWC_EINTR) return n;
+		if (n < 0 && n != TAWC_EINTR) {
+			if (used_shm) __atomic_store_n(&db->state, BW_DB_IDLE, __ATOMIC_RELEASE);
+			return n;
+		}
 		if (pf[0].revents) break;
 		if (pf[1].fd >= 0 && pf[1].revents && !cancelled) {
 			struct bw_msg c = { .magic = BW_MAGIC, .type = BW_CANCEL };
-			if (send_msg(t->sock, &c, 0, 0)) return TAWC_EIO;
+			if (send_msg(t->sock, &c, 0, 0)) {
+				if (used_shm) __atomic_store_n(&db->state, BW_DB_IDLE, __ATOMIC_RELEASE);
+				return TAWC_EIO;
+			}
 			cancelled = 1;
 		}
 	}
+recv_done_sock:;
+	struct bw_msg m;
 	long n;
 	do {
 		n = recv_msg(t->sock, &m, fds, nfds, BW_MAX_FDS, 0);
 	} while (n == TAWC_EINTR);
+	if (used_shm) __atomic_store_n(&db->state, BW_DB_IDLE, __ATOMIC_RELAXED);
 	if (n != (long)sizeof m || m.magic != BW_MAGIC || m.type != BW_DONE) {
 		for (int i = 0; i < *nfds; i++) tawc_close(fds[i]);
 		*nfds = 0;
@@ -698,6 +910,7 @@ static long write_read(struct binder_slot *s, struct thread_slot *t, long arg, l
 
 	/* Stage each transaction's payload after the BC bytes. */
 	int nsend = 0;
+	int expect_reply = 0;
 	uint64_t release_through = 0;
 	const uint8_t *bc = stage + sizeof *rq;
 	for (uint64_t at = 0; rq->write_size - at >= 4;) {
@@ -711,6 +924,9 @@ static long write_read(struct binder_slot *s, struct thread_slot *t, long arg, l
 		    cmd == BC_TRANSACTION_SG || cmd == BC_REPLY_SG) {
 			struct binder_transaction_data_sg tsg = {0};
 			memcpy(&tsg, bc + at + 4, len < sizeof tsg ? len : sizeof tsg);
+			if ((cmd == BC_TRANSACTION || cmd == BC_TRANSACTION_SG) &&
+			    !(tsg.transaction_data.flags & TF_ONE_WAY))
+				expect_reply = 1;
 			uint64_t sg_limit = (cmd == BC_TRANSACTION_SG || cmd == BC_REPLY_SG) ? tsg.buffers_size : 0;
 			stage_transaction(stage, &pos, &tsg.transaction_data, sg_limit, &nsend);
 		}
@@ -731,7 +947,7 @@ static long write_read(struct binder_slot *s, struct thread_slot *t, long arg, l
 		}
 	}
 	int nfds = 0;
-	long rv = round_trip(t, nsend, &nfds, wait_sigmask);
+	long rv = round_trip(s, t, nsend, &nfds, wait_sigmask, expect_reply);
 	if (rv) return rv;
 	const int *fds = (const int *)(stage + SCRATCH_FDS);
 
@@ -745,7 +961,7 @@ static long write_read(struct binder_slot *s, struct thread_slot *t, long arg, l
 	}
 	long status = r->status;
 	if (r->read_len > rq->read_size || r->nfixups != (uint32_t)nfds ||
-	    r->read_len > BW_STAGE_RESP - sizeof *r - sizeof(struct bw_fixup) * BW_MAX_FDS)
+	    r->read_len > BW_STAGE_RESP - BW_DOORBELL_SIZE - sizeof *r - sizeof(struct bw_fixup) * BW_MAX_FDS)
 		goto invalid_response;
 	const uint8_t *br = stage + BW_STAGE_REQ + sizeof *r;
 	const struct bw_fixup *fx = (const struct bw_fixup *)(br + BW_ALIGN8(r->read_len));
@@ -812,7 +1028,7 @@ static long plain_ioctl(struct binder_slot *s, struct thread_slot *t, unsigned i
 		return TAWC_EFAULT;
 	rq->total = sizeof *rq;
 	int nfds = 0;
-	long rv = round_trip(t, 0, &nfds, 0);
+	long rv = round_trip(s, t, 0, &nfds, 0, 1);
 	for (int i = 0; i < nfds; i++) tawc_close(((int *)(t->stage + SCRATCH_FDS))[i]);
 	if (rv) return rv;
 	const struct bw_response *r = (const struct bw_response *)(t->stage + BW_STAGE_REQ);

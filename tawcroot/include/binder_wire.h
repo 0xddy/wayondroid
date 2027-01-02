@@ -32,10 +32,80 @@
 /* The receive buffer the guest mmaps. The kernel caps it at 4 MiB too. */
 #define BW_BUFFER_SIZE (4u << 20)
 
-/* Staging memfd per thread connection: request area, then response. */
-#define BW_STAGE_REQ   (2u << 20)
-#define BW_STAGE_RESP  (256u << 10)
-#define BW_STAGE_SIZE  (BW_STAGE_REQ + BW_STAGE_RESP)
+/* Staging memfd per thread connection: request area, then response,
+ * with the final 64 B cache line reserved for the per-thread doorbell. */
+#define BW_STAGE_REQ     (2u << 20)
+#define BW_STAGE_RESP    (256u << 10)
+#define BW_STAGE_SIZE    (BW_STAGE_REQ + BW_STAGE_RESP)
+#define BW_DOORBELL_SIZE 64u
+#define BW_DOORBELL_OFF  (BW_STAGE_SIZE - BW_DOORBELL_SIZE)
+
+/* Global MPSC request ring shared across all processes served by one
+ * binderd instance. Each 64-bit cell packs:
+ *   bits [31:0]  = ring sequence number (pos mod 2^32)
+ *   bits [63:32] = non-zero token: (gen << 14) | slot_id
+ * Single-64-bit-CAS publication keeps cross-process SIGKILL eviction
+ * race-free even under arbitrary producer preemption. */
+#define BW_RING_CAP      1024u
+#define BW_RING_MASK     (BW_RING_CAP - 1u)
+#define BW_RING_BYTES    16384u  /* 16 KiB: aligned on both 4 KB and 16 KB hosts */
+#define BW_SLOT_ID_BITS  14u
+#define BW_SLOT_ID_MASK  ((1u << BW_SLOT_ID_BITS) - 1u)
+#define BW_MAX_SLOTS     4096u   /* dense thread table in binderd (1..4095) */
+#define BW_SLOT_GEN_MASK ((1u << (32u - BW_SLOT_ID_BITS)) - 1u)
+
+static inline uint32_t bw_make_token(uint32_t slot_id, uint32_t gen)
+{
+	return ((gen & BW_SLOT_GEN_MASK) << BW_SLOT_ID_BITS) |
+	       (slot_id & BW_SLOT_ID_MASK);
+}
+
+static inline uint32_t bw_token_slot(uint32_t tok)
+{
+	return tok & BW_SLOT_ID_MASK;
+}
+
+static inline uint32_t bw_token_gen(uint32_t tok)
+{
+	return tok >> BW_SLOT_ID_BITS;
+}
+
+enum bw_doorbell_state {
+	BW_DB_IDLE       = 0u,
+	BW_DB_PENDING    = 1u,  /* guest posted 0-fd request; awaiting binderd */
+	BW_DB_DONE_SHM   = 2u,  /* binderd replied with 0 fds in stage */
+	BW_DB_DONE_SOCK  = 3u,  /* binderd replied with >=1 fds on thread sock */
+	BW_DB_SLEEP_SOCK = 4u,  /* guest switched to ppoll(sock, sigfd) */
+};
+
+/* Lives at th->stage + BW_DOORBELL_OFF (64 B, dedicated cache line). */
+struct bw_doorbell {
+	uint32_t state;      /* enum bw_doorbell_state, shared futex word */
+	uint32_t waiter;     /* 1 while guest is sleeping in FUTEX_WAIT(state) */
+	uint32_t thread_id;  /* 1..BW_MAX_SLOTS-1 written by binderd on BW_NEW_THREAD */
+	uint32_t gen;        /* non-zero slot generation paired with thread_id */
+	uint32_t wait_hint;  /* 1 once binderd parks this thread waiting for work */
+	uint32_t pad0;
+	uint64_t reserved[5];
+};
+
+struct bw_ring {
+	/* Cache line 0: producers + binderd sleep indicator */
+	uint64_t head;
+	uint32_t binderd_sleeping;
+	uint32_t pad0;
+	uint64_t pad1[6];
+
+	/* Cache line 1: consumer (binderd only) */
+	uint64_t tail;
+	uint64_t pad2[7];
+
+	/* Cache line 2+: 1024 x 8 B = 8192 B */
+	uint64_t cells[BW_RING_CAP];
+};
+
+_Static_assert(sizeof(struct bw_doorbell) == BW_DOORBELL_SIZE, "bw_doorbell must be 64 bytes");
+_Static_assert(sizeof(struct bw_ring) <= BW_RING_BYTES, "bw_ring exceeds BW_RING_BYTES");
 
 /* Fds per BW_GO / BW_DONE message, well under SCM_MAX_FD. */
 #define BW_MAX_FDS 64
