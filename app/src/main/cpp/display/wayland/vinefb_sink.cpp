@@ -50,6 +50,33 @@ void VineFbSink::gpu_frame(uint32_t resource, uint32_t w, uint32_t h, uint32_t f
     if (writer_.is_open()) writer_.present_gpu(resource, w, h, format, transform);
 }
 
+void VineFbSink::gpu_frame_layers(const vine_sync_layer_desc_t* layers, uint32_t count,
+                                  uint32_t acquire_mask) {
+    if (!writer_.is_open() || !layers || count == 0 || count > vinefb::kMaxLayers) return;
+    static_assert(sizeof(vinefb::Layer) == sizeof(vine_sync_layer_desc_t),
+                  "vinefb::Layer and vine_sync_layer_desc_t must match");
+    vinefb::Layer out[vinefb::kMaxLayers];
+    for (uint32_t i = 0; i < count; ++i) {
+        out[i].resource = layers[i].resource;
+        out[i].buf_width = layers[i].buf_width;
+        out[i].buf_height = layers[i].buf_height;
+        out[i].format = layers[i].format;
+        out[i].src_left = layers[i].src_left;
+        out[i].src_top = layers[i].src_top;
+        out[i].src_right = layers[i].src_right;
+        out[i].src_bottom = layers[i].src_bottom;
+        out[i].dst_left = layers[i].dst_left;
+        out[i].dst_top = layers[i].dst_top;
+        out[i].dst_right = layers[i].dst_right;
+        out[i].dst_bottom = layers[i].dst_bottom;
+        out[i].transform = layers[i].transform;
+        out[i].alpha = layers[i].alpha;
+        out[i].flags = layers[i].flags;
+        out[i].reserved = 0;
+    }
+    writer_.present_gpu_layers(out, count, acquire_mask);
+}
+
 bool create_vinefb(const std::string& path, uint32_t w, uint32_t h, std::string* error) {
     vinefb::Header hd{};
     hd.magic = vinefb::kMagic;

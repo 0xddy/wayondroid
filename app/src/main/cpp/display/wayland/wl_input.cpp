@@ -20,24 +20,29 @@ void notify_frame(int fd) {
     do { n = send(fd, "F", 1, MSG_DONTWAIT | MSG_NOSIGNAL); } while (n < 0 && errno == EINTR);
 }
 
-bool notify_fence_record(int fd, uint32_t seq, int acquire_fd) {
+bool notify_fence_record_multi(int fd, uint32_t seq, const int* fds, size_t n_fds) {
     iovec iov{&seq, sizeof seq};
-    alignas(cmsghdr) char ctrl[CMSG_SPACE(sizeof(int))]{};
+    alignas(cmsghdr) char ctrl[CMSG_SPACE(sizeof(int) * VINE_SYNC_MAX_LAYERS)]{};
     msghdr mh{};
     mh.msg_iov = &iov;
     mh.msg_iovlen = 1;
-    if (acquire_fd >= 0) {
+    if (fds && n_fds > 0 && n_fds <= VINE_SYNC_MAX_LAYERS) {
         mh.msg_control = ctrl;
-        mh.msg_controllen = sizeof ctrl;
+        mh.msg_controllen = CMSG_SPACE(sizeof(int) * n_fds);
         cmsghdr* cm = CMSG_FIRSTHDR(&mh);
         cm->cmsg_level = SOL_SOCKET;
         cm->cmsg_type = SCM_RIGHTS;
-        cm->cmsg_len = CMSG_LEN(sizeof(int));
-        memcpy(CMSG_DATA(cm), &acquire_fd, sizeof(int));
+        cm->cmsg_len = CMSG_LEN(sizeof(int) * n_fds);
+        memcpy(CMSG_DATA(cm), fds, sizeof(int) * n_fds);
     }
     ssize_t n;
     do { n = sendmsg(fd, &mh, MSG_DONTWAIT | MSG_NOSIGNAL); } while (n < 0 && errno == EINTR);
     return n == (ssize_t)sizeof seq;
+}
+
+bool notify_fence_record(int fd, uint32_t seq, int acquire_fd) {
+    return notify_fence_record_multi(fd, seq, acquire_fd >= 0 ? &acquire_fd : nullptr,
+                                     acquire_fd >= 0 ? 1u : 0u);
 }
 
 } // namespace
@@ -110,6 +115,29 @@ bool Server::notify_gpu_fence(uint32_t seq, int acquire_fd) {
     }
     close(acquire_fd);
     return delivered;
+}
+
+uint32_t Server::notify_gpu_fences(uint32_t seq, const int* acquire_fds, uint32_t count) {
+    if (!acquire_fds || count == 0 || count > VINE_SYNC_MAX_LAYERS) return 0u;
+    int packed[VINE_SYNC_MAX_LAYERS];
+    size_t n_packed = 0;
+    uint32_t mask = 0u;
+    for (uint32_t i = 0; i < count; ++i) {
+        if (acquire_fds[i] >= 0) {
+            packed[n_packed++] = acquire_fds[i];
+            mask |= (1u << i);
+        }
+    }
+    bool delivered = false;
+    if (seq && n_packed > 0) {
+        for (const auto& c : inputs_) {
+            if (c.watch_fence && notify_fence_record_multi(c.fd, seq, packed, n_packed)) {
+                delivered = true;
+            }
+        }
+    }
+    for (size_t i = 0; i < n_packed; ++i) close(packed[i]);
+    return delivered ? mask : 0u;
 }
 
 void Server::frame_ready(bool skip_fence_watchers) {

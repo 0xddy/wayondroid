@@ -28,10 +28,29 @@ int Msg::fd() {
 }
 
 void Client::hold(uint32_t surface, uint32_t buffer, uint32_t resource, uint32_t seq) {
+    std::vector<int> fds;
+    server_->take_pending_fences(resource, &fds);
+    hold_with_fences(surface, buffer, resource, seq, std::move(fds));
+}
+
+void Client::hold_with_fences(uint32_t surface, uint32_t buffer, uint32_t resource, uint32_t seq,
+                              std::vector<int> release_fds) {
     supersede(surface);
-    drop_held(buffer); // committed again
-    Held h{surface, buffer, resource, seq, true, 0, {}};
-    server_->take_pending_fences(resource, &h.release_fds);
+    // If an older frame reused the same base wl_buffer (e.g. static wallpaper on
+    // layer 0 while an overlay layer 1 changed), detach the wl_buffer id so we do
+    // not send a premature wl_buffer.release, but KEEP its release_fds until the
+    // host DPU retires that frame!
+    for (size_t i = 0; i < held_.size();) {
+        if (held_[i].buffer == buffer) {
+            if (held_[i].release_fds.empty()) {
+                held_.erase(held_.begin() + (ptrdiff_t)i);
+                continue;
+            }
+            held_[i].buffer = 0;
+        }
+        ++i;
+    }
+    Held h{surface, buffer, resource, seq, true, 0, std::move(release_fds)};
     held_.push_back(std::move(h));
 }
 
@@ -126,7 +145,7 @@ int Client::release_held(uint32_t now) {
     for (size_t i = 0; i < held_.size();) {
         const Held& h = held_[i];
         if (!h.newest && (sink->gpu_shown_after(h.seq) || (detached && now - h.since_ms >= kHoldMaxMs))) {
-            event(h.buffer, 0);
+            if (h.buffer) event(h.buffer, 0);
             for (int f : h.release_fds) signal_and_close_fence(f);
             held_.erase(held_.begin() + (ptrdiff_t)i);
         } else {
@@ -234,8 +253,14 @@ Server::~Server() {
         if (pa.fd >= 0) close(pa.fd);
     }
     pending_acquires_.clear();
+    for (auto& pm : pending_multilayer_) discard_multilayer(pm);
+    pending_multilayer_.clear();
     clients_.clear();
-    for (auto& s : syncs_) close(s.fd);
+    for (auto& s : syncs_) {
+        for (int f : s.in_fds) close(f);
+        s.in_fds.clear();
+        if (s.fd >= 0) close(s.fd);
+    }
     if (sync_fd_ >= 0) {
         close(sync_fd_);
         unlink(sync_path_.c_str());

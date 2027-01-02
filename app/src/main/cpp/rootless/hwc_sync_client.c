@@ -55,6 +55,10 @@ static int sync_connect(vine_prop_get_fn read_prop) {
     return fd;
 }
 
+bool vine_hwc_sync_ready(vine_prop_get_fn read_prop) {
+    return sync_connect(read_prop) >= 0;
+}
+
 bool vine_hwc_sync_send_fences(uint32_t resource_word,
                                const int* fds,
                                size_t n_fds,
@@ -88,6 +92,53 @@ bool vine_hwc_sync_send_fences(uint32_t resource_word,
             sent = sendmsg(sfd, &mh, MSG_NOSIGNAL | MSG_DONTWAIT);
         } while (sent < 0 && errno == EINTR);
         if (sent == (ssize_t)sizeof(resource_word)) return true;
+        vine_hwc_sync_disconnect();
+    }
+    return false;
+}
+
+bool vine_hwc_sync_send_multilayer(const vine_sync_layer_desc_t* layers,
+                                   size_t count,
+                                   const int* fds,
+                                   size_t n_fds,
+                                   vine_prop_get_fn read_prop) {
+    if (!layers || count == 0 || count > VINE_SYNC_MAX_LAYERS ||
+        !fds || n_fds < count || n_fds > VINE_SYNC_MAX_LAYERS * 2) {
+        return false;
+    }
+    uint32_t header = VINE_SYNC_MULTILAYER_MAGIC | (uint32_t)count;
+    const size_t payload_bytes = count * sizeof(vine_sync_layer_desc_t);
+    const size_t total_bytes = sizeof(header) + payload_bytes;
+
+    for (int attempt = 0; attempt < 2; ++attempt) {
+        const int sfd = sync_connect(read_prop);
+        if (sfd < 0) return false;
+        struct iovec iov[2] = {
+            {.iov_base = &header, .iov_len = sizeof(header)},
+            {.iov_base = (void*)layers, .iov_len = payload_bytes},
+        };
+        union {
+            struct cmsghdr align;
+            char buf[CMSG_SPACE(sizeof(int) * (VINE_SYNC_MAX_LAYERS * 2))];
+        } ctrl;
+        memset(&ctrl, 0, sizeof(ctrl));
+        struct msghdr mh;
+        memset(&mh, 0, sizeof(mh));
+        mh.msg_iov = iov;
+        mh.msg_iovlen = 2;
+        mh.msg_control = ctrl.buf;
+        mh.msg_controllen = CMSG_SPACE(sizeof(int) * n_fds);
+        struct cmsghdr* cm = CMSG_FIRSTHDR(&mh);
+        cm->cmsg_level = SOL_SOCKET;
+        cm->cmsg_type = SCM_RIGHTS;
+        cm->cmsg_len = CMSG_LEN(sizeof(int) * n_fds);
+        memcpy(CMSG_DATA(cm), fds, sizeof(int) * n_fds);
+
+        ssize_t sent;
+        do {
+            sent = sendmsg(sfd, &mh, MSG_NOSIGNAL | MSG_DONTWAIT);
+        } while (sent < 0 && errno == EINTR);
+        if (sent == (ssize_t)total_bytes) return true;
         vine_hwc_sync_disconnect();
     }
     return false;

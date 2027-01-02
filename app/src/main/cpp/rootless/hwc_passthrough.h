@@ -2,6 +2,8 @@
 // DEVICE composition passthrough. Shared by hwc_pool.c (guest) and host unit tests.
 #pragma once
 
+#include "../display/wayland/wl_sync_protocol.h"
+
 #include <math.h>
 #include <stdbool.h>
 #include <stddef.h>
@@ -216,6 +218,103 @@ static inline bool vine_hwc_can_passthrough(const vine_hwc_display_contents_1_t*
         return false;
     }
     if (out_info) *out_info = info;
+    return true;
+}
+
+static inline int32_t vine_hwc_clamp_i32(int32_t v, int32_t lo, int32_t hi) {
+    if (v < lo) return lo;
+    if (v > hi) return hi;
+    return v;
+}
+
+static inline int32_t vine_hwc_round_nonneg_i32(float v) {
+    return v <= 0.0f ? 0 : (int32_t)(v + 0.5f);
+}
+
+// True when all 1..max_layers non-target layers are GPU buffers with valid
+// source crops, in-bounds display frames, and API-29 ASurfaceTransaction-
+// compatible blending/transforms, allowing host DPU hardware composition
+// without guest SurfaceFlinger RenderEngine GPU compositing.
+static inline bool vine_hwc_can_multilayer_passthrough(
+    const vine_hwc_display_contents_1_t* list,
+    vine_sync_layer_desc_t* out_layers,
+    size_t max_layers,
+    size_t* out_count) {
+    if (!list || list->numHwLayers < 2) return false;
+    const size_t n = list->numHwLayers - 1;
+    if (n == 0 || n > max_layers || n > VINE_SYNC_MAX_LAYERS) return false;
+    const vine_hwc_layer_1_t* target = &list->hwLayers[n];
+    if (target->compositionType != VINE_HWC_FRAMEBUFFER_TARGET) return false;
+
+    const int32_t disp_l = target->displayFrame.left;
+    const int32_t disp_t = target->displayFrame.top;
+    const int32_t disp_r = target->displayFrame.right;
+    const int32_t disp_b = target->displayFrame.bottom;
+    if (disp_r <= disp_l || disp_b <= disp_t) return false;
+
+    for (size_t i = 0; i < n; ++i) {
+        const vine_hwc_layer_1_t* layer = &list->hwLayers[i];
+        if (layer->compositionType != VINE_HWC_FRAMEBUFFER &&
+            layer->compositionType != VINE_HWC_OVERLAY) {
+            return false;
+        }
+        if (layer->flags & (VINE_HWC_SKIP_LAYER | VINE_HWC_IS_CURSOR_LAYER)) return false;
+        if (layer->blending != VINE_HWC_BLENDING_NONE &&
+            layer->blending != VINE_HWC_BLENDING_PREMULT) {
+            return false;
+        }
+        if ((layer->transform & ~7u) != 0u) return false;
+
+        vine_gpu_handle_info_t info;
+        if (!vine_hwc_extract_gpu_handle(layer->handle, &info)) return false;
+        if ((info.host_handle & ~VINE_SYNC_RESOURCE_MASK) != 0u) return false;
+
+        // Validate sourceCropf within buffer bounds and non-empty.
+        if (layer->sourceCropf.left < -0.5f || layer->sourceCropf.top < -0.5f ||
+            layer->sourceCropf.right > (float)info.width + 0.5f ||
+            layer->sourceCropf.bottom > (float)info.height + 0.5f ||
+            layer->sourceCropf.right <= layer->sourceCropf.left + 0.5f ||
+            layer->sourceCropf.bottom <= layer->sourceCropf.top + 0.5f) {
+            return false;
+        }
+        const int32_t sl = vine_hwc_clamp_i32(vine_hwc_round_nonneg_i32(layer->sourceCropf.left), 0, (int32_t)info.width);
+        const int32_t st = vine_hwc_clamp_i32(vine_hwc_round_nonneg_i32(layer->sourceCropf.top), 0, (int32_t)info.height);
+        const int32_t sr = vine_hwc_clamp_i32(vine_hwc_round_nonneg_i32(layer->sourceCropf.right), 0, (int32_t)info.width);
+        const int32_t sb = vine_hwc_clamp_i32(vine_hwc_round_nonneg_i32(layer->sourceCropf.bottom), 0, (int32_t)info.height);
+        if (sr <= sl || sb <= st) return false;
+
+        // Require displayFrame within target bounds so ASurfaceTransaction_setGeometry
+        // stays identical across Android 10-16 without needing API 31+ setCrop.
+        if (layer->displayFrame.left < disp_l || layer->displayFrame.top < disp_t ||
+            layer->displayFrame.right > disp_r || layer->displayFrame.bottom > disp_b ||
+            layer->displayFrame.right <= layer->displayFrame.left ||
+            layer->displayFrame.bottom <= layer->displayFrame.top) {
+            return false;
+        }
+
+        if (out_layers) {
+            vine_sync_layer_desc_t* d = &out_layers[i];
+            memset(d, 0, sizeof(*d));
+            d->resource = info.host_handle;
+            d->buf_width = info.width;
+            d->buf_height = info.height;
+            d->format = info.format;
+            d->src_left = sl;
+            d->src_top = st;
+            d->src_right = sr;
+            d->src_bottom = sb;
+            d->dst_left = layer->displayFrame.left - disp_l;
+            d->dst_top = layer->displayFrame.top - disp_t;
+            d->dst_right = layer->displayFrame.right - disp_l;
+            d->dst_bottom = layer->displayFrame.bottom - disp_t;
+            d->transform = layer->transform & 7u;
+            d->alpha = (uint32_t)layer->planeAlpha;
+            d->flags = (layer->blending == VINE_HWC_BLENDING_PREMULT || layer->planeAlpha < 255u)
+                           ? VINE_LAYER_F_PREMULT
+                           : 0u;
+        }
+    }
+    if (out_count) *out_count = n;
     return true;
 }
 

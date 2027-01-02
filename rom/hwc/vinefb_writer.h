@@ -16,6 +16,38 @@ constexpr uint32_t kHeaderSize = 4096; // v1 file layout, never passed as an mma
 
 constexpr uint32_t kGpuTransformMask = 7u;
 constexpr uint32_t kGpuTransformHasAcquireFence = 0x100u;
+constexpr uint32_t kGpuTransformHasLayers = 0x200u;
+constexpr uint32_t kMaxLayers = 8u;
+constexpr uint32_t kLayerTableOffset = 256u;
+
+struct Layer {
+    uint32_t resource;
+    uint32_t buf_width;
+    uint32_t buf_height;
+    uint32_t format;
+    int32_t  src_left;
+    int32_t  src_top;
+    int32_t  src_right;
+    int32_t  src_bottom;
+    int32_t  dst_left;
+    int32_t  dst_top;
+    int32_t  dst_right;
+    int32_t  dst_bottom;
+    uint32_t transform;
+    uint32_t alpha;
+    uint32_t flags;
+    uint32_t reserved;
+};
+static_assert(sizeof(Layer) == 64, "vinefb::Layer must be 64 bytes");
+
+struct LayerTable {
+    uint32_t count;
+    uint32_t acquire_mask;
+    uint32_t reserved[14];
+    Layer layers[kMaxLayers];
+};
+static_assert(sizeof(LayerTable) == 64 + kMaxLayers * 64, "vinefb::LayerTable size");
+static_assert(kLayerTableOffset + sizeof(LayerTable) <= kHeaderSize, "LayerTable fits in 4KB header");
 
 enum Format : uint32_t { RGBA_8888 = 0, BGRA_8888 = 1, RGB_565 = 2, RGBX_8888 = 3 };
 
@@ -98,6 +130,8 @@ public:
         }
         h->gpu_resource = 0;
         h->gpu_transform = 0;
+        layer_table()->count = 0;
+        layer_table()->acquire_mask = 0;
         h->frame_count = h->frame_count + 1;
         __atomic_store_n(&h->frame_seq, base_seq + 2, __ATOMIC_RELEASE);
         return true;
@@ -116,6 +150,32 @@ public:
         h->gpu_height = height;
         h->gpu_format = format;
         h->gpu_transform = transform & (kGpuTransformMask | kGpuTransformHasAcquireFence);
+        layer_table()->count = 0;
+        layer_table()->acquire_mask = 0;
+        h->frame_count = h->frame_count + 1;
+        __atomic_store_n(&h->frame_seq, base_seq + 2, __ATOMIC_RELEASE);
+        return true;
+    }
+
+    // Publishes 1..kMaxLayers GPU overlay layers in the 4 KB header extension
+    // while keeping v1 Header populated with layer 0 for backward compatibility.
+    bool present_gpu_layers(const Layer* layers, uint32_t count, uint32_t acquire_mask = 0) {
+        if (!base_ || !layers || count == 0 || count > kMaxLayers || !layers[0].resource) return false;
+        Header* h = hdr();
+        const uint32_t base_seq = h->frame_seq & ~1u;
+        __atomic_store_n(&h->frame_seq, base_seq + 1, __ATOMIC_RELAXED);
+        __atomic_thread_fence(__ATOMIC_RELEASE);
+        LayerTable* tbl = layer_table();
+        tbl->count = count;
+        tbl->acquire_mask = acquire_mask;
+        memset(tbl->reserved, 0, sizeof tbl->reserved);
+        memcpy(tbl->layers, layers, count * sizeof(Layer));
+        h->gpu_resource = layers[0].resource;
+        h->gpu_width = layers[0].buf_width;
+        h->gpu_height = layers[0].buf_height;
+        h->gpu_format = layers[0].format;
+        h->gpu_transform = (layers[0].transform & kGpuTransformMask) | kGpuTransformHasLayers |
+                           (acquire_mask ? kGpuTransformHasAcquireFence : 0u);
         h->frame_count = h->frame_count + 1;
         __atomic_store_n(&h->frame_seq, base_seq + 2, __ATOMIC_RELEASE);
         return true;
@@ -124,6 +184,7 @@ public:
 private:
     static uint32_t bpp(uint32_t format) { return format == RGB_565 ? 2u : 4u; }
     Header* hdr() { return reinterpret_cast<Header*>(base_); }
+    LayerTable* layer_table() { return reinterpret_cast<LayerTable*>(base_ + kLayerTableOffset); }
 
     uint8_t* base_ = nullptr;
     size_t size_ = 0;

@@ -10,6 +10,7 @@
 #include "input_lines.h"
 #include "wl_sync_protocol.h"
 #include "../../utils/completion_port.h"
+#include <deque>
 #include <list>
 
 // A small Wayland server for one kind of client: Waydroid's hwcomposer
@@ -34,6 +35,7 @@ constexpr uint32_t kShmXbgr8888 = 0x34324258;  // bytes R G B X
 
 constexpr uint32_t kGpuTransformMask = 7u;
 constexpr uint32_t kGpuTransformHasAcquireFence = 0x100u;
+constexpr uint32_t kGpuTransformHasLayers = 0x200u;
 
 // High-bit flags on the 4-byte resource word sent over wayland-0.sync.
 constexpr uint32_t kSyncAcquireOnlyBit = VINE_SYNC_ACQUIRE_ONLY_BIT;
@@ -52,6 +54,9 @@ public:
     // and optional Android HAL_TRANSFORM_* bitmask (0..7) | kGpuTransformHasAcquireFence
     virtual void gpu_frame(uint32_t /*resource*/, uint32_t /*width*/, uint32_t /*height*/,
                            uint32_t /*format*/, uint32_t /*transform*/ = 0) {}
+    // Multi-layer GPU overlay frame (1..VINE_SYNC_MAX_LAYERS) for host DPU composition.
+    virtual void gpu_frame_layers(const vine_sync_layer_desc_t* /*layers*/, uint32_t /*count*/,
+                                  uint32_t /*acquire_mask*/ = 0) {}
     // The host shows GPU buffers as they are, so one goes back to the
     // client only once the host shows a later frame. gpu_seq() names the
     // last gpu_frame; a sink without a host frees replaced buffers at once.
@@ -72,10 +77,19 @@ struct InputConn {
 
 struct SyncConn {
     int fd = -1;
-    uint8_t buf[4]{};
+    uint8_t buf[4 + VINE_SYNC_MAX_LAYERS * sizeof(vine_sync_layer_desc_t)]{};
     size_t have = 0;
+    std::deque<int> in_fds;
     uint32_t waiting_resource = 0;
     CompletionPort::Key key = 0;
+};
+
+struct PendingMultiLayerFrame {
+    vine_sync_layer_desc_t layers[VINE_SYNC_MAX_LAYERS]{};
+    uint32_t count = 0;
+    std::vector<int> release_fds;
+    int acquire_fds[VINE_SYNC_MAX_LAYERS]{-1, -1, -1, -1, -1, -1, -1, -1};
+    uint32_t since_ms = 0;
 };
 
 struct PendingReleaseFence {
@@ -129,11 +143,17 @@ private:
     // publishing seq to vinefb. Takes ownership of acquire_fd and closes it.
     // Returns true if acquire_fd >= 0 was delivered to at least one watcher.
     bool notify_gpu_fence(uint32_t seq, int acquire_fd);
+    // Sends (seq, all non-negative layer acquire_fds) to watch_fence subscribers.
+    // Closes all non-negative fds in acquire_fds and writes the delivered bitmask.
+    uint32_t notify_gpu_fences(uint32_t seq, const int* acquire_fds, uint32_t count);
     void drain_sync_readable();
     bool watching() const;
     bool is_gpu_resource_held(uint32_t resource) const;
     void register_release_fence(uint32_t resource, int fd, bool pre_commit);
     void register_acquire_fence(uint32_t resource, int fd);
+    void register_multilayer_frame(PendingMultiLayerFrame&& frame);
+    bool take_pending_multilayer(uint32_t base_resource, PendingMultiLayerFrame* out);
+    void discard_multilayer(PendingMultiLayerFrame& frame);
     void take_pending_fences(uint32_t resource, std::vector<int>* out);
     int take_pending_acquire_fence(uint32_t resource);
     void service_watchers();
@@ -158,6 +178,7 @@ private:
     std::list<SyncConn> syncs_;
     std::vector<PendingReleaseFence> pending_fences_;
     std::vector<PendingAcquireFence> pending_acquires_;
+    std::vector<PendingMultiLayerFrame> pending_multilayer_;
     CompletionPort::Key pending_fence_key_ = 0;
     CompletionPort port_;
     void service(Client* client, uint32_t events);

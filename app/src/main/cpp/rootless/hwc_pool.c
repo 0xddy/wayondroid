@@ -164,6 +164,15 @@ static int vine_hwc_prepare(vine_hwc_composer_device_1_t* dev, size_t numDisplay
     vine_hwc_display_contents_1_t* d0 = displays[0];
     if (vine_hwc_can_passthrough(d0, NULL)) {
         d0->hwLayers[0].compositionType = VINE_HWC_OVERLAY;
+    } else {
+        pthread_once(&lookup_once, lookup_get);
+        size_t ml_count = 0;
+        if (vine_hwc_sync_ready(get_property) &&
+            vine_hwc_can_multilayer_passthrough(d0, NULL, VINE_SYNC_MAX_LAYERS, &ml_count)) {
+            for (size_t i = 0; i < ml_count; ++i) {
+                d0->hwLayers[i].compositionType = VINE_HWC_OVERLAY;
+            }
+        }
     }
     return rc;
 }
@@ -184,6 +193,109 @@ static int vine_hwc_set(vine_hwc_composer_device_1_t* dev, size_t numDisplays,
         d0->hwLayers[0].compositionType == VINE_HWC_OVERLAY &&
         d0->hwLayers[1].compositionType == VINE_HWC_FRAMEBUFFER_TARGET &&
         vine_hwc_can_passthrough(d0, &gpu_info);
+
+    // Check multi-layer (1..8 GPU layers with crops/alpha/overlays) DEVICE passthrough.
+    vine_sync_layer_desc_t ml_layers[VINE_SYNC_MAX_LAYERS];
+    size_t ml_count = 0;
+    bool is_multilayer_passthrough = false;
+    if (!is_device_passthrough && d0 && d0->numHwLayers >= 2 &&
+        d0->numHwLayers <= VINE_SYNC_MAX_LAYERS + 1 &&
+        d0->hwLayers[d0->numHwLayers - 1].compositionType == VINE_HWC_FRAMEBUFFER_TARGET) {
+        bool all_overlay = true;
+        for (size_t i = 0; i + 1 < d0->numHwLayers; ++i) {
+            if (d0->hwLayers[i].compositionType != VINE_HWC_OVERLAY) {
+                all_overlay = false;
+                break;
+            }
+        }
+        if (all_overlay &&
+            vine_hwc_can_multilayer_passthrough(d0, ml_layers, VINE_SYNC_MAX_LAYERS, &ml_count)) {
+            is_multilayer_passthrough = true;
+        }
+    }
+
+    if (is_multilayer_passthrough) {
+        int release_evs[VINE_SYNC_MAX_LAYERS];
+        int acquire_fds[VINE_SYNC_MAX_LAYERS];
+        int send_fds[VINE_SYNC_MAX_LAYERS * 2];
+        size_t n_send_fds = 0;
+        bool alloc_ok = true;
+
+        for (size_t i = 0; i < ml_count; ++i) {
+            release_evs[i] = -1;
+            acquire_fds[i] = d0->hwLayers[i].acquireFenceFd;
+            d0->hwLayers[i].acquireFenceFd = -1;
+            release_evs[i] = eventfd(0, EFD_CLOEXEC | EFD_NONBLOCK);
+            if (release_evs[i] < 0) {
+                alloc_ok = false;
+            } else {
+                send_fds[n_send_fds++] = release_evs[i];
+                if (acquire_fds[i] >= 0) {
+                    ml_layers[i].flags |= VINE_LAYER_F_HAS_ACQUIRE;
+                    send_fds[n_send_fds++] = acquire_fds[i];
+                }
+            }
+        }
+
+        bool forwarded = false;
+        if (alloc_ok) {
+            forwarded = vine_hwc_sync_send_multilayer(
+                ml_layers, ml_count, send_fds, n_send_fds, get_property);
+        }
+        if (forwarded) {
+            for (size_t i = 0; i < ml_count; ++i) {
+                if (acquire_fds[i] >= 0) close(acquire_fds[i]);
+            }
+        } else {
+            for (size_t i = 0; i < ml_count; ++i) {
+                if (release_evs[i] >= 0) {
+                    close(release_evs[i]);
+                    release_evs[i] = -1;
+                }
+                vine_hwc_wait_and_close_acquire_fence(acquire_fds[i], 500);
+            }
+        }
+
+        // Present layer 0 through HWC_FRAMEBUFFER_TARGET so hwcomposer.waydroid.so
+        // drives its Wayland commit + wp_presentation pacing while vine_wl pairs
+        // the commit with the multi-layer packet just sent over wayland-0.sync.
+        void* new_key_slot = NULL;
+        const vine_native_handle_t* key_handle =
+            vine_hwc_key_arena_resolve(d0->hwLayers[0].handle, ml_layers[0].resource, &new_key_slot);
+
+        vine_hwc_layer_1_t saved_layers[VINE_SYNC_MAX_LAYERS];
+        for (size_t i = 0; i < ml_count; ++i) saved_layers[i] = d0->hwLayers[i];
+        const vine_hwc_layer_1_t saved_target = d0->hwLayers[ml_count];
+        if (saved_target.acquireFenceFd >= 0) close(saved_target.acquireFenceFd);
+
+        d0->hwLayers[ml_count].handle = key_handle;
+        d0->hwLayers[ml_count].transform = saved_layers[0].transform;
+        d0->hwLayers[ml_count].blending = saved_layers[0].blending;
+        d0->hwLayers[ml_count].acquireFenceFd = -1;
+        d0->hwLayers[ml_count].releaseFenceFd = -1;
+        d0->hwLayers[ml_count].planeAlpha = 255u;
+
+        const int rc = real_set(dev, numDisplays, displays);
+        if (rc == 0) vine_hwc_key_arena_commit(ml_layers[0].resource, new_key_slot);
+
+        for (size_t i = 0; i <= ml_count; ++i) {
+            if (d0->hwLayers[i].releaseFenceFd >= 0) close(d0->hwLayers[i].releaseFenceFd);
+        }
+        for (size_t i = 0; i < ml_count; ++i) {
+            d0->hwLayers[i] = saved_layers[i];
+            d0->hwLayers[i].acquireFenceFd = -1;
+            if (rc == 0 && forwarded && release_evs[i] >= 0) {
+                d0->hwLayers[i].releaseFenceFd = release_evs[i];
+            } else {
+                if (release_evs[i] >= 0) close(release_evs[i]);
+                d0->hwLayers[i].releaseFenceFd = -1;
+            }
+        }
+        d0->hwLayers[ml_count] = saved_target;
+        d0->hwLayers[ml_count].acquireFenceFd = -1;
+        d0->hwLayers[ml_count].releaseFenceFd = -1;
+        return rc;
+    }
 
     if (!is_device_passthrough) {
         // Also key CLIENT framebuffer target handles by monotonic host_handle so

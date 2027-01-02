@@ -172,8 +172,14 @@ public:
     int take_pending_acquire_fence(uint32_t resource) {
         return server_->take_pending_acquire_fence(resource);
     }
+    bool take_pending_multilayer(uint32_t base_resource, PendingMultiLayerFrame* out) {
+        return server_->take_pending_multilayer(base_resource, out);
+    }
     bool notify_gpu_fence(uint32_t seq, int acquire_fd) {
         return server_->notify_gpu_fence(seq, acquire_fd);
+    }
+    uint32_t notify_gpu_fences(uint32_t seq, const int* acquire_fds, uint32_t count) {
+        return server_->notify_gpu_fences(seq, acquire_fds, count);
     }
 
     // false: drop the client
@@ -189,6 +195,8 @@ public:
 
     // A GPU buffer committed on a surface stays with the host (gpu_shown_after).
     void hold(uint32_t surface, uint32_t buffer, uint32_t resource, uint32_t seq);
+    void hold_with_fences(uint32_t surface, uint32_t buffer, uint32_t resource, uint32_t seq,
+                          std::vector<int> release_fds);
     void supersede(uint32_t surface);
     void drop_held(uint32_t buffer);
     bool is_resource_held(uint32_t resource) const;

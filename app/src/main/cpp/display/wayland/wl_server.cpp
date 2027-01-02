@@ -350,21 +350,34 @@ void Surface::commit() {
         pending_attach = false;
         uint32_t seq = 0;
         Buffer* b = pending_buffer ? client->get<Buffer>(pending_buffer) : nullptr;
+        bool held_ml = false;
         if (b && xdg && xdg->toplevel) {
             if (b->gpu_resource) {
                 b->last_used_seq = client->next_buffer_use();
                 client->drain_sync_readable();
-                const int acquire_fd = client->take_pending_acquire_fence(b->gpu_resource);
                 FrameSink* sink = client->server()->sink();
                 const uint32_t next_seq = sink->next_gpu_seq();
-                const bool forwarded_acquire = client->notify_gpu_fence(next_seq, acquire_fd);
-                const uint32_t xform =
-                    wl_transform_to_hal(pending_wl_transform) |
-                    (forwarded_acquire ? kGpuTransformHasAcquireFence : 0u);
-                sink->gpu_frame(b->gpu_resource, (uint32_t)b->width, (uint32_t)b->height, b->format,
-                                xform);
-                seq = sink->gpu_seq();
-                client->count_frame();
+                PendingMultiLayerFrame ml;
+                if (client->take_pending_multilayer(b->gpu_resource, &ml)) {
+                    const uint32_t acq_mask =
+                        client->notify_gpu_fences(next_seq, ml.acquire_fds, ml.count);
+                    sink->gpu_frame_layers(ml.layers, ml.count, acq_mask);
+                    seq = sink->gpu_seq();
+                    client->count_frame();
+                    client->hold_with_fences(id, b->id, b->gpu_resource, seq,
+                                             std::move(ml.release_fds));
+                    held_ml = true;
+                } else {
+                    const int acquire_fd = client->take_pending_acquire_fence(b->gpu_resource);
+                    const bool forwarded_acquire = client->notify_gpu_fence(next_seq, acquire_fd);
+                    const uint32_t xform =
+                        wl_transform_to_hal(pending_wl_transform) |
+                        (forwarded_acquire ? kGpuTransformHasAcquireFence : 0u);
+                    sink->gpu_frame(b->gpu_resource, (uint32_t)b->width, (uint32_t)b->height,
+                                    b->format, xform);
+                    seq = sink->gpu_seq();
+                    client->count_frame();
+                }
             } else if (const uint8_t* px = b->pixels()) {
                 client->server()->sink()->frame(px, (uint32_t)b->width, (uint32_t)b->height, (uint32_t)b->stride, b->format);
                 client->count_frame();
@@ -373,8 +386,10 @@ void Surface::commit() {
         // Pixels are copied, the client may reuse the buffer right away. A
         // GPU buffer is shown as it is: it goes back once the host shows a
         // later frame, or the client would draw into what is on screen.
-        if (b && b->gpu_resource) client->hold(id, b->id, b->gpu_resource, seq);
-        else client->supersede(id);
+        if (!held_ml) {
+            if (b && b->gpu_resource) client->hold(id, b->id, b->gpu_resource, seq);
+            else client->supersede(id);
+        }
         if (b && !b->gpu_resource) client->event(b->id, 0);
         current_seq = seq;
     }

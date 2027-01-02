@@ -13,6 +13,40 @@ constexpr uint32_t kVineFbVersion = 1;
 constexpr uint32_t kVineFbHeaderSize = 4096;  // v1 byte offset inside the whole-file mapping, independent of AT_PAGESZ
 constexpr uint32_t kGpuTransformMask = 7u;
 constexpr uint32_t kGpuTransformHasAcquireFence = 0x100u;
+constexpr uint32_t kGpuTransformHasLayers = 0x200u;
+constexpr uint32_t kVineFbMaxLayers = 8u;
+constexpr uint32_t kVineFbLayerTableOffset = 256u;
+constexpr uint32_t kVineFbLayerHasAcquire = 0x1u;
+constexpr uint32_t kVineFbLayerPremult = 0x2u;
+
+struct VineFbLayer {
+    uint32_t resource;
+    uint32_t buf_width;
+    uint32_t buf_height;
+    uint32_t format;
+    int32_t  src_left;
+    int32_t  src_top;
+    int32_t  src_right;
+    int32_t  src_bottom;
+    int32_t  dst_left;
+    int32_t  dst_top;
+    int32_t  dst_right;
+    int32_t  dst_bottom;
+    uint32_t transform;
+    uint32_t alpha;
+    uint32_t flags;
+    uint32_t reserved;
+};
+static_assert(sizeof(VineFbLayer) == 64, "VineFbLayer is 64 bytes");
+
+struct VineFbLayerTable {
+    uint32_t count;
+    uint32_t acquire_mask;
+    uint32_t reserved[14];
+    VineFbLayer layers[kVineFbMaxLayers];
+};
+static_assert(sizeof(VineFbLayerTable) == 64 + kVineFbMaxLayers * 64, "VineFbLayerTable size");
+static_assert(kVineFbLayerTableOffset + sizeof(VineFbLayerTable) <= kVineFbHeaderSize, "fits in 4KB header");
 
 enum class VineFbFormat : uint32_t {
     RGBA_8888 = 0, // bytes in memory: R G B A (Android HAL_PIXEL_FORMAT_RGBA_8888)
