@@ -1289,22 +1289,25 @@ long tawcroot_netemu_setup(void)
 		return e;
 
 	/* Stub reads and writes go by fd, above the floor; setsockopt
-	 * everywhere (SO_MARK). */
-	if ((e = tawcroot_install_fd_floor_filter(TAWC_SYS_read, 0)) < 0) return e;
-	if ((e = tawcroot_install_fd_floor_filter(TAWC_SYS_writev, 0)) < 0) return e;
-	if (!(ns->session & TAWC_NS_CG_WRITE_TRAP)) {
-		if ((e = tawcroot_install_fd_floor_filter(TAWC_SYS_write, 0)) < 0) return e;
-		ns->session |= TAWC_NS_CG_WRITE_TRAP;
+	 * everywhere (SO_MARK). Skip stacked filters when prod_rootfs_init
+	 * already merged them into the single base seccomp filter. */
+	if (!(ns->session & TAWC_NS_NET_TRAPS)) {
+		if ((e = tawcroot_install_fd_floor_filter(TAWC_SYS_read, 0)) < 0) return e;
+		if ((e = tawcroot_install_fd_floor_filter(TAWC_SYS_writev, 0)) < 0) return e;
+		if (!(ns->session & TAWC_NS_CG_WRITE_TRAP)) {
+			if ((e = tawcroot_install_fd_floor_filter(TAWC_SYS_write, 0)) < 0) return e;
+			ns->session |= TAWC_NS_CG_WRITE_TRAP;
+		}
+		if (!(ns->session & TAWC_NS_RECV_TRAP)) {
+			if ((e = tawcroot_install_fd_floor_filter(TAWC_SYS_recvfrom, 0)) < 0 ||
+			    (e = tawcroot_install_fd_floor_filter(TAWC_SYS_recvmsg, 0)) < 0 ||
+			    (e = tawcroot_install_fd_floor_filter(__NR_recvmmsg, 0)) < 0)
+				return e;
+			ns->session |= TAWC_NS_RECV_TRAP;
+		}
+		static const int lazy[] = { TAWC_SYS_setsockopt };
+		if ((e = tawcroot_install_lazy_filter(lazy, 1)) < 0) return e;
 	}
-	if (!(ns->session & TAWC_NS_RECV_TRAP)) {
-		if ((e = tawcroot_install_fd_floor_filter(TAWC_SYS_recvfrom, 0)) < 0 ||
-		    (e = tawcroot_install_fd_floor_filter(TAWC_SYS_recvmsg, 0)) < 0 ||
-		    (e = tawcroot_install_fd_floor_filter(__NR_recvmmsg, 0)) < 0)
-			return e;
-		ns->session |= TAWC_NS_RECV_TRAP;
-	}
-	static const int lazy[] = { TAWC_SYS_setsockopt };
-	if ((e = tawcroot_install_lazy_filter(lazy, 1)) < 0) return e;
 	ns->session |= TAWC_NS_FAKE_NET;
 	return 0;
 }

@@ -414,7 +414,8 @@ long tawcroot_namespace_open(const char *path, int flags)
  * reaps them, as under a real init. */
 static long become_init(void)
 {
-    if (!tawcroot_namespace.init_pid) {
+    if (!tawcroot_namespace.init_pid &&
+        !(tawcroot_namespace.session & TAWC_NS_INIT_TRAPS)) {
         long trapped = tawcroot_install_lazy_filter(pid_lazy, sizeof pid_lazy / sizeof pid_lazy[0]);
         if (trapped < 0) return trapped;
     }
@@ -431,10 +432,12 @@ long tawcroot_namespace_init_session(void)
     /* A real init starts with every capability; services drop from
      * there. Emulated like a user namespace's (namespace_cap). */
     struct tawc_namespace *ns = &tawcroot_namespace;
-    static const int init_lazy[] = { TAWC_SYS_fstatfs, TAWC_SYS_uname, __NR_sethostname, __NR_setdomainname,
-                                     __NR_setrlimit, __NR_prlimit64 };
-    r = tawcroot_install_lazy_filter(init_lazy, sizeof init_lazy / sizeof init_lazy[0]);
-    if (r) return r;
+    if (!(ns->session & TAWC_NS_INIT_TRAPS)) {
+        static const int init_lazy[] = { TAWC_SYS_fstatfs, TAWC_SYS_uname, __NR_sethostname, __NR_setdomainname,
+                                         __NR_setrlimit, __NR_prlimit64 };
+        r = tawcroot_install_lazy_filter(init_lazy, sizeof init_lazy / sizeof init_lazy[0]);
+        if (r) return r;
+    }
     ns->session |= TAWC_NS_INIT_SESSION;
     if (!ns->user) {
         /* systemd-nspawn's default set: no SYS_MODULE, SYS_RAWIO,

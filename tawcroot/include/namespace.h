@@ -20,6 +20,8 @@ struct tawc_namespace {
 #define TAWC_NS_LSEEK_TRAP 64u    /* lseek() on fds >= the floor traps (mounts.c) */
 #define TAWC_NS_FAKE_NET 128u     /* --fake-net: emulated lo + eth0 (netemu.c) */
 #define TAWC_NS_BPF_MAPS 256u    /* private pin and object directories */
+#define TAWC_NS_INIT_TRAPS 512u  /* pid_lazy + init_lazy merged into base filter */
+#define TAWC_NS_NET_TRAPS 1024u  /* netemu fd-floor + setsockopt merged into base filter */
 extern struct tawc_namespace tawcroot_namespace;
 void tawcroot_namespace_register(void);
 void tawcroot_namespace_restore(void);

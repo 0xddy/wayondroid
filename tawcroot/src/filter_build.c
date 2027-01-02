@@ -39,7 +39,8 @@ static uint32_t stub_hi_of(uint64_t a) { return (uint32_t)(a >> 32); }
 /* Leaf actions of the NR search tree. */
 enum leaf_kind {
 	LEAF_PLAIN, LEAF_CLOSE, LEAF_DUP3, LEAF_FCNTL, LEAF_IOCTL,
-	LEAF_CLONE, LEAF_SIGMASK, LEAF_MMAP, LEAF_SENDTO, LEAF_GETSOCKOPT
+	LEAF_CLONE, LEAF_SIGMASK, LEAF_MMAP, LEAF_SENDTO, LEAF_GETSOCKOPT,
+	LEAF_EPOLL_CTL
 };
 
 struct build_ctx {
@@ -59,8 +60,12 @@ struct build_ctx {
 static enum leaf_kind leaf_kind(const struct build_ctx *c, int nr)
 {
 	if (nr == TAWC_SYS_clone) return LEAF_CLONE;
-	if ((nr == TAWC_SYS_close || nr == TAWC_SYS_dup || nr == TAWC_SYS_fchdir) &&
+	if ((nr == TAWC_SYS_close || nr == TAWC_SYS_dup || nr == TAWC_SYS_fchdir ||
+	     nr == TAWC_SYS_read || nr == TAWC_SYS_write || nr == TAWC_SYS_writev ||
+	     nr == TAWC_SYS_recvfrom || nr == TAWC_SYS_recvmsg ||
+	     nr == TAWC_SYS_recvmmsg || nr == TAWC_SYS_lseek) &&
 	    c->close_floor > 0) return LEAF_CLOSE;
+	if (nr == TAWC_SYS_epoll_ctl && c->close_floor > 0) return LEAF_EPOLL_CTL;
 	if (nr == TAWC_SYS_dup3 && c->close_floor > 0) return LEAF_DUP3;
 	if (nr == TAWC_SYS_fcntl && c->close_floor > 0) return LEAF_FCNTL;
 	if (nr == TAWC_SYS_ioctl && c->close_floor > 0) return LEAF_IOCTL;
@@ -75,7 +80,8 @@ static enum leaf_kind leaf_kind(const struct build_ctx *c, int nr)
 static size_t action_len(enum leaf_kind k)
 {
 	switch (k) {
-	case LEAF_CLOSE: return 4;  /* LD a0, JGE, JA ipcheck, RET ALLOW */
+	case LEAF_CLOSE:     return 4;  /* LD a0, JGE, JA ipcheck, RET ALLOW */
+	case LEAF_EPOLL_CTL: return 4;  /* LD a2, JGE, JA ipcheck, RET ALLOW */
 	case LEAF_DUP3:  return 6;  /* LD a0, JGE, LD a1, JGE, JA ipcheck, RET ALLOW */
 	case LEAF_FCNTL: return 7;  /* + LD a1, JEQ, JEQ */
 	case LEAF_IOCTL: return 15; /* LD a1, 4xTC*S2, AND 0xff00, 5xtype, LD a0, JGE, JA, ALLOW */
@@ -128,8 +134,18 @@ static int emit_tree(struct build_ctx *c, size_t lo, size_t hi)
 				return 0;
 			switch (kind) {
 			case LEAF_CLOSE:
-				/* TRAP-candidate only for fd >= floor (close, dup, fchdir). */
+				/* TRAP-candidate only for fd >= floor (close, dup, fchdir,
+				 * read, write, writev, recv*, lseek). */
 				if (!emit(c, (struct sock_filter)TAWC_BPF_S(BPF_LD | BPF_W | BPF_ABS, 16)) ||
+				    !emit(c, (struct sock_filter)TAWC_BPF_J(BPF_JMP | BPF_JGE | BPF_K,
+						(uint32_t)c->close_floor, 0, 1)) ||
+				    !emit_ja_ipcheck(c) ||
+				    !emit(c, (struct sock_filter)TAWC_BPF_S(BPF_RET | BPF_K, SECCOMP_RET_ALLOW)))
+					return 0;
+				break;
+			case LEAF_EPOLL_CTL:
+				/* TRAP-candidate only when target fd (args[2]) >= floor. */
+				if (!emit(c, (struct sock_filter)TAWC_BPF_S(BPF_LD | BPF_W | BPF_ABS, 32)) ||
 				    !emit(c, (struct sock_filter)TAWC_BPF_J(BPF_JMP | BPF_JGE | BPF_K,
 						(uint32_t)c->close_floor, 0, 1)) ||
 				    !emit_ja_ipcheck(c) ||
@@ -294,6 +310,81 @@ static int emit_tree(struct build_ctx *c, size_t lo, size_t hi)
 	return emit_tree(c, mid, hi) && emit_tree(c, lo, mid);
 }
 
+/* Binary search on sorted trap array g_sorted[0..n). */
+static int nr_in_sorted(const int *sorted, size_t n, int nr)
+{
+	size_t lo = 0, hi = n;
+	while (lo < hi) {
+		size_t mid = lo + (hi - lo) / 2;
+		if (sorted[mid] == nr) return 1;
+		if (sorted[mid] < nr) lo = mid + 1;
+		else hi = mid;
+	}
+	return 0;
+}
+
+/* Emit a short hot-path prefix for production-scale filters (n > 16):
+ *   1. Hottest untrapped syscalls return ALLOW directly from arch + nr
+ *      only (never loading ip/args), preserving Linux 5.11+ seccomp
+ *      constant-action bitmap caching while cutting pre-5.11 tree depth.
+ *   2. When read/write are trapped by fd-floor (close_floor > 0), test
+ *      them early before the binary search tree; because Linux 5.11+
+ *      cannot constant-cache arg-dependent syscalls either, this speeds
+ *      up read/write on BOTH old (4.19/5.4/5.10) and new (5.11+/6.x)
+ *      kernels while keeping non-matching NRs at arch+nr-only loads. */
+static int emit_hot_prefix(struct build_ctx *c, size_t n)
+{
+	if (n <= 16) return 1;
+
+	static const int hot_allow_candidates[] = {
+		TAWC_SYS_futex,
+		TAWC_SYS_clock_gettime,
+		TAWC_SYS_epoll_pwait,
+		TAWC_SYS_ppoll,
+		TAWC_SYS_gettid,
+		TAWC_SYS_sched_yield,
+	};
+	int allow_nrs[6];
+	size_t m = 0;
+	for (size_t k = 0; k < sizeof hot_allow_candidates / sizeof hot_allow_candidates[0]; k++) {
+		if (!nr_in_sorted(c->nrs, n, hot_allow_candidates[k]))
+			allow_nrs[m++] = hot_allow_candidates[k];
+	}
+	if (m > 0) {
+		for (size_t k = 0; k < m; k++) {
+			uint8_t jt = (uint8_t)(m - 1 - k);
+			uint8_t jf = (k + 1 == m) ? 1 : 0;
+			if (!emit(c, (struct sock_filter)TAWC_BPF_J(
+					BPF_JMP | BPF_JEQ | BPF_K,
+					(uint32_t)allow_nrs[k], jt, jf)))
+				return 0;
+		}
+		if (!emit(c, (struct sock_filter)TAWC_BPF_S(
+				BPF_RET | BPF_K, SECCOMP_RET_ALLOW)))
+			return 0;
+	}
+
+	if (c->close_floor > 0) {
+		static const int hot_fd_nrs[] = { TAWC_SYS_read, TAWC_SYS_write };
+		for (size_t k = 0; k < 2; k++) {
+			if (!nr_in_sorted(c->nrs, n, hot_fd_nrs[k])) continue;
+			if (!emit(c, (struct sock_filter)TAWC_BPF_J(
+					BPF_JMP | BPF_JEQ | BPF_K,
+					(uint32_t)hot_fd_nrs[k], 0, 4)) ||
+			    !emit(c, (struct sock_filter)TAWC_BPF_S(
+					BPF_LD | BPF_W | BPF_ABS, 16)) ||
+			    !emit(c, (struct sock_filter)TAWC_BPF_J(
+					BPF_JMP | BPF_JGE | BPF_K,
+					(uint32_t)c->close_floor, 0, 1)) ||
+			    !emit_ja_ipcheck(c) ||
+			    !emit(c, (struct sock_filter)TAWC_BPF_S(
+					BPF_RET | BPF_K, SECCOMP_RET_ALLOW)))
+				return 0;
+		}
+	}
+	return 1;
+}
+
 /* Sorted, de-duplicated trap set, plus rt_sigreturn. Init-only and
  * single-threaded, so static storage is fine. */
 static int g_sorted[2048];
@@ -367,6 +458,7 @@ long tawcroot_build_filter(struct sock_filter *prog, size_t prog_cap,
 	EMIT_OR_FAIL(TAWC_BPF_J(BPF_JMP | BPF_JEQ | BPF_K, audit_arch, 1, 0));
 	EMIT_OR_FAIL(TAWC_BPF_S(BPF_RET | BPF_K, SECCOMP_RET_KILL_PROCESS));
 	EMIT_OR_FAIL(TAWC_BPF_S(BPF_LD | BPF_W | BPF_ABS, 0));
+	if (!emit_hot_prefix(&c, n)) return TAWC_E2BIG;
 	if (!emit_tree(&c, 0, n)) return TAWC_E2BIG;
 
 	c.ipcheck_at = c.i;

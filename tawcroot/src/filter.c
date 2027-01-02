@@ -71,14 +71,16 @@ long tawcroot_install_smoke_filter(int trap_syscall_nr)
 }
 
 static long install_filter_flags(const int *trap_nrs, size_t n_traps,
-				 unsigned int flags,
+				 unsigned int flags, int floor,
 				 struct sock_filter *prog, size_t prog_cap);
 
 long tawcroot_install_filter(const int *trap_nrs, size_t n_traps)
 {
 	/* The kernel limit is BPF_MAXINSNS = 4096. */
 	struct sock_filter prog[4096];
-	return install_filter_flags(trap_nrs, n_traps, 0, prog,
+	int floor = (tawcroot_n_reserved_fds > 0)
+		? TAWCROOT_RESERVED_FD_BASE : 0;
+	return install_filter_flags(trap_nrs, n_traps, 0, floor, prog,
 				    sizeof prog / sizeof prog[0]);
 }
 
@@ -86,7 +88,9 @@ long tawcroot_install_filter(const int *trap_nrs, size_t n_traps)
  * ALLOW across filters, and a NR both filters trap still delivers one
  * SIGSYS). TSYNC because the guest may be multi-threaded: emulated
  * unshare(CLONE_NEWUSER) has no single-thread rule. Every thread shares
- * the same filter stack, so TSYNC cannot fail on divergence. */
+ * the same filter stack, so TSYNC cannot fail on divergence.
+ * Passes floor=0 so lazy unconditional traps (e.g. user_lazy's write on
+ * low-fd /proc/self/uid_map) are never restricted to reserved fds. */
 long tawcroot_install_lazy_filter(const int *trap_nrs, size_t n_traps)
 {
 	/* Runs inside the SIGSYS handler on a guest stack: a small program
@@ -95,7 +99,7 @@ long tawcroot_install_lazy_filter(const int *trap_nrs, size_t n_traps)
 	struct sock_filter prog[64];
 	while (__atomic_exchange_n(&lock, 1, __ATOMIC_ACQUIRE)) {}
 	long rv = install_filter_flags(trap_nrs, n_traps,
-				       SECCOMP_FILTER_FLAG_TSYNC, prog,
+				       SECCOMP_FILTER_FLAG_TSYNC, 0, prog,
 				       sizeof prog / sizeof prog[0]);
 	__atomic_store_n(&lock, 0, __ATOMIC_RELEASE);
 	return rv;
@@ -125,17 +129,9 @@ long tawcroot_install_fd_floor_filter(int nr, int arg)
 }
 
 static long install_filter_flags(const int *trap_nrs, size_t n_traps,
-				 unsigned int flags,
+				 unsigned int flags, int floor,
 				 struct sock_filter *prog, size_t prog_cap)
 {
-	/* Trap the entire reserved half-space [BASE, ∞) for close via a
-	 * range compare — covers fds reserved at runtime (shm/chroot), not
-	 * just the install-time set. Disable the fast path (floor 0 → close
-	 * TRAPs unconditionally) only if nothing is reserved yet; in
-	 * production rootfs_fd is always reserved before install. */
-	int floor = (tawcroot_n_reserved_fds > 0)
-		? TAWCROOT_RESERVED_FD_BASE : 0;
-
 	long n = tawcroot_build_filter(prog, prog_cap,
 				       trap_nrs, n_traps,
 				       (uint64_t)(uintptr_t)&tawcroot_raw_syscall_ret[0],

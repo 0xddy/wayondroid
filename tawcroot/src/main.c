@@ -284,8 +284,18 @@ long tawcroot_parse_bind_spec(const char *spec, char *src_buf, size_t src_cap,
  * Exit codes for prod-only failures: 80 (path), 84 (bind parse),
  * 86 (no_new_privs), 88 (filter install), 89 (too many traps).
  * Supervisor-internal failures use 90..95 (see supervisor.h). */
+static void append_traps(int *dst, size_t *n, size_t cap,
+                         const int *src, size_t count)
+{
+	for (size_t k = 0; k < count; k++) {
+		if (*n < cap) dst[*n] = src[k];
+		(*n)++;
+	}
+}
+
 static void prod_rootfs_init(const char *rootfs,
-                             const char *const *bind_specs, size_t n_binds)
+                             const char *const *bind_specs, size_t n_binds,
+                             int init, int cgroup, int fake_net)
 {
 	if (!rootfs || rootfs[0] != '/') {
 		tawc_io_str("tawcroot: -r ROOTFS must be an absolute path\n");
@@ -379,10 +389,44 @@ static void prod_rootfs_init(const char *rootfs,
 	if (nnp != 0) tawc_exit_group(86);
 
 	/* Feed the filter generator from the dispatch table — single
-	 * source of truth for the trap set. */
+	 * source of truth for the trap set. Also merge CLI-enabled --init,
+	 * --cgroup, and --fake-net traps into this single base filter so
+	 * child processes do not inherit a 12-layer stacked seccomp chain. */
 	int trap_nrs[256];
 	const size_t trap_cap = sizeof trap_nrs / sizeof trap_nrs[0];
 	size_t n_traps = tawcroot_dispatch_trap_list(trap_nrs, trap_cap);
+	if (init) {
+		static const int init_traps[] = {
+			TAWC_SYS_getpid, TAWC_SYS_getppid, TAWC_SYS_kill,
+			TAWC_SYS_tgkill, TAWC_SYS_tkill,
+			TAWC_SYS_rt_sigqueueinfo, TAWC_SYS_rt_tgsigqueueinfo,
+			TAWC_SYS_pidfd_open,
+			TAWC_SYS_fstatfs, TAWC_SYS_uname,
+			TAWC_SYS_sethostname, TAWC_SYS_setdomainname,
+			TAWC_SYS_setrlimit, TAWC_SYS_prlimit64,
+			TAWC_SYS_epoll_ctl, TAWC_SYS_lseek,
+		};
+		append_traps(trap_nrs, &n_traps, trap_cap,
+			     init_traps, sizeof init_traps / sizeof init_traps[0]);
+		tawcroot_namespace.session |=
+			TAWC_NS_INIT_TRAPS | TAWC_NS_EPOLL_TRAP | TAWC_NS_LSEEK_TRAP;
+	}
+	if (cgroup) {
+		static const int cg_traps[] = { TAWC_SYS_write };
+		append_traps(trap_nrs, &n_traps, trap_cap, cg_traps, 1);
+		tawcroot_namespace.session |= TAWC_NS_CG_WRITE_TRAP;
+	}
+	if (fake_net) {
+		static const int net_traps[] = {
+			TAWC_SYS_read, TAWC_SYS_writev, TAWC_SYS_write,
+			TAWC_SYS_recvfrom, TAWC_SYS_recvmsg, TAWC_SYS_recvmmsg,
+			TAWC_SYS_setsockopt,
+		};
+		append_traps(trap_nrs, &n_traps, trap_cap,
+			     net_traps, sizeof net_traps / sizeof net_traps[0]);
+		tawcroot_namespace.session |=
+			TAWC_NS_NET_TRAPS | TAWC_NS_CG_WRITE_TRAP | TAWC_NS_RECV_TRAP;
+	}
 	/* trap_list returns the *true* count even when the buffer was
 	 * truncated. Passing that uncapped count to install_filter would
 	 * be an OOB read; abort instead so growth past trap_cap is
@@ -519,7 +563,9 @@ __attribute__((noreturn)) static void prod_main(int argc, char **argv)
 	}
 	if (!rootfs || cmd_start < 0 || cmd_start >= argc) usage(2);
 
-	prod_rootfs_init(rootfs, bind_specs, n_binds);
+	if ((all_caps || fake_net) && !init) usage(2);
+
+	prod_rootfs_init(rootfs, bind_specs, n_binds, init, cgroup, fake_net);
 	if (cgroup && tawcroot_cgroup_setup() < 0) {
 		tawc_io_str("tawcroot: --cgroup setup failed\n");
 		tawc_exit_group(96);
@@ -528,7 +574,6 @@ __attribute__((noreturn)) static void prod_main(int argc, char **argv)
 		tawc_io_str("tawcroot: --init setup failed\n");
 		tawc_exit_group(96);
 	}
-	if ((all_caps || fake_net) && !init) usage(2);
 	if (fake_net && (tawcroot_netemu_setup() < 0 || tawcroot_bpf_setup() < 0)) {
 		tawc_io_str("tawcroot: --fake-net setup failed\n");
 		tawc_exit_group(96);

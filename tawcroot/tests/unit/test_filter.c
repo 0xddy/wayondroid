@@ -749,3 +749,77 @@ test(filter_sendto_and_getsockopt_fast_paths)
 	test_int_eq(build_and_run(traps, 3, STUB_ADDR, 1000, TEST_AUDIT_ARCH, &d),
 		    SECCOMP_RET_TRAP);
 }
+
+test(filter_merged_fd_floor_and_hot_prefix_preserve_action_cache)
+{
+	/* Production-scale (>16 traps) set including merged read/write/writev/
+	 * recv* / lseek / epoll_ctl fd-floor traps. */
+	int traps[] = {
+		TAWC_SYS_openat, TAWC_SYS_close, TAWC_SYS_fstatat, TAWC_SYS_fstat,
+		TAWC_SYS_unlinkat, TAWC_SYS_mkdirat, TAWC_SYS_renameat2,
+		TAWC_SYS_readlinkat, TAWC_SYS_faccessat, TAWC_SYS_getdents64,
+		TAWC_SYS_ioctl, TAWC_SYS_fcntl, TAWC_SYS_mmap, TAWC_SYS_clone,
+		TAWC_SYS_read, TAWC_SYS_write, TAWC_SYS_writev,
+		TAWC_SYS_recvfrom, TAWC_SYS_recvmsg, TAWC_SYS_recvmmsg,
+		TAWC_SYS_lseek, TAWC_SYS_epoll_ctl, TAWC_SYS_setsockopt,
+	};
+	static struct sock_filter prog[4096];
+	long n = tawcroot_build_filter(prog, 4096, traps,
+				       sizeof traps / sizeof traps[0],
+				       STUB_ADDR, 1000, TEST_AUDIT_ARCH);
+	test_true(n > 0);
+
+	/* Hot untrapped syscalls AND arbitrary untrapped NRs must ALLOW while
+	 * loading ONLY arch + nr (0x3) for Linux 5.11+ constant-action bitmap. */
+	int untrapped[] = { TAWC_SYS_futex, TAWC_SYS_clock_gettime,
+			    TAWC_SYS_epoll_pwait, TAWC_SYS_gettid, 400 };
+	for (size_t i = 0; i < sizeof untrapped / sizeof untrapped[0]; i++) {
+		struct test_seccomp_data d = {
+			.nr = untrapped[i], .arch = TEST_AUDIT_ARCH,
+			.instruction_pointer = OUT_OF_STUB,
+		};
+		test_int_eq(run_filter(prog, (size_t)n, &d), SECCOMP_RET_ALLOW);
+		test_int_eq(g_loaded, 0x3u);
+	}
+
+	/* Merged arg0 fd-floor syscalls allow fd < 1000 and trap fd >= 1000. */
+	int fd0_nrs[] = { TAWC_SYS_read, TAWC_SYS_write, TAWC_SYS_writev,
+			  TAWC_SYS_recvfrom, TAWC_SYS_recvmsg, TAWC_SYS_recvmmsg,
+			  TAWC_SYS_lseek };
+	for (size_t i = 0; i < sizeof fd0_nrs / sizeof fd0_nrs[0]; i++) {
+		struct test_seccomp_data d = {
+			.nr = fd0_nrs[i], .arch = TEST_AUDIT_ARCH,
+			.instruction_pointer = OUT_OF_STUB,
+			.args = { 7, 0, 0, 0, 0, 0 },
+		};
+		test_int_eq(run_filter(prog, (size_t)n, &d), SECCOMP_RET_ALLOW);
+		d.args[0] = 1000;
+		test_int_eq(run_filter(prog, (size_t)n, &d), SECCOMP_RET_TRAP);
+		d.args[0] = (uint64_t)-1;
+		test_int_eq(run_filter(prog, (size_t)n, &d), SECCOMP_RET_TRAP);
+		d.instruction_pointer = STUB_ADDR;
+		test_int_eq(run_filter(prog, (size_t)n, &d), SECCOMP_RET_ALLOW);
+	}
+
+	/* epoll_ctl checks args[2] (target fd), not args[0] (epfd). */
+	struct test_seccomp_data ep = {
+		.nr = TAWC_SYS_epoll_ctl, .arch = TEST_AUDIT_ARCH,
+		.instruction_pointer = OUT_OF_STUB,
+		.args = { 1000, 1, 7, 0, 0, 0 },
+	};
+	test_int_eq(run_filter(prog, (size_t)n, &ep), SECCOMP_RET_ALLOW);
+	ep.args[2] = 1000;
+	test_int_eq(run_filter(prog, (size_t)n, &ep), SECCOMP_RET_TRAP);
+	ep.instruction_pointer = STUB_ADDR;
+	test_int_eq(run_filter(prog, (size_t)n, &ep), SECCOMP_RET_ALLOW);
+
+	/* floor == 0 disables fd-floor (e.g. user_lazy write on low fds). */
+	int w_only[] = { TAWC_SYS_write };
+	struct test_seccomp_data wd = {
+		.nr = TAWC_SYS_write, .arch = TEST_AUDIT_ARCH,
+		.instruction_pointer = OUT_OF_STUB,
+		.args = { 3, 0, 0, 0, 0, 0 },
+	};
+	test_int_eq(build_and_run(w_only, 1, STUB_ADDR, 0, TEST_AUDIT_ARCH, &wd),
+		    SECCOMP_RET_TRAP);
+}
