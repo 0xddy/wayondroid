@@ -78,9 +78,14 @@ private:
     std::atomic<bool> force_redraw_{true};
     uint32_t last_seq_ = 0;
     uint32_t subscribed_min_seq_ = 0;
+    struct PendingAcquire {
+        uint32_t seq = 0;
+        std::vector<int> fds;
+    };
+
     uint8_t frame_rx_buf_[4]{};
     size_t frame_rx_have_ = 0;
-    std::deque<std::pair<uint32_t, int>> pending_acquire_fds_;
+    std::deque<PendingAcquire> pending_acquire_fds_;
     int refresh_hz_ = 60;
 
     std::atomic<bool> running_{false};

@@ -27,8 +27,9 @@ namespace vine::display {
 
 namespace {
 
-constexpr size_t kMaxBuffers = 8;      // the guest cycles through 3 or so
-constexpr int8_t kVisibilityShow = 1, kVisibilityHide = 0, kTransparencyOpaque = 2;
+constexpr size_t kMaxBuffers = 48; // up to 8 concurrent multi-layer surfaces x triple buffering
+constexpr int8_t kVisibilityShow = 1, kVisibilityHide = 0;
+constexpr int8_t kTransparencyTranslucent = 1, kTransparencyOpaque = 2;
 
 // Android 10 (API 29) NDK, looked up at run time: minSdk is lower
 struct Api {
@@ -41,6 +42,8 @@ struct Api {
     void (*set_geometry)(ASurfaceTransaction*, ASurfaceControl*, const ARect*, const ARect*, int32_t);
     void (*set_visibility)(ASurfaceTransaction*, ASurfaceControl*, int8_t);
     void (*set_transparency)(ASurfaceTransaction*, ASurfaceControl*, int8_t);
+    void (*set_alpha)(ASurfaceTransaction*, ASurfaceControl*, float);
+    void (*set_z_order)(ASurfaceTransaction*, ASurfaceControl*, int32_t);
     void (*set_frame_rate)(ASurfaceTransaction*, ASurfaceControl*, float, int8_t); // API 30, may be null
     void (*set_on_complete)(ASurfaceTransaction*, void*, void (*)(void*, ASurfaceTransactionStats*));
     int (*present_fence)(ASurfaceTransactionStats*);
@@ -67,6 +70,8 @@ const Api& api() {
                sym(x.set_on_complete, "ASurfaceTransaction_setOnComplete") &&
                sym(x.present_fence, "ASurfaceTransactionStats_getPresentFenceFd") &&
                sym(x.release_fence, "ASurfaceTransactionStats_getPreviousReleaseFenceFd");
+        sym(x.set_alpha, "ASurfaceTransaction_setBufferAlpha");
+        sym(x.set_z_order, "ASurfaceTransaction_setZOrder");
         sym(x.back_pressure, "ASurfaceTransaction_setEnableBackPressure");
         sym(x.set_frame_rate, "ASurfaceTransaction_setFrameRate");
         return x;
@@ -130,11 +135,33 @@ private:
 namespace {
 struct Pending {
     std::shared_ptr<FrameFences::Frame> frame;
-    std::shared_ptr<ASurfaceControl> surface;
+    std::vector<std::shared_ptr<ASurfaceControl>> surfaces;
 };
+
+int merge_sync_fences(int fd1, int fd2) {
+    if (fd1 < 0) return fd2;
+    if (fd2 < 0) return fd1;
+    sync_merge_data smd{};
+    memcpy(smd.name, "vine-rel", 9);
+    smd.fd2 = fd2;
+    smd.fence = -1;
+    if (ioctl(fd1, SYNC_IOC_MERGE, &smd) == 0 && smd.fence >= 0) {
+        close(fd1);
+        close(fd2);
+        return smd.fence;
+    }
+    close(fd2);
+    return fd1;
+}
+
 void on_complete(void* data, ASurfaceTransactionStats* stats) {
     std::unique_ptr<Pending> p(static_cast<Pending*>(data));
-    p->frame->complete(api().present_fence(stats), api().release_fence(stats, p->surface.get()));
+    int merged_release = -1;
+    for (const auto& sc : p->surfaces) {
+        const int rf = api().release_fence(stats, sc.get());
+        merged_release = merge_sync_fences(merged_release, rf);
+    }
+    p->frame->complete(api().present_fence(stats), merged_release);
 }
 
 // Read metadata once, only on the signal event. Never substitute callback
@@ -178,12 +205,9 @@ bool GpuPresenter::supported() { return api().ok; }
 
 void GpuPresenter::set_window(ANativeWindow* window) {
     if (window == window_) return;
-    control_.reset();
+    for (auto& slot : slots_) slot.reset();
     fences_.clear();
-    shown_ = false;
     window_ = window;
-    geometry_bw_ = geometry_bh_ = geometry_dw_ = geometry_dh_ = 0;
-    geometry_transform_ = 0;
     attempted_.reset();
     // The buffers stay cached: they belong to the guest, not the window
 }
@@ -195,61 +219,165 @@ void GpuPresenter::set_frame_rate(float hz) {
 }
 
 void GpuPresenter::hide() {
-    if (!control_ || !shown_) return;
+    bool any_shown = false;
+    for (const auto& slot : slots_) {
+        if (slot.control && slot.shown) {
+            any_shown = true;
+            break;
+        }
+    }
+    if (!any_shown) return;
     const Api& a = api();
     ASurfaceTransaction* tx = a.tx_create();
-    a.set_visibility(tx, control_.get(), kVisibilityHide);
+    for (auto& slot : slots_) {
+        if (slot.control && slot.shown) {
+            a.set_visibility(tx, slot.control.get(), kVisibilityHide);
+            a.set_buffer(tx, slot.control.get(), nullptr, -1);
+            slot.shown = false;
+        }
+    }
     a.tx_apply(tx);
     a.tx_delete(tx);
-    shown_ = false;
 }
 
 bool GpuPresenter::present(uint32_t resource, uint32_t buf_width, uint32_t buf_height,
                            uint32_t dst_width, uint32_t dst_height, uint32_t transform,
                            uint32_t seq, int* acquire_fd_inout) {
+    VineFbLayer single{};
+    single.resource = resource;
+    single.buf_width = buf_width;
+    single.buf_height = buf_height;
+    single.src_left = 0;
+    single.src_top = 0;
+    single.src_right = (int32_t)buf_width;
+    single.src_bottom = (int32_t)buf_height;
+    single.dst_left = 0;
+    single.dst_top = 0;
+    single.dst_right = (int32_t)dst_width;
+    single.dst_bottom = (int32_t)dst_height;
+    single.transform = transform & kGpuTransformMask;
+    single.alpha = 255u;
+    single.flags = 0u;
+    return present_layers(&single, 1u, dst_width, dst_height, seq, acquire_fd_inout);
+}
+
+bool GpuPresenter::present_layers(const VineFbLayer* layers, uint32_t count,
+                                  uint32_t dst_width, uint32_t dst_height, uint32_t seq,
+                                  int* acquire_fds_inout) {
     const Api& a = api();
-    if (!a.ok || !window_ || !resource || !buf_width || !buf_height || !dst_width || !dst_height)
+    if (!a.ok || !window_ || !layers || count == 0 || count > kVineFbMaxLayers ||
+        !dst_width || !dst_height) {
         return false;
+    }
+    if (count > 1 && (!a.set_z_order || !a.set_alpha)) return false;
     // Backpressure without waiting. A completion wakes the bridge and
     // draw_if_changed re-reads the latest publication instead of queuing stale frames.
     if (!fences_.valid() || fences_.full()) return false;
-    AHardwareBuffer* ahb = buffer(resource, seq);
-    if (!ahb) return false;
-    if (!control_) {
-        auto* child = a.create_from_window(window_, "wayondroid-gpu");
-        if (!child) return false;
-        control_.reset(child, a.release);
-        rate_dirty_ = true;
+
+    // Resolve all layer AHardwareBuffers BEFORE creating the transaction or
+    // taking ownership of any acquire fence fds.
+    AHardwareBuffer* ahbs[kVineFbMaxLayers]{};
+    for (uint32_t i = 0; i < count; ++i) {
+        if (!layers[i].resource || !layers[i].buf_width || !layers[i].buf_height) return false;
+        ahbs[i] = buffer(layers[i].resource, seq);
+        if (!ahbs[i]) return false;
     }
-    const uint32_t xform = transform & kGpuTransformMask;
-    const int acquire_fd = acquire_fd_inout ? std::exchange(*acquire_fd_inout, -1) : -1;
-    // Over the window's own buffer, which the caller keeps at the display's
-    // size: the child takes the parent's scaling to the view
+
+    // Lazily create child ASurfaceControls before mutating acquire_fds_inout.
+    for (uint32_t i = 0; i < count; ++i) {
+        if (!slots_[i].control) {
+            char name[32];
+            snprintf(name, sizeof name, "wayondroid-gpu-%u", i);
+            auto* child = a.create_from_window(window_, name);
+            if (!child) return false;
+            slots_[i].control.reset(child, a.release);
+            if (i == 0) rate_dirty_ = true;
+        }
+    }
+
+    std::vector<std::shared_ptr<ASurfaceControl>> touched;
+    touched.reserve(kVineFbMaxLayers);
     ASurfaceTransaction* tx = a.tx_create();
-    a.set_buffer(tx, control_.get(), ahb, acquire_fd);
-    if (geometry_bw_ != buf_width || geometry_bh_ != buf_height ||
-        geometry_dw_ != dst_width || geometry_dh_ != dst_height ||
-        geometry_transform_ != xform) {
-        const ARect src{0, 0, (int32_t)buf_width, (int32_t)buf_height};
-        const ARect dst{0, 0, (int32_t)dst_width, (int32_t)dst_height};
-        a.set_geometry(tx, control_.get(), &src, &dst, (int32_t)xform);
-        a.set_transparency(tx, control_.get(), kTransparencyOpaque);
-        geometry_bw_ = buf_width;
-        geometry_bh_ = buf_height;
-        geometry_dw_ = dst_width;
-        geometry_dh_ = dst_height;
-        geometry_transform_ = xform;
+
+    for (uint32_t i = 0; i < count; ++i) {
+        const VineFbLayer& layer = layers[i];
+        LayerSlot& slot = slots_[i];
+        ASurfaceControl* sc = slot.control.get();
+
+        const int acquire_fd = acquire_fds_inout ? std::exchange(acquire_fds_inout[i], -1) : -1;
+        a.set_buffer(tx, sc, ahbs[i], acquire_fd);
+        touched.push_back(slot.control);
+
+        const int32_t bw = (int32_t)layer.buf_width;
+        const int32_t bh = (int32_t)layer.buf_height;
+        const int32_t sl = (layer.src_right > layer.src_left && layer.src_left >= 0 && layer.src_right <= bw)
+                               ? layer.src_left : 0;
+        const int32_t st = (layer.src_bottom > layer.src_top && layer.src_top >= 0 && layer.src_bottom <= bh)
+                               ? layer.src_top : 0;
+        const int32_t sr = (layer.src_right > layer.src_left && layer.src_left >= 0 && layer.src_right <= bw)
+                               ? layer.src_right : bw;
+        const int32_t sb = (layer.src_bottom > layer.src_top && layer.src_top >= 0 && layer.src_bottom <= bh)
+                               ? layer.src_bottom : bh;
+        const int32_t dl = (layer.dst_right > layer.dst_left) ? layer.dst_left : 0;
+        const int32_t dt = (layer.dst_bottom > layer.dst_top) ? layer.dst_top : 0;
+        const int32_t dr = (layer.dst_right > layer.dst_left) ? layer.dst_right : (int32_t)dst_width;
+        const int32_t db = (layer.dst_bottom > layer.dst_top) ? layer.dst_bottom : (int32_t)dst_height;
+        const uint32_t xform = layer.transform & kGpuTransformMask;
+
+        if (!slot.geom_valid || slot.src_l != sl || slot.src_t != st ||
+            slot.src_r != sr || slot.src_b != sb || slot.dst_l != dl ||
+            slot.dst_t != dt || slot.dst_r != dr || slot.dst_b != db ||
+            slot.transform != xform) {
+            const ARect src{sl, st, sr, sb};
+            const ARect dst{dl, dt, dr, db};
+            a.set_geometry(tx, sc, &src, &dst, (int32_t)xform);
+            slot.geom_valid = true;
+            slot.src_l = sl; slot.src_t = st; slot.src_r = sr; slot.src_b = sb;
+            slot.dst_l = dl; slot.dst_t = dt; slot.dst_r = dr; slot.dst_b = db;
+            slot.transform = xform;
+        }
+
+        const uint32_t alpha_u8 = (layer.alpha <= 255u) ? layer.alpha : 255u;
+        const bool is_translucent = ((layer.flags & kVineFbLayerPremult) != 0) || alpha_u8 < 255u;
+        const int8_t transp = is_translucent ? kTransparencyTranslucent : kTransparencyOpaque;
+        if (slot.transparency != transp) {
+            a.set_transparency(tx, sc, transp);
+            slot.transparency = transp;
+        }
+        if (a.set_alpha && slot.alpha != alpha_u8) {
+            a.set_alpha(tx, sc, (float)alpha_u8 / 255.0f);
+            slot.alpha = alpha_u8;
+        }
+        if (a.set_z_order && !slot.z_set) {
+            a.set_z_order(tx, sc, (int32_t)(i + 1));
+            slot.z_set = true;
+        }
+        if (!slot.shown) {
+            a.set_visibility(tx, sc, kVisibilityShow);
+            if (a.back_pressure) a.back_pressure(tx, sc, true);
+            slot.shown = true;
+        }
     }
-    if (!shown_) {
-        a.set_visibility(tx, control_.get(), kVisibilityShow);
-        if (a.back_pressure) a.back_pressure(tx, control_.get(), true);
+
+    // Hide and detach any higher slots left over from a previous multi-layer frame
+    // so host SurfaceFlinger releases their buffers in this same atomic transaction.
+    for (uint32_t i = count; i < kVineFbMaxLayers; ++i) {
+        LayerSlot& slot = slots_[i];
+        if (slot.control && slot.shown) {
+            a.set_visibility(tx, slot.control.get(), kVisibilityHide);
+            a.set_buffer(tx, slot.control.get(), nullptr, -1);
+            touched.push_back(slot.control);
+            slot.shown = false;
+        }
     }
-    if (rate_dirty_ && a.set_frame_rate && frame_rate_ > 0) a.set_frame_rate(tx, control_.get(), frame_rate_, 0);
+
+    if (rate_dirty_ && a.set_frame_rate && frame_rate_ > 0 && slots_[0].control) {
+        a.set_frame_rate(tx, slots_[0].control.get(), frame_rate_, 0);
+    }
     rate_dirty_ = false;
-    if (ack_) a.set_on_complete(tx, new Pending{fences_.submit(seq), control_}, on_complete);
+    if (ack_) a.set_on_complete(tx, new Pending{fences_.submit(seq), std::move(touched)}, on_complete);
     a.tx_apply(tx);
     a.tx_delete(tx);
-    shown_ = true;
     return true;
 }
 

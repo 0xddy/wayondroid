@@ -509,8 +509,10 @@ void DisplayBridge::loop() {
 }
 
 void DisplayBridge::clear_pending_acquires() {
-    for (auto& kv : pending_acquire_fds_) {
-        if (kv.second >= 0) ::close(kv.second);
+    for (auto& pa : pending_acquire_fds_) {
+        for (int fd : pa.fds) {
+            if (fd >= 0) ::close(fd);
+        }
     }
     pending_acquire_fds_.clear();
     frame_rx_have_ = 0;
@@ -518,8 +520,10 @@ void DisplayBridge::clear_pending_acquires() {
 
 void DisplayBridge::prune_pending_acquires(uint32_t up_to_seq) {
     for (auto it = pending_acquire_fds_.begin(); it != pending_acquire_fds_.end();) {
-        if ((int32_t)(it->first - up_to_seq) <= 0) {
-            if (it->second >= 0) ::close(it->second);
+        if ((int32_t)(it->seq - up_to_seq) <= 0) {
+            for (int fd : it->fds) {
+                if (fd >= 0) ::close(fd);
+            }
             it = pending_acquire_fds_.erase(it);
         } else {
             ++it;
@@ -531,63 +535,69 @@ bool DisplayBridge::drain_frame_events(int frames_fd) {
     if (frames_fd < 0) return true;
     for (;;) {
         iovec iov{frame_rx_buf_ + frame_rx_have_, sizeof frame_rx_buf_ - frame_rx_have_};
-        alignas(cmsghdr) char ctrl[CMSG_SPACE(sizeof(int) * 4)]{};
+        alignas(cmsghdr) char ctrl[CMSG_SPACE(sizeof(int) * (kVineFbMaxLayers + 4))]{};
         msghdr mh{};
         mh.msg_iov = &iov;
         mh.msg_iovlen = 1;
         mh.msg_control = ctrl;
         mh.msg_controllen = sizeof ctrl;
         const ssize_t n = recvmsg(frames_fd, &mh, MSG_DONTWAIT | MSG_CMSG_CLOEXEC);
-        int acq_fd = -1;
+        std::vector<int> rx_fds;
         if (n >= 0) {
             for (cmsghdr* cm = CMSG_FIRSTHDR(&mh); cm; cm = CMSG_NXTHDR(&mh, cm)) {
                 if (cm->cmsg_level != SOL_SOCKET || cm->cmsg_type != SCM_RIGHTS) continue;
                 const size_t count = (cm->cmsg_len - CMSG_LEN(0)) / sizeof(int);
                 const int* fds = reinterpret_cast<const int*>(CMSG_DATA(cm));
                 for (size_t i = 0; i < count; ++i) {
-                    if (acq_fd < 0) acq_fd = fds[i];
+                    if (rx_fds.size() < kVineFbMaxLayers) rx_fds.push_back(fds[i]);
                     else ::close(fds[i]);
                 }
             }
         }
+        auto drop_rx = [&] {
+            for (int fd : rx_fds) ::close(fd);
+            rx_fds.clear();
+        };
         if (n < 0) {
-            if (acq_fd >= 0) ::close(acq_fd);
+            drop_rx();
             if (errno == EINTR) continue;
             return errno == EAGAIN;
         }
         if (n == 0) {
-            if (acq_fd >= 0) ::close(acq_fd);
+            drop_rx();
             return false;
         }
         frame_rx_have_ += (size_t)n;
         if (frame_rx_have_ < sizeof frame_rx_buf_) {
-            if (acq_fd >= 0) ::close(acq_fd);
+            drop_rx();
             continue;
         }
         uint32_t seq = 0;
         memcpy(&seq, frame_rx_buf_, sizeof seq);
         frame_rx_have_ = 0;
-        if (seq && acq_fd >= 0) {
+        if (seq && !rx_fds.empty()) {
             bool replaced = false;
-            for (auto& kv : pending_acquire_fds_) {
-                if (kv.first == seq) {
-                    if (kv.second >= 0) ::close(kv.second);
-                    kv.second = acq_fd;
+            for (auto& pa : pending_acquire_fds_) {
+                if (pa.seq == seq) {
+                    for (int fd : pa.fds) {
+                        if (fd >= 0) ::close(fd);
+                    }
+                    pa.fds = std::move(rx_fds);
                     replaced = true;
                     break;
                 }
             }
             if (!replaced) {
                 while (pending_acquire_fds_.size() >= 6) {
-                    if (pending_acquire_fds_.front().second >= 0) {
-                        ::close(pending_acquire_fds_.front().second);
+                    for (int fd : pending_acquire_fds_.front().fds) {
+                        if (fd >= 0) ::close(fd);
                     }
                     pending_acquire_fds_.pop_front();
                 }
-                pending_acquire_fds_.emplace_back(seq, acq_fd);
+                pending_acquire_fds_.push_back(PendingAcquire{seq, std::move(rx_fds)});
             }
-        } else if (acq_fd >= 0) {
-            ::close(acq_fd);
+        } else {
+            drop_rx();
         }
     }
 }
@@ -621,10 +631,10 @@ bool DisplayBridge::draw_if_changed(int frames_fd) {
             window_h_ = (int)dst_h;
         }
         if (reader_.sequence() != seq) return false; // replaced while read, the next look gets it
-        int* acq_ptr = nullptr;
-        for (auto& kv : pending_acquire_fds_) {
-            if (kv.first == seq) {
-                acq_ptr = &kv.second;
+        PendingAcquire* pending = nullptr;
+        for (auto& pa : pending_acquire_fds_) {
+            if (pa.seq == seq) {
+                pending = &pa;
                 break;
             }
         }
@@ -633,14 +643,47 @@ bool DisplayBridge::draw_if_changed(int frames_fd) {
             frames_fd >= 0 &&
             seq != last_seq_ &&
             (int32_t)(seq - subscribed_min_seq_) > 0;
-        if (expects_acquire && (!acq_ptr || *acq_ptr < 0)) {
-            // Fence record hasn't been drained yet; wait for the next socket wakeup.
-            return false;
-        }
-        if (!gpu_.present(hdr.gpu_resource, hdr.gpu_width, hdr.gpu_height,
-                          dst_w, dst_h, hdr.gpu_transform, seq, acq_ptr)) {
-            force_redraw_.store(true);
-            return false;
+
+        if ((hdr.gpu_transform & kGpuTransformHasLayers) != 0) {
+            VineFbLayerTable table{};
+            if (!reader_.read_layers(&hdr, &table)) return false;
+            size_t expected_fences = 0;
+            for (uint32_t i = 0; i < table.count; ++i) {
+                if (table.acquire_mask & (1u << i)) ++expected_fences;
+            }
+            if (expects_acquire && expected_fences > 0 &&
+                (!pending || pending->fds.size() < expected_fences)) {
+                return false;
+            }
+            int layer_acqs[kVineFbMaxLayers];
+            for (uint32_t i = 0; i < kVineFbMaxLayers; ++i) layer_acqs[i] = -1;
+            if (pending && expected_fences > 0 && pending->fds.size() >= expected_fences) {
+                size_t k = 0;
+                for (uint32_t i = 0; i < table.count; ++i) {
+                    if (table.acquire_mask & (1u << i)) layer_acqs[i] = pending->fds[k++];
+                }
+            }
+            if (!gpu_.present_layers(table.layers, table.count, dst_w, dst_h, seq, layer_acqs)) {
+                force_redraw_.store(true);
+                return false;
+            }
+            if (pending && expected_fences > 0 && pending->fds.size() >= expected_fences) {
+                size_t k = 0;
+                for (uint32_t i = 0; i < table.count; ++i) {
+                    if (table.acquire_mask & (1u << i)) pending->fds[k++] = layer_acqs[i];
+                }
+            }
+        } else {
+            int* acq_ptr = (pending && !pending->fds.empty()) ? &pending->fds[0] : nullptr;
+            if (expects_acquire && (!acq_ptr || *acq_ptr < 0)) {
+                // Fence record hasn't been drained yet; wait for the next socket wakeup.
+                return false;
+            }
+            if (!gpu_.present(hdr.gpu_resource, hdr.gpu_width, hdr.gpu_height,
+                              dst_w, dst_h, hdr.gpu_transform, seq, acq_ptr)) {
+                force_redraw_.store(true);
+                return false;
+            }
         }
         prune_pending_acquires(seq);
         last_seq_ = seq;

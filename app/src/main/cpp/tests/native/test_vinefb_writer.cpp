@@ -73,6 +73,25 @@ int main() {
     CHECK(r.header(&info) && info.gpu_resource == 77 && info.gpu_width == 1600 &&
               info.gpu_height == 720 && info.gpu_transform == 4,
           "gpu header (%u %ux%u t=%u)", info.gpu_resource, info.gpu_width, info.gpu_height, info.gpu_transform);
+
+    // Multi-layer GPU overlay table inside 4 KB header extension
+    vinefb::Layer ml[3]{};
+    ml[0] = {101, 1440, 1440, 1, 29, 65, 619, 1375, 0, 0, 720, 1600, 0, 255, 0, 0};
+    ml[1] = {102, 720, 1600, 1, 0, 0, 720, 1600, 0, 0, 720, 1600, 0, 255, 2, 0};
+    ml[2] = {103, 720, 56, 1, 0, 0, 720, 56, 0, 0, 720, 56, 0, 200, 3, 0};
+    CHECK(wr.present_gpu_layers(ml, 3, 0x5u), "present_gpu_layers (3 layers)");
+    VineFbLayerTable tbl{};
+    CHECK(r.read_layers(&info, &tbl) && tbl.count == 3 && tbl.acquire_mask == 0x5u &&
+              (info.gpu_transform & kGpuTransformHasLayers) != 0 &&
+              (info.gpu_transform & kGpuTransformHasAcquireFence) != 0 &&
+              tbl.layers[0].resource == 101 && tbl.layers[0].src_left == 29 &&
+              tbl.layers[1].resource == 102 && tbl.layers[2].resource == 103 &&
+              tbl.layers[2].alpha == 200 && tbl.layers[2].dst_bottom == 56,
+          "read_layers mismatch count=%u mask=%#x", tbl.count, tbl.acquire_mask);
+    // Single-layer GPU present clears the extended layer table
+    CHECK(wr.present_gpu(88, 720, 1600, 1, 0), "single-layer clears layer table");
+    CHECK(!r.read_layers(&info, &tbl), "single-layer has count==0");
+
     CHECK(wr.present(frame.data(), w * 4), "present after gpu clears transform");
     CHECK(r.header(&info) && info.gpu_resource == 0 && info.gpu_transform == 0, "cpu present cleared gpu fields");
 

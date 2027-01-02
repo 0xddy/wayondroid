@@ -46,6 +46,9 @@ public:
     // Header as it is right now. False when the file does not hold a valid vinefb header yet.
     bool header(FrameInfo* info) const;
 
+    // Tear-free snapshot of VineFbHeader + extended VineFbLayerTable (offset 256).
+    bool read_layers(FrameInfo* info, VineFbLayerTable* layers) const;
+
     // Copies the newest finished frame as RGBA_8888, false if none yet or the writer kept racing
     bool copy_frame(uint8_t* dst, size_t dst_stride, uint32_t dst_rows, FrameInfo* info);
 

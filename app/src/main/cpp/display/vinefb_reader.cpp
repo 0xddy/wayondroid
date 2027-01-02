@@ -87,6 +87,34 @@ bool VineFbReader::header(FrameInfo* info) const {
     return true;
 }
 
+bool VineFbReader::read_layers(FrameInfo* info, VineFbLayerTable* layers) const {
+    if (!base_ || !layers) return false;
+    const uint32_t before = sequence();
+    if (!before || (before & 1u)) return false;
+    VineFbHeader h;
+    memcpy(&h, base_, sizeof(h));
+    if (!valid_geometry(h)) return false;
+    VineFbLayerTable tbl;
+    memcpy(&tbl, static_cast<const uint8_t*>(base_) + kVineFbLayerTableOffset, sizeof(tbl));
+    __atomic_thread_fence(__ATOMIC_ACQUIRE);
+    if (__atomic_load_n(&hdr()->frame_seq, __ATOMIC_RELAXED) != before) return false;
+    if (tbl.count == 0 || tbl.count > kVineFbMaxLayers) return false;
+    *layers = tbl;
+    if (info) {
+        info->width = h.width;
+        info->height = h.height;
+        info->stride = h.stride;
+        info->format = (VineFbFormat)h.format;
+        info->frame_seq = before;
+        info->frame_count = h.frame_count;
+        info->gpu_resource = h.gpu_resource;
+        info->gpu_width = h.gpu_width;
+        info->gpu_height = h.gpu_height;
+        info->gpu_transform = h.gpu_transform;
+    }
+    return true;
+}
+
 bool VineFbReader::copy_frame(uint8_t* dst, size_t dst_stride, uint32_t dst_rows, FrameInfo* info) {
     if (!base_ || !dst) return false;
     // A concurrent publication delivers its own frame notification.
