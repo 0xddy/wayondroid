@@ -8,6 +8,7 @@
 #include <vector>
 
 #include "input_lines.h"
+#include "wl_sync_protocol.h"
 #include "../../utils/completion_port.h"
 #include <list>
 
@@ -35,9 +36,9 @@ constexpr uint32_t kGpuTransformMask = 7u;
 constexpr uint32_t kGpuTransformHasAcquireFence = 0x100u;
 
 // High-bit flags on the 4-byte resource word sent over wayland-0.sync.
-constexpr uint32_t kSyncAcquireOnlyBit = 0x80000000u;
-constexpr uint32_t kSyncPreCommitBit = 0x40000000u;
-constexpr uint32_t kSyncResourceMask = 0x3FFFFFFFu;
+constexpr uint32_t kSyncAcquireOnlyBit = VINE_SYNC_ACQUIRE_ONLY_BIT;
+constexpr uint32_t kSyncPreCommitBit = VINE_SYNC_PRECOMMIT_BIT;
+constexpr uint32_t kSyncResourceMask = VINE_SYNC_RESOURCE_MASK;
 
 class FrameSink {
 public:

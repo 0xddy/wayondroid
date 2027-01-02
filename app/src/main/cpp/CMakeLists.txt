@@ -97,6 +97,9 @@ endif()
 add_executable(vine_wl
     display/wayland/vine_wl_main.cpp
     display/wayland/wl_server.cpp
+    display/wayland/wl_client.cpp
+    display/wayland/wl_sync.cpp
+    display/wayland/wl_input.cpp
     display/wayland/vinefb_sink.cpp
     display/wayland/input_lines.cpp
 )
@@ -143,7 +146,11 @@ target_link_libraries(vine_kernel_info PRIVATE dl)
 target_link_options(vine_kernel_info PRIVATE -Wl,-z,max-page-size=16384)
 
 # Waydroid's composer and its HIDL entry point share one thread pool.
-add_library(vine_hwc_pool SHARED rootless/hwc_pool.c)
+add_library(vine_hwc_pool SHARED
+    rootless/hwc_pool.c
+    rootless/hwc_sync_client.c
+    rootless/hwc_key_arena.c
+)
 target_link_libraries(vine_hwc_pool PRIVATE dl)
 target_link_options(vine_hwc_pool PRIVATE -Wl,-z,max-page-size=16384)
 
