@@ -1538,7 +1538,8 @@ static long handle_unlinkat(const tawcroot_syscall_args *args, ucontext_t *uc)
 	 * store is open; AT_REMOVEDIR passes through (kernel ENOTDIRs a
 	 * symlink leaf itself). A non-READY store (newer version) gets a
 	 * plain unlink of the name symlink — object leaks, safe. */
-	if (!(flag & AT_REMOVEDIR) && tawcroot_store_link_fd >= 0) {
+	if (!(flag & AT_REMOVEDIR) && tawcroot_store_link_fd >= 0 &&
+	    !tawcroot_linkobjs_is_empty()) {
 		char tok[TAWCROOT_LINK_TOKEN_MAX];
 		if (tawcroot_link_leaf_token(t.fd, t.path, tok,
 					     sizeof tok) == 1 &&

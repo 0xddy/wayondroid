@@ -574,6 +574,7 @@ static void prod_walk_begin(void *ctx)
 {
 	struct prod_walk *w = ctx;
 	w->pc.base = 0;
+	w->pc.root_fd = -1;
 	w->base = 0;
 }
 
@@ -607,30 +608,48 @@ static long prod_readlink(void *ctx, const char *suffix,
 		if (!best || b->dst_len > best->dst_len) best = b;
 	}
 	int fd = tawcroot_rootfs_fd;
+	const char *sub_suffix = suffix;
+	size_t sub_len = len;
+	int cacheable = 1;
+	const char *base_host = tawcroot_rootfs_host_path;
+	size_t base_len = tawcroot_rootfs_host_path_len;
 	if (best) {
 		/* proc magic links retain kernel semantics; path_translate below
 		 * handles guest-root and visibility checks for those separately. */
 		if (tawc_streq(best->src, "/proc")) return TAWC_EINVAL;
 		fd = best->src_fd;
-		suffix += best->dst_len;
-		while (*suffix == '/') ++suffix;
-		if (!*suffix) return TAWC_EINVAL;
+		sub_suffix = suffix + best->dst_len;
+		while (*sub_suffix == '/') ++sub_suffix;
+		if (!*sub_suffix) return TAWC_EINVAL;
+		sub_len = len - (size_t)(sub_suffix - suffix);
+		cacheable = !best->leaf[0] &&
+			    tawcroot_pathcache_host_cacheable(best->src,
+							      best->src_len);
+		base_host = best->src;
+		base_len = best->src_len;
 	}
-	/* Rootfs prefixes go through the shared not-a-symlink cache
-	 * (pathcache.h); bind routes always ask the kernel. */
+	/* Rootfs and non-virtual bind routes (e.g. /data, /data/user/0) share
+	 * the host-path-keyed not-a-symlink cache (pathcache.h); /proc, /sys,
+	 * and /dev binds always ask the kernel. */
 	uint64_t epoch = 0;
-	if (!best) {
-		int plain = w ? tawcroot_pathcache_walk_plain(&w->pc, suffix, len)
-			      : tawcroot_pathcache_known_plain(suffix);
+	if (cacheable) {
+		int plain = w ? tawcroot_pathcache_walk_plain_at(
+					&w->pc, fd, base_host, base_len,
+					sub_suffix, sub_len)
+			      : (!best && tawcroot_pathcache_known_plain(sub_suffix));
 		tawcroot_stats_pathcache(plain);
 		if (plain) return TAWC_EINVAL;
 		epoch = tawcroot_pathcache_epoch();
 	}
 	long n = TAWC_RAW(TAWC_SYS_readlinkat, fd,
-			  (long)suffix, (long)out, (long)out_cap, 0, 0);
+			  (long)sub_suffix, (long)out, (long)out_cap, 0, 0);
 	if (n == TAWC_EINVAL && epoch) {
-		if (w) tawcroot_pathcache_walk_note(&w->pc, suffix, len, epoch);
-		else tawcroot_pathcache_note_plain(suffix, epoch);
+		if (w)
+			tawcroot_pathcache_walk_note_at(
+				&w->pc, fd, base_host, base_len,
+				sub_suffix, sub_len, epoch);
+		else if (!best)
+			tawcroot_pathcache_note_plain(sub_suffix, epoch);
 	}
 	return n;
 }

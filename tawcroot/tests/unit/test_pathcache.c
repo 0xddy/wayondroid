@@ -197,3 +197,59 @@ test(pathcache_walk_matches_one_shot)
 	test_false(tawcroot_pathcache_walk_plain(&w, buf, ends[4]));
 	end();
 }
+
+test(pathcache_bind_mounts_cache_and_cross_invalidate)
+{
+	begin();
+	size_t saved_nb = tawcroot_n_binds;
+	const char *data_host = "/data/distros/a/data";
+	const char *user0_host = "/data/distros/a/data/data";
+	struct tawcroot_bind *b0 = &tawcroot_binds[0];
+	struct tawcroot_bind *b1 = &tawcroot_binds[1];
+	struct tawcroot_bind orig0 = *b0, orig1 = *b1;
+	memset(b0, 0, sizeof *b0);
+	memset(b1, 0, sizeof *b1);
+	snprintf(b0->src, sizeof b0->src, "%s", data_host);
+	b0->src_len = strlen(data_host);
+	snprintf(b0->dst, sizeof b0->dst, "data");
+	b0->dst_len = 4;
+	b0->src_fd = ROOT_FD + 10;
+	b0->active = 1;
+	snprintf(b1->src, sizeof b1->src, "%s", user0_host);
+	b1->src_len = strlen(user0_host);
+	snprintf(b1->dst, sizeof b1->dst, "data/user/0");
+	b1->dst_len = 11;
+	b1->src_fd = ROOT_FD + 11;
+	b1->active = 1;
+	tawcroot_n_binds = 2;
+
+	/* Virtual host filesystems must never be cacheable. */
+	test_false(tawcroot_pathcache_host_cacheable("/proc", 5));
+	test_false(tawcroot_pathcache_host_cacheable("/sys/fs", 7));
+	test_false(tawcroot_pathcache_host_cacheable("/dev/pts", 8));
+	test_true(tawcroot_pathcache_host_cacheable(data_host, strlen(data_host)));
+
+	/* Note via /data/user/0 bind, hit via both /data/user/0 and /data/data. */
+	uint64_t e = tawcroot_pathcache_epoch();
+	struct tawcroot_pathcache_walk w1 = { 0 }, w2 = { 0 };
+	tawcroot_pathcache_walk_note_at(&w1, b1->src_fd, user0_host,
+					strlen(user0_host), "pkg/cache", 9, e);
+	test_true(tawcroot_pathcache_walk_plain_at(&w1, b1->src_fd, user0_host,
+						   strlen(user0_host), "pkg/cache", 9));
+	test_true(tawcroot_pathcache_walk_plain_at(&w2, b0->src_fd, data_host,
+						   strlen(data_host), "data/pkg/cache", 14));
+
+	/* Mutating through /data bind invalidates alias under /data/user/0. */
+	tawcroot_pathcache_mutated(b0->src_fd, "data/pkg");
+	w1.base = 0;
+	w2.base = 0;
+	test_false(tawcroot_pathcache_walk_plain_at(&w1, b1->src_fd, user0_host,
+						    strlen(user0_host), "pkg/cache", 9));
+	test_false(tawcroot_pathcache_walk_plain_at(&w2, b0->src_fd, data_host,
+						    strlen(data_host), "data/pkg/cache", 14));
+
+	*b0 = orig0;
+	*b1 = orig1;
+	tawcroot_n_binds = saved_nb;
+	end();
+}

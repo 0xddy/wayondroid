@@ -62,23 +62,23 @@ static void mix(uint64_t *h1, uint64_t *h2, unsigned char c)
 	*h2 ^= *h2 >> 29;
 }
 
-static void root_state(uint64_t *h1, uint64_t *h2)
+static int host_prefix_eq(const char *host, size_t len,
+			  const char *pfx, size_t plen)
 {
-	int fd = tawcroot_rootfs_fd;
-	size_t len = tawcroot_rootfs_host_path_len;
-	if (fd != g_root_fd || len != g_root_len) {
-		uint64_t a = 0xcbf29ce484222325ull, b = 0x84222325cbf29ce4ull;
-		for (size_t i = 0; i < len; i++)
-			mix(&a, &b, (unsigned char)tawcroot_rootfs_host_path[i]);
-		if (len == 0 || tawcroot_rootfs_host_path[len - 1] != '/')
-			mix(&a, &b, '/');
-		g_root_h1 = a;
-		g_root_h2 = b;
-		g_root_len = len;
-		g_root_fd = fd;
-	}
-	*h1 = g_root_h1;
-	*h2 = g_root_h2;
+	if (len < plen) return 0;
+	for (size_t i = 0; i < plen; i++)
+		if (host[i] != pfx[i]) return 0;
+	return len == plen || host[plen] == '/';
+}
+
+int tawcroot_pathcache_host_cacheable(const char *host, size_t len)
+{
+	if (!host || len == 0 || host[0] != '/') return 0;
+	if (host_prefix_eq(host, len, "/proc", 5) ||
+	    host_prefix_eq(host, len, "/sys", 4) ||
+	    host_prefix_eq(host, len, "/dev", 4))
+		return 0;
+	return 1;
 }
 
 static uint64_t load(const uint64_t *p)
@@ -96,15 +96,62 @@ static struct pc_entry *entry(uint64_t h1)
 	return &g_pc->entries[h1 & (PC_ENTRIES - 1)];
 }
 
-/* Hash the first `len` bytes of `suffix` under the current root. With
- * `newest` set, also report the newest mutation stamp on the path
- * itself or any of its prefixes. */
-static int hash_suffix(const char *suffix, size_t len, uint64_t *h1,
-		       uint64_t *h2, uint64_t *newest)
+static void root_state_host(const char *host, size_t len,
+			    uint64_t *h1, uint64_t *h2, uint64_t *newest)
 {
-	if (!suffix || len == 0 || suffix[0] == '/') return 0;
-	root_state(h1, h2);
+	uint64_t a = 0xcbf29ce484222325ull, b = 0x84222325cbf29ce4ull;
 	uint64_t m = 0;
+	for (size_t i = 0; i < len; i++) {
+		if (host[i] == '/' && i > 0 && newest) {
+			uint64_t s = load(stamp(a));
+			if (s > m) m = s;
+		}
+		mix(&a, &b, (unsigned char)host[i]);
+	}
+	if (len == 0 || host[len - 1] != '/') {
+		if (len > 0 && newest) {
+			uint64_t s = load(stamp(a));
+			if (s > m) m = s;
+		}
+		mix(&a, &b, '/');
+	}
+	*h1 = a;
+	*h2 = b;
+	if (newest) *newest = m;
+}
+
+static void root_state(uint64_t *h1, uint64_t *h2)
+{
+	int fd = tawcroot_rootfs_fd;
+	size_t len = tawcroot_rootfs_host_path_len;
+	if (fd != g_root_fd || len != g_root_len) {
+		uint64_t a, b;
+		root_state_host(tawcroot_rootfs_host_path, len, &a, &b, 0);
+		g_root_h1 = a;
+		g_root_h2 = b;
+		g_root_len = len;
+		g_root_fd = fd;
+	}
+	*h1 = g_root_h1;
+	*h2 = g_root_h2;
+}
+
+/* Hash `suffix[0..len)` anchored at canonical `base_host[0..base_len)`.
+ * With `newest` set, also report the newest mutation stamp on the base
+ * host path, the path itself, or any intermediate prefix. */
+static int hash_suffix_at(const char *base_host, size_t base_len,
+			  const char *suffix, size_t len, uint64_t *h1,
+			  uint64_t *h2, uint64_t *newest)
+{
+	if (!base_host || base_len == 0 || !suffix || len == 0 || suffix[0] == '/')
+		return 0;
+	uint64_t m = 0;
+	if (base_host == tawcroot_rootfs_host_path &&
+	    base_len == tawcroot_rootfs_host_path_len) {
+		root_state(h1, h2);
+	} else {
+		root_state_host(base_host, base_len, h1, h2, newest ? &m : 0);
+	}
 	for (size_t i = 0; i < len; i++) {
 		if (suffix[i] == '/' && newest) {
 			uint64_t s = load(stamp(*h1));
@@ -117,6 +164,14 @@ static int hash_suffix(const char *suffix, size_t len, uint64_t *h1,
 		*newest = s > m ? s : m;
 	}
 	return 1;
+}
+
+static int hash_suffix(const char *suffix, size_t len, uint64_t *h1,
+		       uint64_t *h2, uint64_t *newest)
+{
+	return hash_suffix_at(tawcroot_rootfs_host_path,
+			      tawcroot_rootfs_host_path_len,
+			      suffix, len, h1, h2, newest);
 }
 
 void tawcroot_pathcache_init(const char *store_host_path)
@@ -229,23 +284,34 @@ void tawcroot_pathcache_note_plain(const char *suffix, uint64_t epoch)
 	__atomic_store_n(&e->seq, s + 2, __ATOMIC_RELEASE);
 }
 
-/* Hash suffix[0..len) into `w`, extending its state when this probe
- * continues the previous one. */
-static int walk_hash(struct tawcroot_pathcache_walk *w, const char *suffix,
-		     size_t len)
+/* Hash suffix[0..len) anchored at (base_fd, base_host) into `w`,
+ * extending its state when this probe continues the previous one under
+ * the same base dirfd. */
+static int walk_hash_at(struct tawcroot_pathcache_walk *w, int base_fd,
+			const char *base_host, size_t base_len,
+			const char *suffix, size_t len)
 {
-	if (!suffix || len == 0 || suffix[0] == '/') return 0;
-	if (w->base == suffix && w->len == len) return 1;
+	if (!base_host || base_len == 0 || !suffix || len == 0 || suffix[0] == '/')
+		return 0;
+	if (w->base == suffix && w->root_fd == base_fd && w->len == len)
+		return 1;
 	uint64_t h1, h2, m;
 	size_t i;
-	if (w->base == suffix && w->len < len && suffix[w->len] == '/') {
+	if (w->base == suffix && w->root_fd == base_fd &&
+	    w->len < len && suffix[w->len] == '/') {
 		h1 = w->h1;
 		h2 = w->h2;
 		m = w->newest;
 		i = w->len;
 	} else {
-		root_state(&h1, &h2);
-		m = 0;
+		if (base_fd == tawcroot_rootfs_fd &&
+		    base_host == tawcroot_rootfs_host_path &&
+		    base_len == tawcroot_rootfs_host_path_len) {
+			root_state(&h1, &h2);
+			m = 0;
+		} else {
+			root_state_host(base_host, base_len, &h1, &h2, &m);
+		}
 		i = 0;
 	}
 	for (; i < len; i++) {
@@ -257,6 +323,7 @@ static int walk_hash(struct tawcroot_pathcache_walk *w, const char *suffix,
 	}
 	uint64_t s = load(stamp(h1));
 	w->base = suffix;
+	w->root_fd = base_fd;
 	w->len = len;
 	w->h1 = h1;
 	w->h2 = h2;
@@ -264,11 +331,14 @@ static int walk_hash(struct tawcroot_pathcache_walk *w, const char *suffix,
 	return 1;
 }
 
-int tawcroot_pathcache_walk_plain(struct tawcroot_pathcache_walk *w,
-				  const char *suffix, size_t len)
+int tawcroot_pathcache_walk_plain_at(struct tawcroot_pathcache_walk *w,
+				     int base_fd, const char *base_host,
+				     size_t base_len,
+				     const char *suffix, size_t len)
 {
 	if (!g_pc || len == 0 || suffix[len - 1] == '/') return 0;
-	if (!walk_hash(w, suffix, len)) return 0;
+	if (!walk_hash_at(w, base_fd, base_host, base_len, suffix, len))
+		return 0;
 	struct pc_entry *e = entry(w->h1);
 	uint32_t s1 = __atomic_load_n(&e->seq, __ATOMIC_ACQUIRE);
 	if (s1 & 1) return 0;
@@ -278,12 +348,15 @@ int tawcroot_pathcache_walk_plain(struct tawcroot_pathcache_walk *w,
 	       ep >= load(&g_pc->hdr.floor);
 }
 
-void tawcroot_pathcache_walk_note(struct tawcroot_pathcache_walk *w,
-				  const char *suffix, size_t len,
-				  uint64_t epoch)
+void tawcroot_pathcache_walk_note_at(struct tawcroot_pathcache_walk *w,
+				     int base_fd, const char *base_host,
+				     size_t base_len,
+				     const char *suffix, size_t len,
+				     uint64_t epoch)
 {
 	if (!g_pc || !epoch || len == 0 || suffix[len - 1] == '/') return;
-	if (!walk_hash(w, suffix, len)) return;
+	if (!walk_hash_at(w, base_fd, base_host, base_len, suffix, len))
+		return;
 	struct pc_entry *e = entry(w->h1);
 	uint32_t s = __atomic_load_n(&e->seq, __ATOMIC_ACQUIRE);
 	if (s & 1) return;
@@ -296,14 +369,57 @@ void tawcroot_pathcache_walk_note(struct tawcroot_pathcache_walk *w,
 	__atomic_store_n(&e->seq, s + 2, __ATOMIC_RELEASE);
 }
 
+int tawcroot_pathcache_walk_plain(struct tawcroot_pathcache_walk *w,
+				  const char *suffix, size_t len)
+{
+	return tawcroot_pathcache_walk_plain_at(w, tawcroot_rootfs_fd,
+						tawcroot_rootfs_host_path,
+						tawcroot_rootfs_host_path_len,
+						suffix, len);
+}
+
+void tawcroot_pathcache_walk_note(struct tawcroot_pathcache_walk *w,
+				  const char *suffix, size_t len,
+				  uint64_t epoch)
+{
+	tawcroot_pathcache_walk_note_at(w, tawcroot_rootfs_fd,
+					tawcroot_rootfs_host_path,
+					tawcroot_rootfs_host_path_len,
+					suffix, len, epoch);
+}
+
+static int resolve_base_host(int base_fd, const char **host_out, size_t *len_out)
+{
+	if (base_fd == tawcroot_rootfs_fd) {
+		*host_out = tawcroot_rootfs_host_path;
+		*len_out = tawcroot_rootfs_host_path_len;
+		return 1;
+	}
+	size_t nb = __atomic_load_n(&tawcroot_n_binds, __ATOMIC_ACQUIRE);
+	for (size_t i = 0; i < nb; i++) {
+		const struct tawcroot_bind *b = &tawcroot_binds[i];
+		if (!__atomic_load_n(&b->active, __ATOMIC_ACQUIRE)) continue;
+		if (b->src_fd != base_fd || b->leaf[0]) continue;
+		if (!tawcroot_pathcache_host_cacheable(b->src, b->src_len))
+			return 0;
+		*host_out = b->src;
+		*len_out = b->src_len;
+		return 1;
+	}
+	return 0;
+}
+
 void tawcroot_pathcache_mutated(int base_fd, const char *suffix)
 {
-	if (!g_pc || base_fd != tawcroot_rootfs_fd) return;
+	if (!g_pc) return;
+	const char *base_host = 0;
+	size_t base_len = 0;
+	if (!resolve_base_host(base_fd, &base_host, &base_len)) return;
 	uint64_t h1, h2;
 	/* Trailing '/' (rmdir "dir/") names the same object. */
 	size_t len = suffix ? tawc_strlen(suffix) : 0;
 	while (len > 0 && suffix[len - 1] == '/') len--;
-	if (!hash_suffix(suffix, len, &h1, &h2, 0)) {
+	if (!hash_suffix_at(base_host, base_len, suffix, len, &h1, &h2, 0)) {
 		/* The root itself (or an unexpected form): drop everything. */
 		tawcroot_pathcache_session_start();
 		return;

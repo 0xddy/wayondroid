@@ -68,6 +68,7 @@ void tawcroot_pathcache_note_plain(const char *suffix, uint64_t epoch);
  * rest of it, like a native walk racing a rename. */
 struct tawcroot_pathcache_walk {
 	const char *base;      /* NULL: nothing carried */
+	int         root_fd;   /* base dirfd (rootfs_fd or bind src_fd) */
 	size_t      len;
 	uint64_t    h1, h2, newest;
 };
@@ -77,6 +78,23 @@ void tawcroot_pathcache_walk_note(struct tawcroot_pathcache_walk *w,
 				  const char *suffix, size_t len,
 				  uint64_t epoch);
 
+/* Bind-anchored variants: cache suffixes under any non-virtual host
+ * directory (e.g. /data bind mounts) keyed by canonical host path so
+ * aliases such as /data/data and /data/user/0 share keys and stamps. */
+int tawcroot_pathcache_walk_plain_at(struct tawcroot_pathcache_walk *w,
+				     int base_fd, const char *base_host,
+				     size_t base_len,
+				     const char *suffix, size_t len);
+void tawcroot_pathcache_walk_note_at(struct tawcroot_pathcache_walk *w,
+				     int base_fd, const char *base_host,
+				     size_t base_len,
+				     const char *suffix, size_t len,
+				     uint64_t epoch);
+
+/* 1 iff a host directory prefix is safe to cache in pathcache (excludes
+ * virtual kernel filesystems /proc, /sys, /dev). */
+int tawcroot_pathcache_host_cacheable(const char *host, size_t len);
+
 /* A namespace mutation of (base_fd, suffix) has just been attempted.
- * Only rootfs-based names matter; anything else is ignored. */
+ * Rootfs and cacheable bind bases are stamped; everything else is ignored. */
 void tawcroot_pathcache_mutated(int base_fd, const char *suffix);

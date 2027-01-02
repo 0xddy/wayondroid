@@ -39,3 +39,7 @@ void tawcroot_linkobjs_add(uint64_t ino);
 
 /* 0 when `ino` is certainly not a store object; 1 otherwise. */
 int tawcroot_linkobjs_maybe(uint64_t ino);
+
+/* 1 when link/ is known empty (no emulated hardlink objects have been
+ * created in this store); 0 when non-empty or unknown. */
+int tawcroot_linkobjs_is_empty(void);

@@ -22,7 +22,9 @@
 struct lo_map {
 	uint64_t magic;
 	uint64_t populated;     /* 1 once some process scanned link/ */
-	uint64_t pad[6];
+	uint64_t count_valid;   /* 1 once nonempty reflects link/ (v2 compat) */
+	uint64_t nonempty;      /* 1 if any object has existed in link/ */
+	uint64_t pad[4];
 	uint64_t slot[LO_SLOTS];   /* inode + 1; 0 = empty */
 };
 
@@ -64,6 +66,7 @@ static void scan(struct lo_map *m, int link_dirfd)
 	TAWCROOT_PATH_SCRATCH_AUTO(scratch);
 	char *buf = scratch->buf[0];
 	int ok = 1;
+	int found = 0;
 	for (;;) {
 		long n = TAWC_RAW(TAWC_SYS_getdents64, dfd, (long)buf,
 				  TAWCROOT_PATH_SCRATCH_SIZE, 0, 0, 0);
@@ -81,12 +84,17 @@ static void scan(struct lo_map *m, int link_dirfd)
 			const char *nm = buf + off + 19;
 			off += reclen;
 			if (nm[0] == '.') continue;
+			found = 1;
 			insert(m, ino);
 		}
 		if (!ok) break;
 	}
 	tawc_close((int)dfd);
-	if (ok) __atomic_store_n(&m->populated, 1, __ATOMIC_RELEASE);
+	if (ok) {
+		if (found) __atomic_store_n(&m->nonempty, 1, __ATOMIC_RELEASE);
+		__atomic_store_n(&m->count_valid, 1, __ATOMIC_RELEASE);
+		__atomic_store_n(&m->populated, 1, __ATOMIC_RELEASE);
+	}
 }
 
 static void u64_dec(uint64_t v, char *out)
@@ -152,7 +160,7 @@ void tawcroot_linkobjs_init(int store_dirfd, int link_dirfd)
 		(void)tawc_munmap(m, sizeof(struct lo_map));
 		return;
 	}
-	if (!ld(&m->populated)) scan(m, link_dirfd);
+	if (!ld(&m->populated) || !ld(&m->count_valid)) scan(m, link_dirfd);
 	__atomic_store_n(&g_lo, m, __ATOMIC_RELEASE);
 }
 
@@ -191,13 +199,24 @@ void tawcroot_linkobjs_sweep(int store_dirfd, int link_dirfd)
 void tawcroot_linkobjs_add(uint64_t ino)
 {
 	struct lo_map *m = ensure();
-	if (m) insert(m, ino);
+	if (m) {
+		__atomic_store_n(&m->nonempty, 1, __ATOMIC_RELEASE);
+		insert(m, ino);
+	}
+}
+
+int tawcroot_linkobjs_is_empty(void)
+{
+	struct lo_map *m = ensure();
+	if (!m || !ld(&m->count_valid)) return 0;
+	return ld(&m->nonempty) == 0;
 }
 
 int tawcroot_linkobjs_maybe(uint64_t ino)
 {
 	struct lo_map *m = ensure();
 	if (!m || !ld(&m->populated)) return 1;
+	if (ld(&m->count_valid) && ld(&m->nonempty) == 0) return 0;
 	uint64_t key = ino + 1;
 	uint32_t h = home(key);
 	for (uint32_t i = 0; i < LO_PROBE; i++) {
