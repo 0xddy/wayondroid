@@ -498,15 +498,27 @@ static long handle_openat(const tawcroot_syscall_args *args, ucontext_t *uc)
 	 * needs the kernel to follow through the host root, not the
 	 * bind src. See test_prod_rootfs.c::prod_rootfs_cross_bind_abs_symlink
 	 * and docs/tawcroot/path-translation.md "Cross-bind absolute symlinks". */
-	/* --owners: an O_CREAT that actually creates records the creator. */
+	/* --owners: an O_CREAT that actually creates records the creator.
+	 * Try O_CREAT|O_EXCL optimistically when O_EXCL was not requested so
+	 * new-file creation succeeds atomically in a single openat without a
+	 * racy pre-probe fstatat; on EEXIST fall back to the original flags. */
 	int creating = 0;
+	long fd;
 	if (tawcroot_owners_on() && (flags & O_CREAT)) {
-		struct stat probe;
-		creating = (flags & O_EXCL) ||
-			TAWC_RAW(TAWC_SYS_fstatat, t.fd, (long)p, (long)&probe,
-				 AT_SYMLINK_NOFOLLOW, 0, 0) == TAWC_ENOENT;
+		if (flags & O_EXCL) {
+			fd = tawc_openat(t.fd, p, flags, mode);
+			creating = (fd >= 0);
+		} else {
+			fd = tawc_openat(t.fd, p, flags | O_EXCL, mode);
+			if (fd >= 0) {
+				creating = 1;
+			} else if (fd == TAWC_EEXIST) {
+				fd = tawc_openat(t.fd, p, flags, mode);
+			}
+		}
+	} else {
+		fd = tawc_openat(t.fd, p, flags, mode);
 	}
-	long fd = tawc_openat(t.fd, p, flags, mode);
 	if (creating && fd >= 0) tawcroot_owners_created_fd((int)fd);
 
 	/* Android SELinux denies `open` on the app's memfds, so a guest

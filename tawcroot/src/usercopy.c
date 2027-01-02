@@ -42,6 +42,12 @@ void tawc_usercopy_refresh_pid(void)
 	if (g_self_pid) *g_self_pid = TAWC_RAW(TAWC_SYS_getpid, 0, 0, 0, 0, 0, 0);
 }
 
+long tawc_usercopy_self_pid(void)
+{
+	long p = g_self_pid ? *g_self_pid : 0;
+	return p > 0 ? p : TAWC_RAW(TAWC_SYS_getpid, 0, 0, 0, 0, 0, 0);
+}
+
 static void pid_cache_init(void)
 {
 	if (g_self_pid) {

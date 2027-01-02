@@ -32,7 +32,9 @@ struct tawcroot_owners_header {
 	uint32_t version;
 	uint32_t slots;
 	uint32_t used;          /* slots ever filled (live + tombstones) */
-	uint64_t reserved[6];
+	uint32_t lock;          /* shared futex: (owner_pid & 0x7fffffff) | waiters_bit */
+	uint32_t lock_pad;
+	uint64_t reserved[5];
 };
 
 struct tawcroot_owner_slot {

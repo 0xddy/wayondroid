@@ -51,4 +51,8 @@ long tawc_usercopy_init(void);
  * one gettid per copy slower. */
 void tawc_usercopy_refresh_pid(void);
 
+/* Fast host TGID read from the MADV_WIPEONFORK page (falls back to raw
+ * getpid when uncached, e.g. immediately after fork/vfork). */
+long tawc_usercopy_self_pid(void);
+
 extern int tawc_usercopy_works;

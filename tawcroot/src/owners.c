@@ -25,12 +25,17 @@
 #include "sysnr.h"
 #include "tawc_string.h"
 #include "tawc_uapi.h"
+#include "usercopy.h"
 
-#define PROT_READ_  1
-#define PROT_WRITE_ 2
-#define MAP_SHARED_ 1
-#define LOCK_EX_    2
-#define LOCK_UN_    8
+#define PROT_READ_      1
+#define PROT_WRITE_     2
+#define MAP_SHARED_     1
+#define LOCK_EX_        2
+#define LOCK_UN_        8
+#define FUTEX_WAIT_     0
+#define FUTEX_WAKE_     1
+#define OWNERS_WAITERS  0x80000000u
+#define OWNERS_PID_MASK 0x7fffffffu
 
 static struct tawcroot_owners_header *g_table;
 static int g_table_missing;  /* don't retry the open on every stat */
@@ -117,6 +122,11 @@ long tawcroot_owners_setup(void)
 		} else if (h.magic != TAWCROOT_OWNERS_MAGIC || h.version != TAWCROOT_OWNERS_VERSION ||
 			   h.slots != TAWCROOT_OWNERS_SLOTS) {
 			rv = TAWC_EINVAL;
+		} else if (h.lock != 0) {
+			/* Clear any stale lock left by a hard-killed prior session. */
+			uint32_t zero = 0;
+			(void)TAWC_RAW(TAWC_SYS_pwrite64, fd, (long)&zero, sizeof zero,
+				       (long)offsetof(struct tawcroot_owners_header, lock), 0, 0);
 		}
 	}
 	tawc_close((int)fd);
@@ -173,15 +183,83 @@ static long store_locked(struct tawcroot_owners_header *h, uint64_t dev, uint64_
 	return 0;
 }
 
+static uint32_t self_owner_tag(void)
+{
+	long pid = tawc_usercopy_self_pid();
+	uint32_t tag = (uint32_t)pid & OWNERS_PID_MASK;
+	return tag ? tag : 1u;
+}
+
+/* Shared-memory futex writer lock in header->lock: zero syscalls in the
+ * common uncontended case, FUTEX_WAIT/WAKE across processes on contention,
+ * and dead-owner takeover via kill(holder, 0) == ESRCH if a prior holder
+ * was SIGKILL'd mid-update. Compatible across Linux 4.19..6.x on both
+ * aarch64 and x86_64 without changing the on-disk table format. */
+static void owners_lock(struct tawcroot_owners_header *h)
+{
+	uint32_t me = self_owner_tag();
+	uint32_t zero = 0;
+	if (__atomic_compare_exchange_n(&h->lock, &zero, me, 0,
+					__ATOMIC_ACQUIRE, __ATOMIC_RELAXED))
+		return;
+
+	struct { long tv_sec; long tv_nsec; } ts = { 0, 5000000L }; /* 5 ms */
+	for (;;) {
+		for (int spin = 0; spin < 64; spin++) {
+			uint32_t cur = __atomic_load_n(&h->lock, __ATOMIC_RELAXED);
+			if (cur == 0) {
+				if (__atomic_compare_exchange_n(&h->lock, &cur,
+						me | OWNERS_WAITERS, 0,
+						__ATOMIC_ACQUIRE, __ATOMIC_RELAXED))
+					return;
+			}
+#if defined(__aarch64__)
+			__asm__ volatile("yield" ::: "memory");
+#elif defined(__x86_64__)
+			__asm__ volatile("pause" ::: "memory");
+#endif
+		}
+
+		uint32_t cur = __atomic_load_n(&h->lock, __ATOMIC_ACQUIRE);
+		if (cur == 0) continue;
+		uint32_t wait_val = cur | OWNERS_WAITERS;
+		if (cur != wait_val) {
+			if (!__atomic_compare_exchange_n(&h->lock, &cur, wait_val, 0,
+							 __ATOMIC_ACQUIRE, __ATOMIC_RELAXED))
+				continue;
+		}
+		long rv = TAWC_RAW(TAWC_SYS_futex, (long)&h->lock, FUTEX_WAIT_,
+				   (long)wait_val, (long)&ts, 0, 0);
+		if (rv == TAWC_ETIMEDOUT) {
+			uint32_t holder = wait_val & OWNERS_PID_MASK;
+			if (holder && holder != me &&
+			    TAWC_RAW(TAWC_SYS_kill, (long)holder, 0, 0, 0, 0, 0) == TAWC_ESRCH) {
+				uint32_t expect = wait_val;
+				if (__atomic_compare_exchange_n(&h->lock, &expect,
+						me | OWNERS_WAITERS, 0,
+						__ATOMIC_ACQUIRE, __ATOMIC_RELAXED))
+					return;
+			}
+		} else if (rv == TAWC_ENOSYS || rv == TAWC_EPERM) {
+			(void)TAWC_RAW(TAWC_SYS_sched_yield, 0, 0, 0, 0, 0, 0);
+		}
+	}
+}
+
+static void owners_unlock(struct tawcroot_owners_header *h)
+{
+	uint32_t prev = __atomic_exchange_n(&h->lock, 0, __ATOMIC_RELEASE);
+	if (prev & OWNERS_WAITERS)
+		(void)TAWC_RAW(TAWC_SYS_futex, (long)&h->lock, FUTEX_WAKE_, 1, 0, 0, 0);
+}
+
 static long store(uint64_t dev, uint64_t ino, uint64_t ids)
 {
 	struct tawcroot_owners_header *h = table();
 	if (!h) return TAWC_EIO;
-	long fd = open_table(O_RDWR);
-	if (fd < 0) return fd;
-	long rv = TAWC_RAW(__NR_flock, fd, LOCK_EX_, 0, 0, 0, 0);
-	if (!rv) rv = store_locked(h, dev, ino, ids);
-	tawc_close((int)fd);  /* releases the lock */
+	owners_lock(h);
+	long rv = store_locked(h, dev, ino, ids);
+	owners_unlock(h);
 	return rv;
 }
 
