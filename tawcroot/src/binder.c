@@ -523,7 +523,8 @@ static void fill_header(struct bw_request *rq, struct binder_slot *s, uint32_t k
  * back replace the sent ones at SCRATCH_FDS. Returns 0 or -errno for
  * transport failures. A pending guest signal turns a blocked wait into
  * BW_CANCEL. */
-static long round_trip(struct thread_slot *t, int nsend, int *nfds, ucontext_t *uc)
+static long round_trip(struct thread_slot *t, int nsend, int *nfds,
+		       const uint64_t *guest_sigmask)
 {
 	int *fds = (int *)(t->stage + SCRATCH_FDS);
 	struct bw_msg m = { .magic = BW_MAGIC, .type = BW_GO, .nfds = (uint32_t)nsend };
@@ -532,8 +533,8 @@ static long round_trip(struct thread_slot *t, int nsend, int *nfds, ucontext_t *
 	int cancelled = 0;
 	for (;;) {
 		struct k_pollfd pf[2] = { { t->sock, POLLIN_, 0 }, { -1, POLLIN_, 0 } };
-		if (uc && !cancelled) {
-			uint64_t mask = ~*(uint64_t *)&uc->uc_sigmask;
+		if (guest_sigmask && !cancelled) {
+			uint64_t mask = ~(*guest_sigmask);
 			mask &= ~((1ull << (SIGSYS_ - 1)) | (1ull << (SIGKILL_ - 1)) | (1ull << (SIGSTOP_ - 1)));
 			if (t->sigfd < 0 || mask != t->sigmask) {
 				long sfd = TAWC_RAW(__NR_signalfd4, t->sigfd, (long)&mask, 8,
@@ -678,7 +679,8 @@ bad:
 	memcpy(stage + at, &sec, sizeof sec);
 }
 
-static long write_read(struct binder_slot *s, struct thread_slot *t, long arg, long host_pid, ucontext_t *uc)
+static long write_read(struct binder_slot *s, struct thread_slot *t, long arg, long host_pid,
+		       ucontext_t *uc, const uint64_t *saved_sigmask)
 {
 	struct binder_write_read bwr;
 	if (tawc_copy_from_guest(&bwr, sizeof bwr, (const void *)arg)) return TAWC_EFAULT;
@@ -718,9 +720,18 @@ static long write_read(struct binder_slot *s, struct thread_slot *t, long arg, l
 
 	/* binderd responds immediately without blocking when read_size == 0
 	 * or O_NONBLOCK; skip the signalfd ppoll() syscall on those calls. */
-	ucontext_t *wait_uc = (rq->read_size && !(rq->flags & BW_F_NONBLOCK)) ? uc : 0;
+	uint64_t uc_mask;
+	const uint64_t *wait_sigmask = 0;
+	if (rq->read_size && !(rq->flags & BW_F_NONBLOCK)) {
+		if (uc) {
+			uc_mask = *(const uint64_t *)&uc->uc_sigmask;
+			wait_sigmask = &uc_mask;
+		} else if (saved_sigmask) {
+			wait_sigmask = saved_sigmask;
+		}
+	}
 	int nfds = 0;
-	long rv = round_trip(t, nsend, &nfds, wait_uc);
+	long rv = round_trip(t, nsend, &nfds, wait_sigmask);
 	if (rv) return rv;
 	const int *fds = (const int *)(stage + SCRATCH_FDS);
 
@@ -812,7 +823,8 @@ static long plain_ioctl(struct binder_slot *s, struct thread_slot *t, unsigned i
 	return r->status;
 }
 
-long tawcroot_binder_ioctl(int fd, unsigned int cmd, long arg, ucontext_t *uc)
+long tawcroot_binder_ioctl(int fd, unsigned int cmd, long arg, ucontext_t *uc,
+			   const uint64_t *saved_sigmask)
 {
 	if (_IOC_TYPE(cmd) != 'b') return TAWC_ENOSYS;
 	struct binder_slot *s = find_binder(fd);
@@ -830,7 +842,7 @@ long tawcroot_binder_ioctl(int fd, unsigned int cmd, long arg, ucontext_t *uc)
 	}
 	struct thread_slot *t = get_thread(s);
 	if (!t) return TAWC_ENOMEM;
-	if (cmd == BINDER_WRITE_READ) return write_read(s, t, arg, pid, uc);
+	if (cmd == BINDER_WRITE_READ) return write_read(s, t, arg, pid, uc, saved_sigmask);
 	return plain_ioctl(s, t, cmd, arg, pid);
 }
 

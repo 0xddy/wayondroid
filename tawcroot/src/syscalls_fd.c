@@ -816,7 +816,8 @@ static long handle_ioctl(const tawcroot_syscall_args *args, ucontext_t *uc)
 	if (ne != TAWC_ENOSYS) return ne;
 	long gamepad = tawcroot_gamepad_ioctl((int)fd, cmd, arg);
 	if (gamepad != TAWC_ENOSYS) return gamepad;
-	long binder = tawcroot_binder_ioctl((int)fd, cmd, arg, uc);
+	const uint64_t *sigmask = args->has_sigmask ? &args->saved_sigmask : 0;
+	long binder = tawcroot_binder_ioctl((int)fd, cmd, arg, uc, sigmask);
 	if (binder != TAWC_ENOSYS) return binder;
 
 	if (cmd == TAWC_TCGETS2 || cmd == TAWC_TCSETS2 ||

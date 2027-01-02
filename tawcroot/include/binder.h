@@ -12,10 +12,12 @@
 #pragma once
 
 #include <stddef.h>
+#include <stdint.h>
 #include <ucontext.h>
 
 long tawcroot_binder_open(int dirfd, const char *path, int flags);
-long tawcroot_binder_ioctl(int fd, unsigned int cmd, long arg, ucontext_t *uc);
+long tawcroot_binder_ioctl(int fd, unsigned int cmd, long arg, ucontext_t *uc,
+			   const uint64_t *saved_sigmask);
 /* Forget a binder fd the guest is closing; the caller closes it. */
 void tawcroot_binder_close(int fd);
 

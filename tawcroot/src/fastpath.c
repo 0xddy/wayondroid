@@ -31,6 +31,7 @@
 #include "arch.h"
 #include "chroot.h"
 #include "fastpath.h"
+#include "fdtab.h"
 #include "loader_exec.h"
 #include "raw_sys.h"
 #include "rescue.h"
@@ -175,9 +176,33 @@ static int eligible(long nr)
 	case TAWC_SYS_renameat2: case TAWC_SYS_fchmodat:
 	case TAWC_SYS_fchownat: case TAWC_SYS_utimensat:
 	case TAWC_SYS_symlinkat:
+	case TAWC_SYS_ioctl:
 		return 1;
 	}
 	return 0;
+}
+
+/* Match filter_build.c:LEAF_IOCTL and syscalls_fd.c:handle_ioctl().
+ * Bionic shares one __ioctl svc site for every ioctl in the process;
+ * passthrough ioctls (SYNC_IOC_*, DMA_BUF_IOCTL_SYNC, ashmem, DRM/GPU,
+ * TIOCGWINSZ, etc.) must jump straight to TAWC_RAW without masking
+ * signals or entering the dispatcher. */
+static int fast_ioctl_is_passthrough(long fd, unsigned int cmd)
+{
+	if (cmd == 0x802C542Au /* TCGETS2 */ ||
+	    cmd == 0x402C542Bu /* TCSETS2 */ ||
+	    cmd == 0x402C542Cu /* TCSETSW2 */ ||
+	    cmd == 0x402C542Du /* TCSETSF2 */)
+		return 0;
+	unsigned int type = cmd & 0xFF00u;
+	if (type == 0x6200u /* 'b' binder */)
+		return ((uint32_t)fd < (uint32_t)TAWCROOT_RESERVED_FD_BASE);
+	if (type == 0x4800u /* 'H' dma_heap */ ||
+	    type == 0x4900u /* 'I' ION */ ||
+	    type == 0x4500u /* 'E' gamepad */ ||
+	    type == 0x8900u /* SIOC* netemu */)
+		return 0;
+	return 1;
 }
 
 static struct fp_site *site_slot(uintptr_t pc)
@@ -329,23 +354,37 @@ long tawcroot_fast_entry(long a, long b, long c, long d, long e, long f,
 long tawcroot_fast_entry(long a, long b, long c, long d, long e, long f,
 			 long nr)
 {
+	if (nr == TAWC_SYS_ioctl &&
+	    fast_ioctl_is_passthrough(a, (unsigned int)b))
+		return TAWC_RAW(TAWC_SYS_ioctl, a, b, c, d, e, f);
+
+	/* For emulated ioctls (binder), always capture and mask the guest
+	 * signal mask even if g_caught == 0 so blocking BINDER_WRITE_READ
+	 * stays signal-interruptible via signalfd4 and safe if another
+	 * thread later installs a signal handler (e.g. ART SIGUSR1). */
+	uint64_t all = ~((uint64_t)1 << (SIGSYS - 1)), old = 0;
 #if TAWCROOT_FASTPATH == 1
-	uint64_t all = ~((uint64_t)1 << (SIGSYS - 1)), old;
-	int mask = __atomic_load_n(&g_caught, __ATOMIC_RELAXED);
-	if (mask)
-		TAWC_RAW(TAWC_SYS_rt_sigprocmask, SIG_SETMASK, (long)&all,
-			 (long)&old, 8, 0, 0);
+	int mask = (nr == TAWC_SYS_ioctl) ||
+		   __atomic_load_n(&g_caught, __ATOMIC_RELAXED);
+#else
+	int mask = (nr == TAWC_SYS_ioctl);
 #endif
+	int have_mask = 0;
+	if (mask &&
+	    TAWC_RAW(TAWC_SYS_rt_sigprocmask, SIG_SETMASK, (long)&all,
+		     (long)&old, 8, 0, 0) == 0)
+		have_mask = 1;
+
 	tawcroot_syscall_args args = {
 		.nr = nr, .a = a, .b = b, .c = c, .d = d, .e = e, .f = f,
+		.saved_sigmask = old,
+		.has_sigmask = (nr == TAWC_SYS_ioctl) && have_mask,
 	};
 	long rv = tawcroot_fs_sync();
 	if (!rv) rv = tawcroot_dispatch_call(&args, NULL);
-#if TAWCROOT_FASTPATH == 1
-	if (mask)
+	if (have_mask)
 		TAWC_RAW(TAWC_SYS_rt_sigprocmask, SIG_SETMASK, (long)&old, 0, 8,
 			 0, 0);
-#endif
 	return rv;
 }
 

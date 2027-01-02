@@ -21,6 +21,9 @@
 typedef struct {
 	long nr;
 	long a, b, c, d, e, f;
+	/* Pre-call guest signal mask captured by fastpath (when uc == NULL). */
+	uint64_t saved_sigmask;
+	int has_sigmask;
 } tawcroot_syscall_args;
 
 #if defined(__aarch64__)

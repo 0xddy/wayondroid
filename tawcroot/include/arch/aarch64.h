@@ -31,6 +31,8 @@ static inline void tawcroot_arch_read_args(const ucontext_t *uc,
 	out->d  = (long)r[3];
 	out->e  = (long)r[4];
 	out->f  = (long)r[5];
+	out->saved_sigmask = 0;
+	out->has_sigmask = 0;
 }
 
 static inline void tawcroot_arch_write_return(ucontext_t *uc, long rv)
