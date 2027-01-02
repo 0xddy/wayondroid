@@ -165,11 +165,16 @@ static int eligible(long nr)
 	switch (nr) {
 	case TAWC_SYS_getuid: case TAWC_SYS_geteuid:
 	case TAWC_SYS_getgid: case TAWC_SYS_getegid:
+	case TAWC_SYS_getpid: case TAWC_SYS_getppid:
 	case TAWC_SYS_openat: case TAWC_SYS_close:
 	case TAWC_SYS_fstatat: case TAWC_SYS_fstat: case TAWC_SYS_statx:
 	case TAWC_SYS_readlinkat: case TAWC_SYS_faccessat:
 	case TAWC_SYS_faccessat2: case TAWC_SYS_getdents64:
 	case TAWC_SYS_getcwd:
+	case TAWC_SYS_unlinkat: case TAWC_SYS_mkdirat:
+	case TAWC_SYS_renameat2: case TAWC_SYS_fchmodat:
+	case TAWC_SYS_fchownat: case TAWC_SYS_utimensat:
+	case TAWC_SYS_symlinkat:
 		return 1;
 	}
 	return 0;
